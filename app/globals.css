@@ -1033,6 +1033,41 @@ input:-webkit-autofill:active {
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.6), 0 8px 10px -6px rgba(0, 0, 0, 0.5) !important;
 }
 
+/* Prevent iOS Safari from auto-zooming inputs on focus */
+@media screen and (max-width: 767px) {
+  input[type="text"],
+  input[type="search"],
+  input[type="email"],
+  input[type="password"],
+  input[type="number"],
+  input[type="tel"],
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+/* QR Scanner Laser Animation */
+@keyframes qrScanBeam {
+  0% {
+    top: 8%;
+    opacity: 0.7;
+  }
+  50% {
+    top: 88%;
+    opacity: 1;
+  }
+  100% {
+    top: 8%;
+    opacity: 0.7;
+  }
+}
+
+.animate-scan-beam {
+  animation: qrScanBeam 2.4s ease-in-out infinite;
+}
+
+
 
 
 
