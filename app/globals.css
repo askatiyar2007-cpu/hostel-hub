@@ -468,6 +468,38 @@ input:-webkit-autofill:active {
   animation: float 6s ease-in-out infinite;
 }
 
+/* Campus Hub Map Card Animations - 100% Cross-Platform & iOS WebKit Compatible */
+@keyframes mapNodeFloat {
+  0%, 100% {
+    -webkit-transform: translateY(0);
+    transform: translateY(0);
+  }
+  50% {
+    -webkit-transform: translateY(-5px);
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes mapDashStream {
+  from {
+    stroke-dashoffset: 16;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.map-node-float {
+  -webkit-transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0);
+  animation: mapNodeFloat 3.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+.map-stream-line {
+  animation: mapDashStream 1.5s linear infinite;
+}
+
 /* Scroll reveal animation */
 @keyframes scrollReveal {
   from {

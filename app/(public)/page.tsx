@@ -242,23 +242,10 @@ export default function PublicHomePage() {
         </motion.div>
 
         {/* Hero Content Container */}
-        <div className="relative z-10 w-full max-w-4xl px-4 sm:px-6 lg:px-8 pt-8 pb-12 md:py-24 text-center">
-          {/* Badge */}
-          <motion.div
-            initial={{ opacity: 0, y: 15 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.6, delay: 0.15 }}
-            className="inline-flex items-center gap-1.5 sm:gap-2 rounded-full border border-teal-300/80 dark:border-teal-700/80 bg-white/95 dark:bg-[#0e222e]/95 px-3 sm:px-4 py-1 sm:py-1.5 shadow-xs backdrop-blur-xs mb-4 sm:mb-6 max-w-full"
-          >
-            <span className="flex h-2 w-2 rounded-full bg-[#0F766E] animate-pulse shrink-0" />
-            <span className="text-[10px] sm:text-xs font-semibold tracking-normal sm:tracking-wider text-teal-950 dark:text-teal-200 uppercase truncate">
-              Verified Student Accommodation Platform
-            </span>
-          </motion.div>
-
+        <div className="relative z-10 w-full max-w-4xl px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-12 md:pt-10 md:pb-20 -mt-2 sm:-mt-4 md:-mt-8 text-center">
           {/* Heading with Restored Split-Phrase Reveal */}
           <motion.h1
-            initial={{ opacity: 0, y: 25 }}
+            initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
             className="text-3xl xs:text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-bold text-slate-900 dark:text-white font-display leading-[1.12] sm:leading-[1.1] tracking-tight break-words"
@@ -399,97 +386,99 @@ export default function PublicHomePage() {
                   {/* Grid background */}
                   <rect width="100%" height="100%" fill="url(#mapGrid)" opacity="0.15" />
 
-                  {/* Concentric radar rings with continuous subtle pulse & ripple - Cross-platform SVG SMIL */}
+                  {/* Concentric radar rings - crisp, layered & hardware-accelerated */}
                   <circle
                     cx="300"
                     cy="175"
                     r="55"
                     fill="none"
                     stroke="#0F766E"
-                    strokeWidth="1.5"
+                    strokeWidth="1.25"
                     strokeDasharray="4 4"
-                  >
-                    <animate attributeName="r" values="50;65;50" dur="4s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" values="0.2;0.45;0.2" dur="4s" repeatCount="indefinite" />
-                  </circle>
+                    opacity="0.32"
+                  />
                   <circle
                     cx="300"
                     cy="175"
                     r="115"
                     fill="none"
                     stroke="#0F766E"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 4"
-                  >
-                    <animate attributeName="r" values="110;125;110" dur="4s" begin="1s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" values="0.12;0.3;0.12" dur="4s" begin="1s" repeatCount="indefinite" />
-                  </circle>
+                    strokeWidth="1.25"
+                    strokeDasharray="5 5"
+                    opacity="0.22"
+                  />
                   <circle
                     cx="300"
                     cy="175"
                     r="175"
                     fill="none"
                     stroke="#0F766E"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 4"
-                  >
-                    <animate attributeName="r" values="170;185;170" dur="4s" begin="2s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" values="0.06;0.2;0.06" dur="4s" begin="2s" repeatCount="indefinite" />
-                  </circle>
-                  {/* Subtle Radar Pulse Wave */}
+                    strokeWidth="1.25"
+                    strokeDasharray="6 6"
+                    opacity="0.14"
+                  />
                   <circle
                     cx="300"
                     cy="175"
-                    r="35"
+                    r="235"
                     fill="none"
                     stroke="#0F766E"
-                    strokeWidth="1.5"
-                  >
-                    <animate attributeName="r" values="35;185" dur="3.5s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" values="0.45;0" dur="3.5s" repeatCount="indefinite" />
-                  </circle>
+                    strokeWidth="1"
+                    strokeDasharray="6 6"
+                    opacity="0.08"
+                  />
 
-                  {/* Connection Lines from nodes to central hub */}
+                  {/* Connection Lines from nodes to central hub with streaming dash animation */}
                   {[
-                    { x: 95, y: 80, delay: 0.2 },
-                    { x: 220, y: 60, delay: 0.25 },
-                    { x: 500, y: 85, delay: 0.3 },
-                    { x: 485, y: 265, delay: 0.35 },
-                    { x: 105, y: 265, delay: 0.4 },
-                    { x: 275, y: 305, delay: 0.45 },
+                    { x: 95, y: 80, delay: 0 },
+                    { x: 220, y: 60, delay: 0.2 },
+                    { x: 500, y: 85, delay: 0.4 },
+                    { x: 485, y: 265, delay: 0.6 },
+                    { x: 105, y: 265, delay: 0.8 },
+                    { x: 275, y: 305, delay: 1.0 },
                   ].map((line, idx) => (
-                    <motion.path
+                    <path
                       key={`map-line-${idx}`}
                       d={`M ${line.x} ${line.y} L 300 175`}
                       stroke="#0F766E"
                       strokeWidth="1.75"
                       strokeDasharray="4 4"
                       fill="none"
-                      initial={{ opacity: 0 }}
-                      whileInView={{ opacity: 0.4 }}
-                      viewport={{ once: true, amount: 0.05 }}
-                      transition={{ duration: 0.8, delay: line.delay }}
+                      className="map-stream-line"
+                      opacity="0.4"
+                      style={{ animationDelay: `${line.delay}s` }}
                     />
                   ))}
 
-                  {/* 6 Location Nodes with interactive beacon pins */}
+                  {/* 6 Location Nodes with active beacon ping rings & cross-platform CSS float */}
                   {[
                     { x: 95, y: 80, label: 'Koramangala', labelX: 110, labelY: 84, delay: 0 },
-                    { x: 220, y: 60, label: 'Indiranagar', labelX: 235, labelY: 64, delay: 0.4 },
-                    { x: 500, y: 85, label: 'HSR Layout', labelX: 405, labelY: 89, delay: 0.8 },
-                    { x: 485, y: 265, label: 'BTM Layout', labelX: 390, labelY: 269, delay: 1.2 },
-                    { x: 105, y: 265, label: 'Jayanagar', labelX: 120, labelY: 269, delay: 1.6 },
-                    { x: 275, y: 305, label: 'JP Nagar', labelX: 290, labelY: 309, delay: 2.0 },
+                    { x: 220, y: 60, label: 'Indiranagar', labelX: 235, labelY: 64, delay: 0.5 },
+                    { x: 500, y: 85, label: 'HSR Layout', labelX: 405, labelY: 89, delay: 1.0 },
+                    { x: 485, y: 265, label: 'BTM Layout', labelX: 390, labelY: 269, delay: 1.5 },
+                    { x: 105, y: 265, label: 'Jayanagar', labelX: 120, labelY: 269, delay: 2.0 },
+                    { x: 275, y: 305, label: 'JP Nagar', labelX: 290, labelY: 309, delay: 2.5 },
                   ].map((node, idx) => (
-                    <motion.g
+                    <g
                       key={`map-node-${idx}`}
-                      style={{ transformBox: 'fill-box', transformOrigin: 'center' }}
-                      animate={{ y: [0, -4, 0] }}
-                      transition={{ duration: 3, repeat: Infinity, ease: 'easeInOut', delay: node.delay }}
+                      className="map-node-float cursor-default"
+                      style={{
+                        animationDelay: `${node.delay}s`,
+                      }}
                     >
-                      <circle cx={node.x} cy={node.y} r="8" fill="#0F766E" opacity="0.2" />
+                      {/* Active beacon pulse ring */}
+                      <motion.circle
+                        cx={node.x}
+                        cy={node.y}
+                        r={8}
+                        fill="#0F766E"
+                        animate={{ r: [6, 12, 6], opacity: [0.35, 0.08, 0.35] }}
+                        transition={{ duration: 2.8, repeat: Infinity, ease: 'easeInOut', delay: node.delay }}
+                      />
+                      {/* Pin point */}
                       <circle cx={node.x} cy={node.y} r="4.5" fill="#0F766E" />
                       <circle cx={node.x} cy={node.y} r="2" fill="#FFFFFF" />
+                      {/* Label Pill */}
                       <rect
                         x={node.labelX - 4}
                         y={node.labelY - 11}
@@ -511,18 +500,25 @@ export default function PublicHomePage() {
                       >
                         {node.label}
                       </text>
-                    </motion.g>
+                    </g>
                   ))}
 
                   {/* Central Hub in SVG */}
                   <g>
-                    <circle cx="300" cy="175" r="32" fill="#0F766E" opacity="0.15" />
+                    <circle cx="300" cy="175" r="28" fill="#0F766E" opacity="0.12" />
                   </g>
                 </svg>
 
-                {/* Central Hub Overlay: Guaranteed cross-platform positioning without foreignObject bugs */}
+                {/* Central Hub Overlay: Guaranteed cross-platform positioning with smooth hardware-accelerated radar ripples (iOS + Android) */}
                 <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-10 flex items-center justify-center">
-                  <div className="w-12 h-12 sm:w-14 sm:h-14 bg-gradient-to-br from-[#0F766E] to-[#042F2E] rounded-full flex items-center justify-center shadow-xl ring-4 ring-teal-500/25">
+                  {/* Radar Wave 1: Fast expanding ripple */}
+                  <div className="absolute w-24 h-24 sm:w-28 sm:h-28 rounded-full border border-teal-500/35 bg-teal-500/10 animate-ping [animation-duration:3s]" />
+                  {/* Radar Wave 2: Slower secondary breathing wave */}
+                  <div className="absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border border-dashed border-teal-500/25 animate-pulse [animation-duration:2.5s]" />
+                  {/* Ambient Soft Glow */}
+                  <div className="absolute w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-teal-400/20 blur-md" />
+                  {/* Central Hub Icon Badge */}
+                  <div className="relative w-12 h-12 sm:w-14 sm:h-14 bg-gradient-to-br from-[#0F766E] to-[#042F2E] rounded-full flex items-center justify-center shadow-xl ring-4 ring-teal-500/30">
                     <Building2 className="h-6 w-6 sm:h-7 sm:w-7 text-white" />
                   </div>
                 </div>
