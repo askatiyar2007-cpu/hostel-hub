@@ -44,6 +44,11 @@ import {
 import { supabase } from "@/lib/supabase/client";
 import { useAuth } from "@/lib/auth/context";
 import { cn } from "@/lib/utils";
+import {
+  resolveAuthoritativeStudentAllocation,
+  getFeeDisplayMeta,
+  parseLocalDateOnly,
+} from "@/lib/utils/student-allocation";
 
 
 function formatFeeTitle(monthYear?: string, dueDate?: string): string {
@@ -92,130 +97,36 @@ const COMPLAINT_CATEGORY_CONFIG: Record<string, { label: string; icon: React.Ele
 
 // Root Page Entry
 export default function StudentDashboardPage() {
-  const { profile, loading: isAuthLoading } = useAuth();
+  const { profile, user, loading: isAuthLoading } = useAuth();
 
-  // 1. Fetch authenticated student record
-  const { data: studentRecord, isLoading: isStudentLoading } = useQuery({
-    queryKey: ["student-record", profile?.id],
-    enabled: !!profile?.id,
-    queryFn: async () => {
-      // Direct lookup by profile_id
-      const { data, error } = await supabase
-        .from('students')
-        .select('id, profile_id, status, created_at')
-        .eq('profile_id', profile!.id)
-        .maybeSingle();
-
-      if (error) {
-        console.error("[Dashboard] Error fetching student record by profile_id:", error);
-      }
-      if (data) return data;
-
-      // Fallback: lookup by student_email if student signed up with Google/email
-      if (profile?.email) {
-        const { data: emailData, error: emailErr } = await supabase
-          .from('students')
-          .select('id, profile_id, status, created_at')
-          .eq('student_email', profile.email)
-          .maybeSingle();
-
-        if (!emailErr && emailData) {
-          if (!emailData.profile_id) {
-            await supabase
-              .from('students')
-              .update({ profile_id: profile!.id })
-              .eq('id', emailData.id);
-          }
-          return emailData;
-        }
-      }
-
-      return null;
-    }
-  });
-
-  // 2. Fetch active room allocation with joined room and hostel
-  const { data: allocation, isLoading: isAllocLoading } = useQuery({
-    queryKey: ['active-allocation-simple', studentRecord?.id, profile?.id],
-    enabled: !!profile?.id && !isStudentLoading,
-    queryFn: async () => {
-      // Find candidate student identifiers
-      const candidateIds: string[] = [profile!.id];
-      if (studentRecord?.id) candidateIds.push(studentRecord.id);
-
-      // Query room_allocations by candidate IDs or email with joined rooms and hostels
-      let alloc: any = null;
-
-      const { data: allocList, error: allocErr } = await supabase
-        .from('room_allocations')
-        .select('*, rooms(*, hostels(*))')
-        .in('student_id', candidateIds)
-        .eq('active', true)
-        .order('created_at', { ascending: false })
-        .limit(1);
-
-      if (!allocErr && allocList && allocList.length > 0) {
-        alloc = allocList[0];
-      }
-
-      if (!alloc && profile?.email) {
-        const { data: emailAllocs } = await supabase
-          .from('room_allocations')
-          .select('*, rooms(*, hostels(*))')
-          .ilike('student_email', profile.email)
-          .eq('active', true)
-          .order('created_at', { ascending: false })
-          .limit(1);
-
-        if (emailAllocs && emailAllocs.length > 0) {
-          alloc = emailAllocs[0];
-        }
-      }
-
-      if (!alloc) return null;
-
-      // Extract joined hostels reference if already loaded
-      if (alloc.rooms && !alloc.hostels) {
-        alloc.hostels = (alloc.rooms as any).hostels;
-      }
-
-      // Safe fallback: fetch room details if not already loaded in join
-      if (alloc.room_id && (!alloc.rooms || !alloc.hostels)) {
-        const { data: roomData, error: roomError } = await supabase
-          .from('rooms')
-          .select('*, hostels(*)')
-          .eq('id', alloc.room_id)
-          .maybeSingle();
-
-        if (roomError) {
-          console.error('[Dashboard] Error fetching room details for allocation:', roomError);
-          return {
-            ...alloc,
-            rooms: null,
-            hostels: null,
-          };
-        }
-
-        return {
-          ...alloc,
-          rooms: roomData,
-          hostels: roomData?.hostels,
-        };
-      }
-
-      return alloc;
-    },
+  // Resolve student record and active room allocation using unified authoritative helper
+  const {
+    data: resolvedAllocationData,
+    isLoading: isAllocLoading,
+  } = useQuery({
+    queryKey: ['active-allocation-simple', profile?.id, user?.id, profile?.email || user?.email],
+    enabled: !!(profile?.id || user?.id || profile?.email || user?.email),
+    queryFn: () =>
+      resolveAuthoritativeStudentAllocation({
+        supabase,
+        profileId: profile?.id,
+        userId: user?.id,
+        email: profile?.email || user?.email,
+      }),
     staleTime: 10 * 1000,
-    refetchOnMount: true
+    refetchOnMount: true,
   });
 
-  // 3. Fetch pending room request if no active allocation exists
+  const studentRecord = resolvedAllocationData?.studentRecord ?? null;
+  const candidateStudentIds = resolvedAllocationData?.candidateStudentIds ?? [];
+  const allocation = resolvedAllocationData?.allocation ?? null;
+
+  // Fetch pending room request if no active allocation exists
   const { data: pendingRequest, isLoading: isPendingReqLoading } = useQuery({
     queryKey: ['student-pending-request', studentRecord?.id || profile?.id],
-    enabled: (!!studentRecord?.id || !!profile?.id) && !allocation,
+    enabled: (!!studentRecord?.id || !!profile?.id) && !isAllocLoading && !allocation,
     queryFn: async () => {
-      const candidateIds = [profile!.id];
-      if (studentRecord?.id) candidateIds.push(studentRecord.id);
+      const candidateIds = Array.from(new Set([...candidateStudentIds, profile?.id, studentRecord?.id].filter(Boolean)));
 
       const { data, error } = await supabase
         .from('room_requests')
@@ -254,7 +165,7 @@ export default function StudentDashboardPage() {
   });
 
   // Loading State
-  if (isAuthLoading || isStudentLoading || isAllocLoading) {
+  if (isAuthLoading || isAllocLoading) {
     return (
       <div className="flex h-96 items-center justify-center">
         <div className="flex flex-col items-center gap-3">
@@ -530,18 +441,21 @@ export function ActiveResidentDashboard({
   const [isCheckoutDialogOpen, setIsCheckoutDialogOpen] = useState(false);
 
   // 1. Fetch Student Fees with joined payments
+  const effectiveFeeStudentIds = Array.from(
+    new Set([studentId, allocation?.student_id, profile?.id, user?.id].filter(Boolean))
+  );
   const { data: feesData } = useQuery({
     queryKey: ["student-fees-with-payments", studentId, allocation?.id],
-    enabled: !!studentId && !!allocation?.id,
+    enabled: !!allocation?.id && effectiveFeeStudentIds.length > 0,
     queryFn: async () => {
       // Fetch Student Fees and payments concurrently
       const [feesRes, paymentsRes] = await Promise.all([
         supabase
-          .from('student_fees').select('*').eq('student_id', studentId).eq('allocation_id', allocation.id).order('due_date', { ascending: true }),
+          .from('student_fees').select('*').eq('allocation_id', allocation.id).order('due_date', { ascending: true }),
         supabase
           .from('payments')
           .select('*')
-          .eq('student_id', studentId),
+          .in('student_id', effectiveFeeStudentIds),
       ]);
 
       if (feesRes.error) {
@@ -728,25 +642,35 @@ export function ActiveResidentDashboard({
   // Financial calculations
   const hasPaidDeposit = allocation?.deposit_status === 'paid' || 
     (depositPayments && depositPayments.some((p: any) => p.payment_status === 'completed' || p.status === 'completed'));
-  const depositStatus = hasPaidDeposit ? 'Paid' : 'Pending';
-  const depositAmount = Number(room?.security_deposit ?? allocation?.deposit_amount ?? 5000);
+  const configuredDeposit = room?.security_deposit !== null && room?.security_deposit !== undefined
+    ? Number(room.security_deposit)
+    : allocation?.deposit_amount !== null && allocation?.deposit_amount !== undefined
+    ? Number(allocation.deposit_amount)
+    : 0;
+  const depositAmount = configuredDeposit;
+  const depositStatus = hasPaidDeposit
+    ? 'Paid'
+    : depositAmount === 0
+    ? 'No Deposit'
+    : 'Pending';
 
   const currentMonthFee = feesData?.currentMonthFee;
   const currentRentAmount = currentMonthFee
     ? Number(currentMonthFee.amount_due ?? currentMonthFee.amount ?? room?.rent ?? 0)
     : Number(room?.rent ?? 0);
-
-  const monthlyRentStatus = currentMonthFee
-    ? currentMonthFee.status === 'paid'
-      ? 'Paid'
-      : currentMonthFee.status === 'pending_verification'
-      ? 'Pending Verification'
-      : currentMonthFee.status === 'overdue'
-      ? 'Overdue'
-      : 'Pending'
-    : 'Pending';
+  const actualMonthlyRent = room?.rent !== null && room?.rent !== undefined
+    ? Number(room.rent)
+    : currentRentAmount;
 
   const totalOutstanding = (feesData?.total_due || 0);
+  const overdueFeesCount = (feesData?.fees || []).filter(
+    (f: any) => getFeeDisplayMeta(f).category === 'overdue'
+  ).length;
+  const pendingBillsCount = (feesData?.fees || []).filter((f: any) => {
+    const cat = getFeeDisplayMeta(f).category;
+    return cat === 'overdue' || cat === 'pending' || cat === 'upcoming' || cat === 'partially_paid';
+  }).length;
+  const currentMonthMeta = currentMonthFee ? getFeeDisplayMeta(currentMonthFee) : null;
   const activeComplaints = complaints.filter((c: any) => c.status !== 'resolved' && c.status !== 'closed');
 
   return (
@@ -924,7 +848,7 @@ export function ActiveResidentDashboard({
 
       {/* 3. Four Student Living Essentials Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5">
-        {/* Card 1: Monthly Rent Status */}
+        {/* Card 1: Monthly Rent & Separate Total Outstanding */}
         <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-xs hover:border-teal-500/30 transition-all rounded-2xl">
           <CardContent className="p-3.5 sm:p-4">
             <div className="flex items-center justify-between mb-2">
@@ -933,18 +857,30 @@ export function ActiveResidentDashboard({
                 <CreditCard className="h-4 w-4" />
               </div>
             </div>
-            <div className="space-y-0.5">
+            <div className="space-y-1">
               <h3 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                {totalOutstanding > 0 ? formatCurrency(totalOutstanding) : formatCurrency(currentRentAmount)}
+                {formatCurrency(actualMonthlyRent)}
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400 ml-1">/mo</span>
               </h3>
-              <div className="flex items-center justify-between text-xs pt-1">
+              <p className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                {totalOutstanding > 0
+                  ? `Total Outstanding: ${formatCurrency(totalOutstanding)} (${pendingBillsCount} ${pendingBillsCount === 1 ? 'bill' : 'bills'})`
+                  : 'Total Outstanding: ₹0'}
+              </p>
+              <div className="flex items-center justify-between text-xs pt-0.5">
                 <span className={cn(
                   "font-semibold px-2 py-0.5 rounded-full text-[10px]",
                   totalOutstanding === 0
                     ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800"
-                    : "bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-500 border border-amber-200 dark:border-amber-500/20"
+                    : overdueFeesCount > 0
+                    ? "bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800"
+                    : currentMonthMeta?.badgeClass || "bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-500 border border-amber-200 dark:border-amber-500/20"
                 )}>
-                  {totalOutstanding === 0 ? "Rent Up to Date" : `${monthlyRentStatus} (${feesData?.pendingFees?.length || 1} Due)`}
+                  {totalOutstanding === 0
+                    ? 'Rent Up to Date'
+                    : overdueFeesCount > 0
+                    ? `${overdueFeesCount} Overdue`
+                    : currentMonthMeta?.label || 'Pending'}
                 </span>
                 <Link href="/student/bills" className="font-semibold text-teal-600 dark:text-teal-400 hover:text-teal-700 dark:hover:text-teal-300 inline-flex items-center gap-0.5 text-xs">
                   Bills <ChevronRight className="h-3 w-3" />
@@ -1027,11 +963,15 @@ export function ActiveResidentDashboard({
                   "font-semibold px-2 py-0.5 rounded-full text-[10px]",
                   depositStatus === 'Paid'
                     ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800"
+                    : depositStatus === 'No Deposit'
+                    ? "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
                     : "bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-500 border border-amber-200 dark:border-amber-500/20"
                 )}>
                   {depositStatus}
                 </span>
-                <span className="text-slate-400 dark:text-slate-500 font-medium text-[11px]">Refundable</span>
+                <span className="text-slate-500 dark:text-slate-400 font-medium text-[11px]">
+                  {depositAmount === 0 && !hasPaidDeposit ? 'Not required' : 'Refundable'}
+                </span>
               </div>
             </div>
           </CardContent>
@@ -1062,9 +1002,15 @@ export function ActiveResidentDashboard({
             {feesData?.fees && feesData.fees.length > 0 ? (
               <div className="space-y-2">
                 {feesData.fees.slice(0, 4).map((fee: any) => {
-                  const isPaid = fee.status === 'paid';
-                  const isPendingVerif = fee.status === 'pending_verification';
-                  const isOverdue = fee.status === 'overdue' || (!isPaid && !isPendingVerif && fee.due_date && new Date(fee.due_date).getTime() < Date.now());
+                  const displayMeta = getFeeDisplayMeta(fee);
+                  const isPaid = displayMeta.category === 'paid';
+                  const formattedDueDate = fee.due_date
+                    ? (parseLocalDateOnly(fee.due_date) || new Date(fee.due_date)).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                      })
+                    : null;
 
                   return (
                     <div
@@ -1072,22 +1018,19 @@ export function ActiveResidentDashboard({
                       className="p-3 rounded-xl bg-slate-50 dark:bg-white/[0.03] hover:bg-slate-100/70 dark:hover:bg-white/[0.06] transition-colors flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
                             {formatFeeTitle(fee.month_year, fee.due_date)}
                           </p>
                           <span className={cn(
-                            "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize shrink-0",
-                            isPaid ? "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300" :
-                            isOverdue ? "bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300" :
-                            isPendingVerif ? "bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300" :
-                            "bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300"
+                            "text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0",
+                            displayMeta.badgeClass
                           )}>
-                            {fee.status.replace('_', ' ')}
+                            {displayMeta.label}
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          {fee.due_date ? `Due: ${new Date(fee.due_date).toLocaleDateString()}` : 'Monthly invoice'}
+                          {formattedDueDate ? `Due: ${formattedDueDate}` : 'Monthly invoice'}
                           {fee.payment_method && ` • ${fee.payment_method.toUpperCase()}`}
                         </p>
                       </div>

@@ -18,6 +18,22 @@ import {
   ExternalLink
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import {
+  extractReceiptUrlFromNotes,
+  isPdfReceiptUrl,
+  stripReceiptMarkerFromNotes,
+} from '@/lib/utils/payment-receipt';
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  if (size <= 0 || items.length === 0) return [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+const UUID_BATCH_SIZE = 40;
 
 export default function OwnerPaymentsDashboard() {
   const { profile, user } = useAuth();
@@ -25,6 +41,7 @@ export default function OwnerPaymentsDashboard() {
   const [hostels, setHostels] = useState<any[]>([]);
   const [selectedHostelId, setSelectedHostelId] = useState<string>('all');
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   // Filter & Search states
   const [searchTerm, setSearchTerm] = useState('');
@@ -44,6 +61,7 @@ export default function OwnerPaymentsDashboard() {
     const ownerId = user?.id || profile?.user_id;
     if (!ownerId) return;
     setLoading(true);
+    setFetchError(null);
     try {
       // 1. Fetch Owner's Hostels
       const { data: hostelsData, error: hostelsError } = await supabase
@@ -73,56 +91,67 @@ export default function OwnerPaymentsDashboard() {
       const activeCount = new Set(activeAllocations?.map((a: any) => a.student_id) || []).size;
       setActiveStudentsCount(activeCount);
 
-      // 3. Fetch Student Fees for these hostels
-      const { data: feesData, error: feesError } = await supabase
-        .from('student_fees')
-        .select('id, amount, amount_due, due_date, status, student_id, hostel_id, month_year, allocation_id')
-        .in('hostel_id', hostelIds)
-        .order('due_date', { ascending: false });
+      // 3. Fetch ALL Student Fees for these hostels (paginated in 1000-row pages so large datasets are never truncated)
+      const feesData: any[] = [];
+      const PAGE_SIZE = 1000;
+      let pageFrom = 0;
+      while (true) {
+        const { data: pageRows, error: feesError } = await supabase
+          .from('student_fees')
+          .select('id, amount, amount_due, due_date, status, student_id, hostel_id, month_year, allocation_id')
+          .in('hostel_id', hostelIds)
+          .order('due_date', { ascending: false })
+          .range(pageFrom, pageFrom + PAGE_SIZE - 1);
 
-      if (feesError) throw feesError;
-
-      // Extract unique IDs for separate batch queries to let frontend join the data
-      const studentIds = Array.from(new Set(feesData?.map((f: any) => f.student_id).filter(Boolean) || []));
-      const allocationIds = Array.from(new Set(feesData?.map((f: any) => f.allocation_id).filter(Boolean) || []));
-      const feeIds = feesData?.map((f: any) => f.id) || [];
-
-      // 4. Batch Fetch Students & Profiles
-      let studentsData: any[] = [];
-      let directProfilesData: any[] = [];
-      if (studentIds.length > 0) {
-        const { data, error } = await supabase
-          .from('students')
-          .select(`
-            id,
-            profile_id,
-            college,
-            course,
-            year,
-            profiles (
-              id,
-              user_id,
-              full_name,
-              email,
-              phone_number
-            )
-          `)
-          .in('id', studentIds);
-        if (error) console.warn('[Payments] students query warning:', error);
-        studentsData = data ?? [];
-
-        // Also fetch from profiles directly in case student_id is a profile_id
-        const { data: profs } = await supabase
-          .from('profiles')
-          .select('id, user_id, full_name, email, phone_number')
-          .in('id', studentIds);
-        directProfilesData = profs ?? [];
+        if (feesError) throw feesError;
+        if (!pageRows || pageRows.length === 0) break;
+        feesData.push(...pageRows);
+        if (pageRows.length < PAGE_SIZE) break;
+        pageFrom += PAGE_SIZE;
       }
 
-      // 5. Batch Fetch Room Allocations & Rooms
-      let allocationsData: any[] = [];
-      if (allocationIds.length > 0) {
-        const { data, error } = await supabase
+      // Extract unique IDs for safe chunked batch queries (avoids PostgREST URL length limits with 250+ UUIDs)
+      const studentIds = Array.from(new Set(feesData.map((f: any) => f.student_id).filter(Boolean)));
+      const allocationIds = Array.from(new Set(feesData.map((f: any) => f.allocation_id).filter(Boolean)));
+      const feeIds = Array.from(new Set(feesData.map((f: any) => f.id).filter(Boolean)));
+
+      // 4. Chunked Batch Fetch Students & Profiles
+      const studentsData: any[] = [];
+      const directProfilesData: any[] = [];
+      for (const idChunk of chunkArray(studentIds, UUID_BATCH_SIZE)) {
+        const [{ data: stuChunk, error: stuErr }, { data: profChunk, error: profErr }] = await Promise.all([
+          supabase
+            .from('students')
+            .select(`
+              id,
+              profile_id,
+              college,
+              course,
+              year,
+              profiles (
+                id,
+                user_id,
+                full_name,
+                email,
+                phone_number
+              )
+            `)
+            .in('id', idChunk),
+          supabase
+            .from('profiles')
+            .select('id, user_id, full_name, email, phone_number')
+            .in('id', idChunk),
+        ]);
+        if (stuErr) console.warn('[Payments] students query warning:', stuErr);
+        if (profErr) console.warn('[Payments] profiles query warning:', profErr);
+        if (stuChunk) studentsData.push(...stuChunk);
+        if (profChunk) directProfilesData.push(...profChunk);
+      }
+
+      // 5. Chunked Batch Fetch Room Allocations & Rooms
+      const allocationsData: any[] = [];
+      for (const allocChunk of chunkArray(allocationIds, UUID_BATCH_SIZE)) {
+        const { data: allocRows, error: allocErr } = await supabase
           .from('room_allocations')
           .select(`
             id,
@@ -134,21 +163,45 @@ export default function OwnerPaymentsDashboard() {
               room_number
             )
           `)
-          .in('id', allocationIds);
-        if (error) throw error;
-        allocationsData = data ?? [];
+          .in('id', allocChunk);
+        if (allocErr) throw allocErr;
+        if (allocRows) allocationsData.push(...allocRows);
       }
 
-      // 6. Batch Fetch Payments
-      let paymentsData: any[] = [];
-      if (feeIds.length > 0) {
-        const { data, error } = await supabase
-          .from('payments')
-          .select('id, fee_id, amount_paid, payment_method, reference_number, payment_status, paid_date, notes, proof_url, auto_verified, gateway_order_id')
-          .in('fee_id', feeIds);
-        if (error) throw error;
-        paymentsData = data ?? [];
+      // 6. Chunked Batch Fetch Payments matching either fee_id or student_fees_id
+      const PAYMENT_SELECT_COLUMNS =
+        'id, fee_id, student_fees_id, amount_paid, amount, payment_method, payment_mode, gateway_payment_id, reference_number, payment_status, status, paid_date, notes, gateway_order_id';
+      const paymentsById = new Map<string, any>();
+      for (const feeChunk of chunkArray(feeIds, UUID_BATCH_SIZE)) {
+        const [byFeeIdRes, byStudentFeeIdRes] = await Promise.all([
+          supabase
+            .from('payments')
+            .select(PAYMENT_SELECT_COLUMNS)
+            .in('fee_id', feeChunk),
+          supabase
+            .from('payments')
+            .select(PAYMENT_SELECT_COLUMNS)
+            .in('student_fees_id', feeChunk),
+        ]);
+
+        if (byFeeIdRes.error) throw byFeeIdRes.error;
+        if (byStudentFeeIdRes.error) throw byStudentFeeIdRes.error;
+
+        for (const p of [...(byFeeIdRes.data ?? []), ...(byStudentFeeIdRes.data ?? [])]) {
+          if (p?.id) {
+            const extractedReceiptUrl = extractReceiptUrlFromNotes(p.notes);
+            paymentsById.set(p.id, {
+              ...p,
+              amount_paid: p.amount_paid ?? p.amount,
+              paid_date: p.paid_date ?? null,
+              payment_status: p.payment_status ?? p.status,
+              receipt_url: extractedReceiptUrl,
+              clean_notes: stripReceiptMarkerFromNotes(p.notes),
+            });
+          }
+        }
       }
+      const paymentsData = Array.from(paymentsById.values());
 
       // Create maps for fast O(1) lookups
       const hostelsMap = new Map(hostelsData.map((h) => [h.id, h]));
@@ -157,12 +210,14 @@ export default function OwnerPaymentsDashboard() {
       const allocationsMap = new Map(allocationsData.map((a) => [a.id, a]));
 
       // Map backend fields to local format with frontend joins
-      const formattedFees = (feesData ?? []).map((fee: any) => {
+      const formattedFees = feesData.map((fee: any) => {
         const student = studentsMap.get(fee.student_id) || null;
         const directProfile = directProfilesMap.get(fee.student_id) || null;
         const allocation = allocationsMap.get(fee.allocation_id) || null;
         const hostel = hostelsMap.get(fee.hostel_id) || null;
-        const feePayments = paymentsData.filter((p: any) => p.fee_id === fee.id);
+        const feePayments = paymentsData.filter(
+          (p: any) => p.fee_id === fee.id || p.student_fees_id === fee.id
+        );
 
         // Find latest/active payment record
         const payment = feePayments.length > 0
@@ -200,7 +255,7 @@ export default function OwnerPaymentsDashboard() {
 
         return {
           ...fee,
-          amount: fee.amount_due ?? fee.amount,
+          amount: Number(fee.amount_due ?? fee.amount ?? 0),
           billing_period: period,
           students: resolvedStudent,
           room_allocations: allocation,
@@ -212,8 +267,11 @@ export default function OwnerPaymentsDashboard() {
 
       setFees(formattedFees);
     } catch (err: any) {
-      console.error(err);
-      toast.error(err.message || 'Failed to fetch payments data');
+      console.error('[OwnerPayments] fetchData failed:', err);
+      const message = err?.message || 'Failed to fetch payments data';
+      setFetchError(message);
+      setFees([]);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
@@ -255,7 +313,7 @@ export default function OwnerPaymentsDashboard() {
           p_payment_method: 'cash',
           p_date: new Date().toISOString().split('T')[0],
           p_notes: 'Marked paid via bulk action',
-          p_verified_by: profile!.user_id
+          p_verified_by: (user?.id || profile?.user_id)!
         });
 
         if (paymentError) throw paymentError;
@@ -448,19 +506,39 @@ export default function OwnerPaymentsDashboard() {
         <div className="flex gap-2">
           <button
             onClick={handleExportCSV}
-            className="border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition bg-white"
+            disabled={!!fetchError || filteredFees.length === 0}
+            className="border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition bg-white disabled:opacity-50"
           >
             <Download size={14} /> Export CSV
           </button>
         </div>
       </div>
 
+      {fetchError ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-sm font-bold text-rose-900">Unable to load payment records</h2>
+              <p className="text-xs text-rose-700 mt-1">{fetchError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={fetchData}
+            className="bg-rose-600 hover:bg-rose-700 text-white font-semibold px-4 py-2 rounded-xl text-xs shadow-2xs transition shrink-0 cursor-pointer"
+          >
+            Retry Loading
+          </button>
+        </div>
+      ) : (
+        <>
       {/* Revenue Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         <div className="bg-white rounded-xl border border-slate-200/90 p-5 shadow-xs hover:shadow-md transition-all space-y-2 flex items-center justify-between">
           <div className="space-y-1">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Collected Rent</span>
-            <h3 className="text-2xl font-black text-emerald-600">₹{metrics.totalCollected.toLocaleString()}</h3>
+            <h3 className="text-2xl font-black text-emerald-600">₹{metrics.totalCollected.toLocaleString('en-IN')}</h3>
           </div>
           <div className="h-11 w-11 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600 shrink-0">
             <CheckCircle size={22} />
@@ -470,7 +548,7 @@ export default function OwnerPaymentsDashboard() {
         <div className="bg-white rounded-xl border border-slate-200/90 p-5 shadow-xs hover:shadow-md transition-all space-y-2 flex items-center justify-between">
           <div className="space-y-1">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Pending Dues</span>
-            <h3 className="text-2xl font-black text-amber-600">₹{metrics.pendingAmount.toLocaleString()}</h3>
+            <h3 className="text-2xl font-black text-amber-600">₹{metrics.pendingAmount.toLocaleString('en-IN')}</h3>
           </div>
           <div className="h-11 w-11 rounded-xl bg-amber-50 border border-amber-100 flex items-center justify-center text-amber-600 shrink-0">
             <Clock size={22} />
@@ -480,7 +558,7 @@ export default function OwnerPaymentsDashboard() {
         <div className="bg-white rounded-xl border border-slate-200/90 p-5 shadow-xs hover:shadow-md transition-all space-y-2 flex items-center justify-between">
           <div className="space-y-1">
             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Overdue Dues</span>
-            <h3 className="text-2xl font-black text-rose-600">₹{metrics.overdueAmount.toLocaleString()}</h3>
+            <h3 className="text-2xl font-black text-rose-600">₹{metrics.overdueAmount.toLocaleString('en-IN')}</h3>
           </div>
           <div className="h-11 w-11 rounded-xl bg-rose-50 border border-rose-100 flex items-center justify-center text-rose-600 font-bold shrink-0">
             <AlertCircle size={22} />
@@ -706,7 +784,10 @@ export default function OwnerPaymentsDashboard() {
                     <td className="py-3.5 px-2">
                       <div className="flex flex-col gap-1 items-start">
                         {(() => {
-                          const isOnline = fee.payment?.payment_method === 'knitpay' || fee.payment?.payment_method === 'online';
+                          const isOnline =
+                            fee.payment?.payment_method === 'knitpay' ||
+                            fee.payment?.payment_method === 'online' ||
+                            fee.payment?.payment_mode === 'gateway';
                           const isPaid = fee.status === 'paid';
                           const isPendingVerification = fee.status === 'pending_verification';
 
@@ -757,9 +838,10 @@ export default function OwnerPaymentsDashboard() {
                                 REJECTED ❌
                               </span>
                             )}
-                            {fee.payment.auto_verified && (
+                            {Boolean(fee.payment.gateway_payment_id) &&
+                              ['completed', 'verified'].includes(String(fee.payment.payment_status || fee.payment.status || '').toLowerCase()) && (
                               <span className="text-[9px] bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold px-1.5 py-0.5 rounded uppercase">
-                                Auto-Verified
+                                Gateway Verified
                               </span>
                             )}
                           </div>
@@ -809,7 +891,7 @@ export default function OwnerPaymentsDashboard() {
       {selectedFeeForMark && (
         <MarkPaidModal
           fee={selectedFeeForMark}
-          ownerProfileId={profile!.user_id}
+          ownerProfileId={(user?.id || profile?.user_id)!}
           onClose={() => setSelectedFeeForMark(null)}
           onSuccess={() => {
             setSelectedFeeForMark(null);
@@ -822,13 +904,15 @@ export default function OwnerPaymentsDashboard() {
       {selectedFeeForView && (
         <VerifyPaymentModal
           fee={selectedFeeForView}
-          ownerUserId={profile!.user_id}
+          ownerUserId={(user?.id || profile?.user_id)!}
           onClose={() => setSelectedFeeForView(null)}
           onSuccess={() => {
             setSelectedFeeForView(null);
             fetchData();
           }}
         />
+      )}
+        </>
       )}
     </div>
   );
@@ -1014,6 +1098,8 @@ interface VerifyPaymentModalProps {
 function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess }: VerifyPaymentModalProps) {
   const [loading, setLoading] = useState(false);
   const payment = fee.payment;
+  const receiptUrl = payment?.receipt_url ?? extractReceiptUrlFromNotes(payment?.notes);
+  const studentNotes = payment?.clean_notes !== undefined ? payment.clean_notes : stripReceiptMarkerFromNotes(payment?.notes);
   const expectedAmount = Number(fee.amount);
   const receivedAmount = Number(payment?.amount_paid || 0);
   const amountsMatch = expectedAmount === receivedAmount;
@@ -1094,17 +1180,17 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
             <div>
               <h4 className="font-bold text-xs uppercase tracking-wider text-zinc-400 mb-2">Uploaded Document</h4>
               <div className="aspect-[4/3] w-full border rounded-xl overflow-hidden bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center p-1 shadow-inner relative group">
-                {payment?.proof_url ? (
-                  payment.proof_url.toLowerCase().endsWith('.pdf') ? (
+                {receiptUrl ? (
+                  isPdfReceiptUrl(receiptUrl) ? (
                     <div className="flex flex-col items-center justify-center text-center p-4">
                       <FileText className="h-10 w-10 text-red-500 mb-2" />
                       <span className="font-bold text-xs">PDF Document Receipt</span>
-                      <a href={payment.proof_url} target="_blank" rel="noreferrer" className="text-primary hover:underline text-[10px] mt-2 font-semibold">Open PDF in new tab</a>
+                      <a href={receiptUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline text-[10px] mt-2 font-semibold">Open PDF in new tab</a>
                     </div>
                   ) : (
                     <>
-                      <img src={payment.proof_url} alt="Receipt proof" className="w-full h-full object-contain rounded-lg" />
-                      <a href={payment.proof_url} target="_blank" rel="noreferrer" className="absolute bottom-2 right-2 bg-black/60 hover:bg-black/85 text-white font-bold p-1.5 rounded-lg text-[10px] flex items-center gap-1 transition-all opacity-0 group-hover:opacity-100">
+                      <img src={receiptUrl} alt="Receipt proof" className="w-full h-full object-contain rounded-lg" />
+                      <a href={receiptUrl} target="_blank" rel="noreferrer" className="absolute bottom-2 right-2 bg-black/60 hover:bg-black/85 text-white font-bold p-1.5 rounded-lg text-[10px] flex items-center gap-1 transition-all opacity-0 group-hover:opacity-100">
                         Full View <ExternalLink size={10} />
                       </a>
                     </>
@@ -1118,10 +1204,10 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
               </div>
             </div>
 
-            {payment?.notes && (
+            {studentNotes && (
               <div className="bg-amber-50/50 dark:bg-amber-950/10 border border-amber-200/50 dark:border-amber-900/50 rounded-xl p-3 text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
                 <span className="font-bold block mb-0.5">Student Notes:</span>
-                <p className="italic">&ldquo;{payment.notes}&rdquo;</p>
+                <p className="italic">&ldquo;{studentNotes}&rdquo;</p>
               </div>
             )}
           </div>

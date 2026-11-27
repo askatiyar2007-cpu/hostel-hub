@@ -380,13 +380,13 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
         isCollapsed ? "left-0 md:left-20" : "left-0 md:left-64"
       )}>
         {/* Left Side: Sidebar Toggle & Branding */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           {/* Mobile Menu Button */}
           <Button 
             variant="ghost" 
             size="icon" 
             onClick={toggleMobileSidebar} 
-            className="md:hidden text-teal-300 hover:text-white hover:bg-white/10 rounded-xl cursor-pointer h-9 w-9 focus-visible:ring-2 focus-visible:ring-teal-400"
+            className="md:hidden text-teal-300 hover:text-white hover:bg-white/10 rounded-xl cursor-pointer h-9 w-9 focus-visible:ring-2 focus-visible:ring-teal-400 shrink-0"
             aria-label="Toggle navigation menu"
           >
             <Menu size={20} />
@@ -397,7 +397,7 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
             variant="ghost"
             size="icon"
             onClick={toggleSidebar}
-            className="hidden md:flex text-teal-300 hover:text-white hover:bg-white/10 rounded-xl cursor-pointer h-9 w-9 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 active:scale-95"
+            className="hidden md:flex text-teal-300 hover:text-white hover:bg-white/10 rounded-xl cursor-pointer h-9 w-9 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 active:scale-95 shrink-0"
             aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
@@ -405,14 +405,14 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
           </Button>
 
           {/* Desktop StayKosh Branding context */}
-          <StayKoshLogo size={28} theme="dark" badgeText="STUDENT" />
+          <StayKoshLogo size={28} theme="dark" badgeText="STUDENT" badgeClassName="hidden sm:inline-flex" className="min-w-0" />
         </div>
 
         {/* Center: Clean Empty Area */}
         <div className="flex-1" />
 
         {/* Right Side Actions: Theme Toggle | Notifications | Separator | Profile Menu */}
-        <div className="flex items-center gap-2.5 sm:gap-3 md:gap-3.5">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-3.5 shrink-0">
           {/* Quick Theme Toggle Button */}
           <button
             type="button"
@@ -420,7 +420,7 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
               const next = resolvedTheme === 'dark' ? 'light' : 'dark';
               setTheme(next);
             }}
-            className="flex h-9 w-9 items-center justify-center rounded-xl text-teal-300 hover:text-white hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-teal-300 hover:text-white hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 shrink-0"
             title={resolvedTheme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
             aria-label="Toggle visual theme"
           >
@@ -434,12 +434,12 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
           <div className="h-5 w-px bg-slate-700/80" aria-hidden="true" />
 
           {/* Profile Dropdown */}
-          <div>
+          <div className="shrink-0">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button 
                   type="button"
-                  className="flex items-center gap-2.5 py-1 px-2 rounded-xl hover:bg-white/10 active:bg-white/15 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 text-left group cursor-pointer"
+                  className="flex items-center gap-2 sm:gap-2.5 py-1 px-1.5 sm:px-2 rounded-xl hover:bg-white/10 active:bg-white/15 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-400 text-left group cursor-pointer shrink-0"
                   aria-label="Student account menu"
                 >
                   {/* Clean circular avatar */}

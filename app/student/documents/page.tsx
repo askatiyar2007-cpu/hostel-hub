@@ -1,71 +1,57 @@
 'use client';
 
 import React from 'react';
-import { FileText, Upload, ShieldCheck, Clock, Download, File } from 'lucide-react';
+import Link from 'next/link';
+import { FileText, ArrowRight, Info } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 
 export default function StudentDocumentsPage() {
-  const docs = [
-    { name: 'ID Proof (Aadhar/PAN)', status: 'Verified', date: '2024-01-15', type: 'ID' },
-    { name: 'College ID Card', status: 'Verified', date: '2024-01-15', type: 'Academic' },
-    { name: 'Local Guardian Photo', status: 'Pending', date: '2024-03-10', type: 'Photo' },
-  ];
-
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-slate-200/80">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-slate-200/80 dark:border-[#1a3d52]">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">Documents &amp; KYC</h1>
-          <p className="text-sm text-slate-500 mt-1">Manage your verified identity, college ID, and registration files.</p>
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            Documents &amp; KYC
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Identity and hostel registration documents associated with your stay.
+          </p>
         </div>
-        <Button variant="outline" className="rounded-xl border-slate-300 text-slate-700 hover:bg-slate-50 shadow-2xs font-semibold text-xs sm:text-sm">
-          <Upload className="mr-1.5 h-4 w-4 text-teal-600" />
-          Upload New
-        </Button>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {docs.map((doc, idx) => (
-          <Card key={idx} className="border border-slate-200 bg-white shadow-sm hover:shadow-md transition-shadow">
-            <CardContent className="p-6">
-              <div className="flex items-start gap-4">
-                <div className="h-12 w-12 rounded-xl bg-teal-50 border border-teal-200/60 text-teal-700 flex items-center justify-center shrink-0">
-                  <FileText className="h-6 w-6" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <h3 className="font-semibold text-slate-900 mb-1">{doc.name}</h3>
-                  <p className="text-xs text-slate-500 mb-2">{doc.type}</p>
-                  <div className="flex items-center gap-2">
-                    <span className={`flex items-center text-xs font-medium ${doc.status === 'Verified' ? 'text-green-600' : 'text-amber-600'}`}>
-                      {doc.status === 'Verified' ? <ShieldCheck size={12} className="mr-1" /> : <Clock size={12} className="mr-1" />}
-                      {doc.status}
-                    </span>
-                    <span className="text-xs text-slate-400">•</span>
-                    <span className="text-xs text-slate-500">{doc.date}</span>
-                  </div>
-                </div>
-              </div>
-              <div className="mt-4 pt-4 border-t border-slate-100">
-                <Button variant="ghost" size="sm" className="w-full rounded-lg text-slate-600 hover:text-slate-900">
-                  <Download className="mr-2 h-4 w-4" />
-                  Download
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
-      {/* Empty State Card for Additional Documents */}
-      <Card className="border border-dashed border-slate-300 bg-slate-50">
-        <CardContent className="p-8 text-center">
-          <div className="h-12 w-12 rounded-xl bg-slate-200 flex items-center justify-center mx-auto mb-4">
-            <File className="h-6 w-6 text-slate-400" />
+      {/* Honest Empty State - no fabricated mock records or non-functional buttons */}
+      <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-sm rounded-2xl">
+        <CardContent className="p-8 sm:p-12 text-center space-y-4">
+          <div className="h-14 w-14 rounded-2xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center mx-auto">
+            <FileText className="h-7 w-7" />
           </div>
-          <h3 className="font-semibold text-slate-900 mb-2">More Documents Coming Soon</h3>
-          <p className="text-sm text-slate-600 max-w-md mx-auto">Additional document types will be available based on your hostel requirements.</p>
+          <div className="space-y-1.5 max-w-md mx-auto">
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+              No Documents Available Online Yet
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              Self-service KYC uploads and downloadable agreements are not yet enabled in the student portal. Please coordinate directly with your hostel office for document submission or verification.
+            </p>
+          </div>
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#122b3b] border border-slate-200/80 dark:border-[#1a3d52] text-xs text-slate-600 dark:text-slate-300">
+            <Info className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />
+            <span>Need your payment receipts? View paid invoices under Bills.</span>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <Link href="/student/dashboard">
+              <Button variant="outline" className="rounded-xl border-slate-200 dark:border-[#1a3d52] text-slate-700 dark:text-slate-200 text-xs font-semibold">
+                Back to Dashboard
+              </Button>
+            </Link>
+            <Link href="/student/bills">
+              <Button className="rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold inline-flex items-center gap-1.5">
+                <span>View Fees &amp; Billing</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </Link>
+          </div>
         </CardContent>
       </Card>
     </div>

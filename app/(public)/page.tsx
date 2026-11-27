@@ -174,7 +174,7 @@ export default function PublicHomePage() {
     <div className="min-h-screen bg-[#FAFCFB] dark:bg-[#07131d] text-slate-900 dark:text-slate-100 selection:bg-teal-100 dark:selection:bg-teal-900 selection:text-teal-900 dark:selection:text-teal-100 overflow-x-clip">
 
       {/* 1. CINEMATIC HERO SECTION */}
-      <section ref={heroRef} className="relative flex md:items-center justify-center overflow-hidden md:min-h-screen pt-4 sm:pt-0">
+      <section ref={heroRef} className="relative flex items-center justify-center overflow-hidden min-h-[calc(100svh-5rem)] md:min-h-screen py-10 sm:py-12">
         <motion.div
           style={{ scale: heroScale, opacity: heroOpacity, y: heroY, rotate: heroRotate }}
           className="absolute inset-0 pointer-events-none"
@@ -242,41 +242,26 @@ export default function PublicHomePage() {
         </motion.div>
 
         {/* Hero Content Container */}
-        <div className="relative z-10 w-full max-w-4xl px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-12 md:pt-10 md:pb-20 -mt-2 sm:-mt-4 md:-mt-8 text-center">
-          {/* Heading with Restored Split-Phrase Reveal */}
+        <div className="relative z-10 w-full max-w-4xl px-4 sm:px-6 lg:px-8 pt-2 pb-10 md:py-12 text-center">
+          {/* Heading rendered immediately on first paint (no opacity-0 initial stall on narrow screens) */}
           <motion.h1
-            initial={{ opacity: 0, y: 20 }}
+            initial={false}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
+            transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
             className="text-3xl xs:text-4xl sm:text-6xl md:text-7xl lg:text-8xl font-bold text-slate-900 dark:text-white font-display leading-[1.12] sm:leading-[1.1] tracking-tight break-words"
           >
-            <motion.span
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.8, delay: 0.25 }}
-              className="block"
-            >
+            <span className="block">
               Find a place
-            </motion.span>
-            <motion.span
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.8, delay: 0.45 }}
-              className="text-[#0F766E] dark:text-teal-400 block mt-1"
-            >
+            </span>
+            <span className="text-[#0F766E] dark:text-teal-400 block mt-1">
               you'll love to call
-            </motion.span>
-            <motion.span
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.8, delay: 0.6 }}
-              className="relative inline-block text-[#0F766E] dark:text-teal-400"
-            >
+            </span>
+            <span className="relative inline-block text-[#0F766E] dark:text-teal-400">
               home.
               <motion.svg
-                initial={{ scaleX: 0 }}
+                initial={shouldReduceMotion ? false : { scaleX: 0 }}
                 animate={{ scaleX: 1 }}
-                transition={{ duration: 0.8, delay: 0.75, ease: 'easeOut' }}
+                transition={{ duration: 0.7, delay: 0.15, ease: 'easeOut' }}
                 className="absolute -bottom-1.5 sm:-bottom-2 left-0 w-full text-teal-400/50 -z-10 h-2 origin-left"
                 viewBox="0 0 100 12"
                 preserveAspectRatio="none"
@@ -284,26 +269,16 @@ export default function PublicHomePage() {
               >
                 <path d="M0,8 Q50,0 100,8 L100,12 Q50,4 0,12 Z" />
               </motion.svg>
-            </motion.span>
+            </span>
           </motion.h1>
 
           {/* Subtitle */}
-          <motion.p
-            initial={{ opacity: 0, y: 15 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.7, delay: 0.65 }}
-            className="text-sm sm:text-base md:text-lg text-slate-600 dark:text-slate-300 font-medium mt-4 sm:mt-6 max-w-xl mx-auto px-2 leading-relaxed"
-          >
+          <p className="text-sm sm:text-base md:text-lg text-slate-600 dark:text-slate-300 font-medium mt-4 sm:mt-6 max-w-xl mx-auto px-2 leading-relaxed">
             Discover verified student accommodations, compare rooms, and manage your entire stay — all in one modern platform.
-          </motion.p>
+          </p>
 
           {/* CTA Buttons with Restored Arrow Nudge Loop */}
-          <motion.div
-            initial={{ opacity: 0, y: 15 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.7, delay: 0.8 }}
-            className="flex flex-col sm:flex-row gap-3 sm:gap-4 justify-center mt-6 sm:mt-8 w-full max-w-xs sm:max-w-none mx-auto"
-          >
+          <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 justify-center mt-6 sm:mt-8 w-full max-w-xs sm:max-w-none mx-auto">
             <Link
               href="/find-hostel"
               className="group w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-full bg-[#0F766E] px-6 sm:px-8 py-3 sm:py-3.5 text-sm sm:text-base font-semibold text-white shadow-lg shadow-teal-900/15 hover:bg-teal-800 transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
@@ -322,13 +297,16 @@ export default function PublicHomePage() {
               href="/signup"
               className="w-full sm:w-auto inline-flex items-center justify-center rounded-full border border-slate-300 dark:border-slate-700 bg-white/90 dark:bg-[#0e222e]/90 px-6 sm:px-8 py-3 sm:py-3.5 text-sm sm:text-base font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#122b3b] hover:border-slate-400 dark:hover:border-slate-600 transition-all duration-300 shadow-sm"
             >
-              I'm a Hostel Owner
+              <span>I&apos;m a Hostel Owner</span>
             </Link>
-          </motion.div>
+          </div>
         </div>
 
-        {/* Scroll indicator (visible on tablet and desktop) */}
-        <div className="absolute bottom-6 sm:bottom-10 left-1/2 -translate-x-1/2 pointer-events-none hidden sm:block">
+        {/* Scroll indicator (hidden on mobile and short landscape/tablet viewports to prevent CTA overlap) */}
+        <div
+          data-testid="hero-scroll-indicator"
+          className="absolute bottom-6 sm:bottom-8 lg:bottom-10 left-1/2 -translate-x-1/2 pointer-events-none hidden [@media(min-width:640px)_and_(min-height:700px)]:block"
+        >
           <motion.div
             animate={{ y: [0, 6, 0] }}
             transition={{ duration: 2, repeat: Infinity, ease: 'easeInOut' }}

@@ -48,12 +48,60 @@ function formatBillingMonthLabel(my: string) {
   return my;
 }
 
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function getBillingPriorityRank(status: string, dueDate?: string): number {
+  const normalized = (status || 'pending').toLowerCase();
+  if (normalized === 'cancelled') return 5;
+  if (normalized === 'paid') return 4;
+  if (normalized === 'pending_verification') return 1;
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  let dueTime: number | null = null;
+  if (dueDate) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dueDate));
+    const parsed = match
+      ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+      : new Date(dueDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      parsed.setHours(0, 0, 0, 0);
+      dueTime = parsed.getTime();
+    }
+  }
+
+  if (normalized === 'overdue' || (dueTime !== null && dueTime < today.getTime())) {
+    return 0; // Highest urgency: Overdue / past-due unpaid bills
+  }
+  return 2; // Active / upcoming pending bills
+}
+
+function formatDueDateDisplay(dueDate?: string): string {
+  if (!dueDate) return '—';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dueDate));
+  const parsed = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date(dueDate);
+  if (Number.isNaN(parsed.getTime())) return dueDate;
+  return parsed.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export default function OwnerBillingPage() {
   const { user, profile } = useAuth();
   const [fees, setFees] = useState<FeeWithDetails[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'paid' | 'overdue' | 'pending_verification'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'paid' | 'overdue' | 'pending_verification' | 'cancelled'>('all');
   const [monthFilter, setMonthFilter] = useState<string>('all');
 
   const fetchFees = useCallback(async () => {
@@ -80,12 +128,12 @@ export default function OwnerBillingPage() {
       const hostelIds = hostelsData.map(h => h.id);
       const hostelsMap = new Map(hostelsData.map(h => [h.id, h.name]));
 
-      // 2. Fetch student_fees for all hostels of this owner
+      // 2. Fetch student_fees for all hostels of this owner (sorted soonest due first)
       const { data: feesData, error: feesError } = await supabase
         .from('student_fees')
         .select('id, month_year, amount_due, amount, due_date, status, created_at, paid_date, payment_method, hostel_id, student_id, allocation_id')
         .in('hostel_id', hostelIds)
-        .order('due_date', { ascending: false });
+        .order('due_date', { ascending: true });
 
       if (feesError) throw feesError;
 
@@ -104,16 +152,16 @@ export default function OwnerBillingPage() {
         });
       }
 
-      // 3. Batch fetch allocations, profiles, and students
+      // 3. Chunked batch fetch allocations, profiles, and students (avoids URL length overflow on large sets)
       const studentIds = Array.from(new Set((feesData || []).map(f => f.student_id).filter(Boolean)));
       const allocationIds = Array.from(new Set((feesData || []).map(f => f.allocation_id).filter(Boolean)));
 
       const allocationsMap = new Map<string, { student_name?: string; student_email?: string; room_number?: string }>();
-      if (allocationIds.length > 0) {
+      for (const chunk of chunkArray(allocationIds, 40)) {
         const { data: allocationsData } = await supabase
           .from('room_allocations')
           .select('id, student_name, student_email, room:rooms(room_number)')
-          .in('id', allocationIds);
+          .in('id', chunk);
 
         if (allocationsData) {
           allocationsData.forEach((a: any) => {
@@ -127,11 +175,18 @@ export default function OwnerBillingPage() {
       }
 
       const profilesMap = new Map<string, { full_name: string; email: string }>();
-      if (studentIds.length > 0) {
-        const { data: profilesData } = await supabase
-          .from('profiles')
-          .select('id, user_id, full_name, email')
-          .in('id', studentIds);
+      const studentsMap = new Map<string, { full_name: string; email: string }>();
+      for (const chunk of chunkArray(studentIds, 40)) {
+        const [{ data: profilesData }, { data: studentsData }] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select('id, user_id, full_name, email')
+            .in('id', chunk),
+          supabase
+            .from('students')
+            .select('id, profile_id, profiles(full_name, email)')
+            .in('id', chunk),
+        ]);
 
         if (profilesData) {
           profilesData.forEach((p: any) => {
@@ -141,14 +196,6 @@ export default function OwnerBillingPage() {
             }
           });
         }
-      }
-
-      const studentsMap = new Map<string, { full_name: string; email: string }>();
-      if (studentIds.length > 0) {
-        const { data: studentsData } = await supabase
-          .from('students')
-          .select('id, profile_id, profiles(full_name, email)')
-          .in('id', studentIds);
 
         if (studentsData) {
           studentsData.forEach((s: any) => {
@@ -203,6 +250,20 @@ export default function OwnerBillingPage() {
           hostel_name: hostelsMap.get(f.hostel_id) || 'Hostel',
           room_number: allocInfo?.room_number,
         };
+      });
+
+      // Sort by urgency so overdue/earlier active bills appear above paid and future cancelled records
+      formatted.sort((a, b) => {
+        const rankA = getBillingPriorityRank(a.status, a.due_date);
+        const rankB = getBillingPriorityRank(b.status, b.due_date);
+        if (rankA !== rankB) return rankA - rankB;
+
+        const timeA = new Date(a.due_date || a.created_at).getTime();
+        const timeB = new Date(b.due_date || b.created_at).getTime();
+        if (rankA === 4 || rankA === 5) {
+          return timeB - timeA; // Recent paid/cancelled latest first
+        }
+        return timeA - timeB; // Overdue & upcoming due bills earliest due first
       });
 
       setFees(formatted);
@@ -334,10 +395,11 @@ export default function OwnerBillingPage() {
                 aria-label="Filter by fee status"
               >
                 <option value="all">All Statuses</option>
-                <option value="pending">Pending</option>
-                <option value="pending_verification">Pending Verification</option>
-                <option value="paid">Paid</option>
                 <option value="overdue">Overdue</option>
+                <option value="pending_verification">Pending Verification</option>
+                <option value="pending">Pending</option>
+                <option value="paid">Paid</option>
+                <option value="cancelled">Cancelled</option>
               </select>
             </div>
           </div>
@@ -406,14 +468,15 @@ export default function OwnerBillingPage() {
                       </p>
                     </div>
                   </td>
-                  <td className="px-6 py-4 text-slate-600">
-                    {new Date(fee.due_date).toLocaleDateString()}
+                  <td className="px-6 py-4 text-slate-600 whitespace-nowrap">
+                    {formatDueDateDisplay(fee.due_date)}
                   </td>
                   <td className="px-6 py-4">
                     <span className={cn("inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border capitalize",
                       fee.status === 'paid' ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80' : 
                       fee.status === 'pending_verification' ? 'bg-blue-50 text-blue-700 border-blue-200/80' :
                       fee.status === 'overdue' ? 'bg-rose-50 text-rose-700 border-rose-200/80' : 
+                      fee.status === 'cancelled' ? 'bg-slate-100 text-slate-500 border-slate-200' :
                       'bg-amber-50 text-amber-700 border-amber-200/80'
                     )}>
                       {fee.status.replace('_', ' ')}

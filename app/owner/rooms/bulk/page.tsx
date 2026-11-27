@@ -65,13 +65,15 @@ function generateDraftId(): string {
 }
 
 function BulkRoomForm() {
-  const { profile } = useAuth();
+  const { profile, user, loading: authLoading } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const defaultHostelId = searchParams?.get('hostelId') || '';
 
   const [loading, setLoading] = useState(false);
   const [hostels, setHostels] = useState<{ id: string; name: string }[]>([]);
+  const [hostelsLoading, setHostelsLoading] = useState(true);
+  const [hostelsError, setHostelsError] = useState<string | null>(null);
   const [hostelId, setHostelId] = useState('');
 
   // Step 1: Room generation state
@@ -104,16 +106,26 @@ function BulkRoomForm() {
   const [approvedDraftIds, setApprovedDraftIds] = useState<Set<string>>(new Set());
   const [duplicateWarnings, setDuplicateWarnings] = useState<DuplicateWarningItem[] | null>(null);
 
-  useEffect(() => {
-    async function fetchHostels() {
-      if (!profile?.user_id) return;
+  const fetchHostels = React.useCallback(async () => {
+    const ownerId = user?.id || profile?.user_id;
+    if (authLoading) return;
+    if (!ownerId) {
+      setHostelsLoading(false);
+      return;
+    }
+
+    setHostelsLoading(true);
+    setHostelsError(null);
+    try {
       const { data, error } = await supabase
         .from('hostels')
         .select('id, name')
-        .eq('owner_id', profile.user_id);
+        .eq('owner_id', ownerId)
+        .order('name');
 
       if (error) {
         console.error('Failed to fetch owner hostels:', error);
+        setHostelsError(error.message || 'Unable to load hostels.');
         return;
       }
 
@@ -126,9 +138,14 @@ function BulkRoomForm() {
             : data[0].id;
         });
       }
+    } finally {
+      setHostelsLoading(false);
     }
+  }, [authLoading, user?.id, profile?.user_id, defaultHostelId]);
+
+  useEffect(() => {
     fetchHostels();
-  }, [profile, defaultHostelId]);
+  }, [fetchHostels]);
 
   // Step 1 Action: Generate Draft Rooms
   const handleGenerateRooms = () => {
@@ -481,35 +498,36 @@ function BulkRoomForm() {
   return (
     <div className="w-full">
       {/* Header */}
-      <div className="mb-8">
-        <div className="mb-6 p-4 rounded-xl bg-white border border-teal-200 shadow-xs">
-          <Stepper 
-            steps={[
-              { label: 'Generate Rooms' },
-              { label: 'Common Details' },
-              { label: 'Customize' },
-              { label: 'Final Submission' }
-            ]} 
-            currentStep={currentStep} 
-          />
-        </div>
-
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-4">
-            <Link href="/owner/rooms" className="p-2 rounded-lg hover:bg-gray-100 text-gray-600 transition-colors">
+      <div className="mb-6">
+        <div className="flex items-center justify-between gap-3 mb-2">
+          <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+            <Link href="/owner/rooms" className="p-2 rounded-lg hover:bg-gray-100 text-gray-600 transition-colors shrink-0">
               <ArrowLeft size={20} />
             </Link>
-            <h1 className="text-3xl font-bold text-gray-900">Bulk Create Rooms</h1>
+            <h1 className="text-2xl sm:text-3xl font-bold text-gray-900 truncate">Bulk Create Rooms</h1>
           </div>
           <Link
             href="/owner/rooms/new"
-            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 px-4 py-2 text-sm font-medium transition-colors"
+            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium transition-colors shrink-0"
           >
             <Plus size={16} />
             <span>Single Room</span>
           </Link>
         </div>
-        <p className="text-gray-600 ml-10">Create multiple rooms for a hostel in one step.</p>
+        <p className="text-sm text-gray-600 ml-11 sm:ml-12">Create multiple rooms for a hostel in one step.</p>
+      </div>
+
+      {/* Stepper Progress below header */}
+      <div className="mb-6 p-4 rounded-xl bg-white border border-teal-200 shadow-xs">
+        <Stepper 
+          steps={[
+            { label: 'Generate Rooms' },
+            { label: 'Common Details' },
+            { label: 'Customize' },
+            { label: 'Final Submission' }
+          ]} 
+          currentStep={currentStep} 
+        />
       </div>
 
       <div className="space-y-6">
@@ -543,17 +561,43 @@ function BulkRoomForm() {
                   <Building2 className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
                   <select
                     required
-                    className="w-full pl-10 pr-4 py-2.5 bg-white border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 focus:border-transparent"
+                    className="w-full pl-10 pr-4 py-2.5 bg-white border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 focus:border-transparent disabled:opacity-60"
                     value={hostelId}
                     onChange={e => setHostelId(e.target.value)}
-                    disabled={loading}
+                    disabled={loading || hostelsLoading}
                   >
-                    {hostels.length === 0 && <option value="">No hostels found</option>}
-                    {hostels.map(h => (
-                      <option key={h.id} value={h.id}>{h.name}</option>
-                    ))}
+                    {hostelsLoading ? (
+                      <option value="">Loading hostels...</option>
+                    ) : hostels.length === 0 ? (
+                      <option value="">{hostelsError ? 'Unable to load hostels' : 'No hostels found'}</option>
+                    ) : (
+                      hostels.map(h => (
+                        <option key={h.id} value={h.id}>{h.name}</option>
+                      ))
+                    )}
                   </select>
                 </div>
+                {hostelsError && (
+                  <p className="mt-1.5 text-xs text-rose-600 flex items-center gap-2">
+                    <span>{hostelsError}</span>
+                    <button
+                      type="button"
+                      onClick={fetchHostels}
+                      className="font-semibold underline hover:text-rose-700 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </p>
+                )}
+                {!hostelsLoading && !hostelsError && hostels.length === 0 && (
+                  <p className="mt-1.5 text-xs text-amber-700">
+                    No hostels found for your account.{' '}
+                    <Link href="/owner/hostels/new" className="font-semibold text-teal-700 underline">
+                      Create a hostel first
+                    </Link>
+                    .
+                  </p>
+                )}
               </div>
 
               {/* Start Room */}

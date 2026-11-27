@@ -35,6 +35,11 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
+import {
+  resolveAuthoritativeStudentAllocation,
+  getFeeDisplayMeta,
+  parseLocalDateOnly,
+} from '@/lib/utils/student-allocation';
 
 function formatBillingMonth(monthYear?: string, dueDate?: string): string {
   if (monthYear) {
@@ -56,12 +61,13 @@ function formatBillingMonth(monthYear?: string, dueDate?: string): string {
 }
 
 export default function StudentBillsPage() {
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
   const [studentRecord, setStudentRecord] = useState<any>(null);
   const [allocation, setAllocation] = useState<any>(null);
   const [paymentMethods, setPaymentMethods] = useState<any[]>([]);
   const [feesData, setFeesData] = useState<any>({ fees: [], total_due: 0, total_paid: 0, total_overdue: 0 });
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   // Offline Payment Submission State
   const [selectedFeeForPayment, setSelectedFeeForPayment] = useState<any>(null);
@@ -73,55 +79,33 @@ export default function StudentBillsPage() {
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
 
   const fetchData = useCallback(async () => {
-    if (!profile?.id) return;
+    if (!profile?.id && !user?.id && !profile?.email && !user?.email) return;
     setLoading(true);
+    setFetchError(null);
     try {
-      const { data: student, error: studentError } = await supabase
-        .from('students')
-        .select('id, profile_id')
-        .eq('profile_id', profile.id)
-        .maybeSingle();
+      const resolved = await resolveAuthoritativeStudentAllocation({
+        supabase,
+        profileId: profile?.id,
+        userId: user?.id,
+        email: profile?.email || user?.email,
+      });
 
-      if (studentError) throw studentError;
-      if (!student) {
-        setLoading(false);
-        return;
-      }
+      const student = resolved.studentRecord;
+      const alloc = resolved.allocation;
+      const candidateIds = resolved.candidateStudentIds;
+
       setStudentRecord(student);
 
-      const { data: alloc, error: allocError } = await supabase
-        .from('room_allocations')
-        .select(`
-          id,
-          room_id,
-          student_id,
-          hostel_id,
-          active,
-          start_date,
-          rooms(
-            id,
-            room_number,
-            rent
-          ),
-          hostels(
-            id,
-            name,
-            owner_id
-          )
-        `)
-        .eq('student_id', student.id)
-        .eq('active', true)
-        .maybeSingle();
-
-      if (allocError) throw allocError;
-
       if (alloc) {
-        const { data: depositPayments } = await supabase
-          .from('payments')
-          .select('id, payment_status, status')
-          .eq('student_id', student.id)
-          .is('student_fees_id', null)
-          .limit(1);
+        const depositCandidateIds = candidateIds.length > 0 ? candidateIds : [student?.id, alloc.student_id].filter(Boolean);
+        const { data: depositPayments } = depositCandidateIds.length > 0
+          ? await supabase
+              .from('payments')
+              .select('id, payment_status, status')
+              .in('student_id', depositCandidateIds)
+              .is('student_fees_id', null)
+              .limit(1)
+          : { data: [] };
 
         const hasPaidDeposit = (alloc as any).deposit_status === 'paid' || 
           (depositPayments && depositPayments.some((p: any) => p.payment_status === 'completed' || p.status === 'completed'));
@@ -151,7 +135,6 @@ export default function StudentBillsPage() {
         const { data: fees, error: feesError } = await supabase
           .from('student_fees')
           .select('*')
-          .eq('student_id', student.id)
           .eq('allocation_id', alloc.id)
           .order('due_date', { ascending: true });
 
@@ -161,11 +144,11 @@ export default function StudentBillsPage() {
         const feeIds = feeList.map((f: any) => f.id).filter(Boolean);
 
         let payments: any[] = [];
-        if (feeIds.length > 0) {
+        if (feeIds.length > 0 && depositCandidateIds.length > 0) {
           const { data: paymentsData, error: paymentsErr } = await supabase
             .from('payments')
             .select('*')
-            .eq('student_id', student.id);
+            .in('student_id', depositCandidateIds);
 
           if (!paymentsErr && paymentsData) {
             payments = paymentsData;
@@ -173,10 +156,13 @@ export default function StudentBillsPage() {
         }
 
         // Fetch electricity charges for student to integrate into final bill
-        const { data: electricityChargesData } = await supabase
-          .from('student_electricity_charges')
-          .select('id, segment_id, charge_amount_paise, billing_month')
-          .eq('student_id', student.id);
+        const primaryStudentId = student?.id || alloc.student_id;
+        const { data: electricityChargesData } = primaryStudentId
+          ? await supabase
+              .from('student_electricity_charges')
+              .select('id, segment_id, charge_amount_paise, billing_month')
+              .eq('student_id', primaryStudentId)
+          : { data: [] };
 
         const electricityByMonth = new Map<string, number>();
         (electricityChargesData || []).forEach((c: any) => {
@@ -236,12 +222,11 @@ export default function StudentBillsPage() {
         });
 
         const isFeeOverdue = (fee: any) => {
-          if (fee.payment_status === 'paid' || fee.status === 'paid' || fee.payment_status === 'pending_verification' || fee.status === 'pending_verification') return false;
+          if (fee.payment_status === 'paid' || fee.status === 'paid' || fee.payment_status === 'pending_verification' || fee.status === 'pending_verification' || fee.status === 'cancelled') return false;
           if (fee.payment_status === 'overdue' || fee.status === 'overdue') return true;
-          if (!fee.due_date) return false;
-          const due = new Date(fee.due_date);
+          const due = parseLocalDateOnly(fee.due_date);
+          if (!due) return false;
           const today = new Date();
-          due.setHours(0, 0, 0, 0);
           today.setHours(0, 0, 0, 0);
           return due.getTime() < today.getTime();
         };
@@ -273,12 +258,14 @@ export default function StudentBillsPage() {
       }
 
     } catch (err: any) {
-      console.error(err);
-      toast.error(err.message || 'Failed to load billing details');
+      console.error('[StudentBills] fetchData failed:', err);
+      const message = err?.message || 'Failed to load billing details';
+      setFetchError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
-  }, [profile?.id]);
+  }, [profile?.id, user?.id, profile?.email, user?.email]);
 
   useEffect(() => {
     fetchData();
@@ -313,13 +300,13 @@ export default function StudentBillsPage() {
   const summaryFee = getSummaryFee();
 
   const getDaysRemainingBadge = (fee: any) => {
-    if (fee.status === 'paid') {
-      return { text: 'Paid ✓', className: 'bg-green-100 text-green-800' };
+    if (fee.payment_status === 'paid' || fee.status === 'paid') {
+      return { text: 'Paid ✓', className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' };
     }
-    if (fee.status === 'pending_verification') {
-      return { text: 'Verification Pending', className: 'bg-amber-100 text-amber-800' };
+    if (fee.payment_status === 'pending_verification' || fee.status === 'pending_verification') {
+      return { text: 'Verification Pending', className: 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300' };
     }
-    const due = new Date(fee.due_date);
+    const due = parseLocalDateOnly(fee.due_date) || new Date(fee.due_date);
     const today = new Date();
     due.setHours(0, 0, 0, 0);
     today.setHours(0, 0, 0, 0);
@@ -327,11 +314,11 @@ export default function StudentBillsPage() {
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
 
     if (diffDays > 0) {
-      return { text: `${diffDays} days remaining`, className: 'bg-blue-100 text-blue-800' };
+      return { text: `${diffDays} days remaining`, className: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300' };
     } else if (diffDays === 0) {
-      return { text: 'Due Today', className: 'bg-teal-100 text-teal-800 font-bold' };
+      return { text: 'Due Today', className: 'bg-teal-100 text-teal-800 font-bold dark:bg-teal-950/60 dark:text-teal-300' };
     } else {
-      return { text: `Overdue by ${Math.abs(diffDays)} days`, className: 'bg-rose-100 text-rose-800 font-bold' };
+      return { text: `Overdue by ${Math.abs(diffDays)} days`, className: 'bg-rose-100 text-rose-800 font-bold dark:bg-rose-950/60 dark:text-rose-300' };
     }
   };
 
@@ -461,7 +448,24 @@ export default function StudentBillsPage() {
     );
   }
 
-  if (!studentRecord) {
+  if (fetchError) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[360px] space-y-4">
+        <div className="h-14 w-14 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center">
+          <AlertCircle className="h-7 w-7 text-rose-600" />
+        </div>
+        <div className="text-center max-w-md space-y-1">
+          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">Unable to load billing records</h2>
+          <p className="text-sm text-slate-600 dark:text-slate-400">{fetchError}</p>
+        </div>
+        <Button onClick={fetchData} className="bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-semibold">
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  if (!allocation && !studentRecord) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[400px]">
         <div className="h-16 w-16 rounded-2xl bg-rose-50 border border-rose-100 flex items-center justify-center mb-4">
@@ -566,20 +570,13 @@ export default function StudentBillsPage() {
                         {summaryFee.electricity_amount > 0 && ` (₹${Number(summaryFee.rent_amount ?? summaryFee.amount).toLocaleString('en-IN')} rent + ₹${summaryFee.electricity_amount.toFixed(2)} electricity)`}
                       </span>
                     </div>
-                    <div className="flex items-center gap-4 text-sm text-slate-600 dark:text-slate-300">
+                    <div className="flex items-center gap-4 text-sm text-slate-600 dark:text-slate-300 flex-wrap">
                       <span className="flex items-center gap-1">
                         <Calendar size={14} />
-                        Due: {new Date(summaryFee.due_date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                        Due: {(parseLocalDateOnly(summaryFee.due_date) || new Date(summaryFee.due_date)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
                       </span>
-                      <span className={cn("font-medium", 
-                        summaryFee.payment_status === 'paid' ? 'text-green-600 dark:text-green-400' :
-                        summaryFee.payment_status === 'partially_paid' ? 'text-amber-600 dark:text-amber-400' :
-                        summaryFee.payment_status === 'pending_verification' ? 'text-amber-600 dark:text-amber-400' :
-                        summaryFee.payment_status === 'overdue' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'
-                      )}>
-                        {summaryFee.payment_status === 'pending_verification' ? 'Pending Verification' :
-                         summaryFee.payment_status === 'partially_paid' ? 'Partially Paid' :
-                         summaryFee.payment_status ? summaryFee.payment_status.charAt(0).toUpperCase() + summaryFee.payment_status.slice(1).toLowerCase() : ''}
+                      <span className={cn("px-2.5 py-0.5 rounded-full text-xs font-semibold", getFeeDisplayMeta(summaryFee).badgeClass)}>
+                        {getFeeDisplayMeta(summaryFee).label}
                       </span>
                     </div>
                   </div>
@@ -609,14 +606,137 @@ export default function StudentBillsPage() {
             </Card>
           )}
 
-          {/* Payment History */}
+          {/* Hostel Payment Details placed directly before schedule for quick access */}
+          <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-sm">
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between gap-2 mb-4 flex-wrap">
+                <div className="flex items-center gap-2.5">
+                  <div className="h-8 w-8 rounded-xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center shrink-0">
+                    <Building2 className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-semibold text-slate-900 dark:text-slate-100">Hostel Payment Details</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 capitalize">
+                      {allocation?.hostels?.name || 'Hostel'} &bull; Room {allocation?.rooms?.room_number || '—'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {paymentMethods.length === 0 ? (
+                <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300 text-sm flex items-start gap-3">
+                  <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                  <p>Owner has not set payment methods yet. Please contact your hostel owner for payment instructions.</p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {paymentMethods.map((method: any) => (
+                    <div key={method.id} className="p-4 bg-slate-50 dark:bg-white/[0.03] rounded-xl border border-slate-100 dark:border-white/5">
+                      <div className="flex items-center justify-between mb-3">
+                        <div className="flex items-center gap-2">
+                          <span className="h-8 w-8 flex items-center justify-center rounded-lg bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 font-bold text-xs uppercase">
+                            {method.payment_type === 'qr_code' ? 'QR' : method.payment_type}
+                          </span>
+                          <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
+                            {method.payment_type === 'upi' && 'UPI Payment'}
+                            {method.payment_type === 'bank' && 'Bank Transfer'}
+                            {method.payment_type === 'qr_code' && 'Scan QR'}
+                          </span>
+                        </div>
+                        {method.is_primary && (
+                          <span className="bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 text-xs font-bold px-2 py-0.5 rounded-full">Primary</span>
+                        )}
+                      </div>
+
+                      {method.payment_type === 'upi' && (
+                        <div className="flex items-center justify-between p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10">
+                          <div className="min-w-0 pr-2">
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-0.5">UPI ID</p>
+                            <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 text-sm truncate">{method.upi_id}</p>
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              navigator.clipboard.writeText(method.upi_id || '');
+                              toast.success('UPI ID copied');
+                            }}
+                            className="rounded-lg dark:border-white/10 dark:hover:bg-white/5 shrink-0"
+                          >
+                            <Copy size={14} />
+                          </Button>
+                        </div>
+                      )}
+
+                      {method.payment_type === 'bank' && (
+                        <div className="space-y-2 p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10 text-xs">
+                          <div>
+                            <p className="text-slate-500 dark:text-slate-400">Account Holder</p>
+                            <p className="font-semibold text-slate-900 dark:text-slate-100">{method.account_holder_name}</p>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-slate-500 dark:text-slate-400">Account Number</p>
+                              <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">{method.bank_account}</p>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                navigator.clipboard.writeText(method.bank_account || '');
+                                toast.success('Account number copied');
+                              }}
+                              className="rounded-lg dark:border-white/10 dark:hover:bg-white/5 shrink-0"
+                            >
+                              <Copy size={14} />
+                            </Button>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <p className="text-slate-500 dark:text-slate-400">IFSC Code</p>
+                              <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 uppercase">{method.ifsc_code}</p>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                navigator.clipboard.writeText(method.ifsc_code || '');
+                                toast.success('IFSC code copied');
+                              }}
+                              className="rounded-lg dark:border-white/10 dark:hover:bg-white/5 shrink-0"
+                            >
+                              <Copy size={14} />
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {method.payment_type === 'qr_code' && method.qr_code_url && (
+                        <div className="flex items-center gap-4 p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10">
+                          <div className="h-20 w-20 rounded-lg overflow-hidden border border-slate-200 dark:border-white/10 shrink-0">
+                            <img src={method.qr_code_url} alt="QR Code" className="h-full w-full object-contain" />
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 text-sm mb-0.5">Scan to Pay</p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">Use any UPI app to scan this QR code</p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Rent & Fee Schedule */}
           <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-sm">
             <CardContent className="p-6">
               <div className="flex items-center gap-2.5 mb-4">
                 <div className="h-8 w-8 rounded-xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center shrink-0">
                   <CreditCard className="h-4 w-4" />
                 </div>
-                <h3 className="font-semibold text-slate-900 dark:text-slate-100">Payment History</h3>
+                <h3 className="font-semibold text-slate-900 dark:text-slate-100">Rent &amp; Fee Schedule</h3>
               </div>
 
               {feesData.fees.length === 0 ? (
@@ -628,34 +748,25 @@ export default function StudentBillsPage() {
                 <div className="space-y-3">
                   {feesData.fees.map((fee: any) => {
                     const daysBadge = getDaysRemainingBadge(fee);
+                    const feeMeta = getFeeDisplayMeta(fee);
+                    const dueDateObj = parseLocalDateOnly(fee.due_date) || new Date(fee.due_date);
+                    const dueDateText = dueDateObj.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
                     return (
                       <div key={fee.id} className="p-4 bg-slate-50 dark:bg-white/[0.03] rounded-xl border border-slate-100 dark:border-white/5">
-                        <div className="flex items-center justify-between mb-3">
-                          <div className="flex items-center gap-3">
+                        <div className="flex items-center justify-between gap-2 mb-3">
+                          <div className="flex items-center gap-3 min-w-0">
                             <div className="h-10 w-10 rounded-xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center shrink-0">
                               <Calendar className="h-5 w-5" />
                             </div>
-                            <div>
-                              <p className="font-semibold text-slate-900 dark:text-slate-100">{formatBillingMonth(fee.month_year, fee.due_date)}</p>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">Due: {new Date(fee.due_date).toLocaleDateString()}</p>
+                            <div className="min-w-0">
+                              <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">{formatBillingMonth(fee.month_year, fee.due_date)}</p>
+                              <p className="text-xs text-slate-500 dark:text-slate-400">Due: {dueDateText}</p>
                             </div>
                           </div>
-                          <div className="text-right">
+                          <div className="text-right shrink-0">
                             <p className="font-bold text-slate-900 dark:text-slate-100">₹{Number(fee.amount).toLocaleString('en-IN')}</p>
-                            <span className={cn("text-xs font-semibold px-2 py-0.5 rounded-full", 
-                              (fee.payment_status || fee.status) === 'paid'
-                                ? 'bg-green-100 text-green-700 dark:bg-green-950/60 dark:text-green-300' 
-                                : (fee.payment_status || fee.status) === 'partially_paid'
-                                ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                                : (fee.payment_status || fee.status) === 'pending_verification'
-                                ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300' 
-                                : (fee.payment_status || fee.status) === 'overdue'
-                                ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' 
-                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                            )}>
-                              {(fee.payment_status || fee.status) === 'pending_verification' ? 'Pending Verification' :
-                               (fee.payment_status || fee.status) === 'partially_paid' ? 'Partially Paid' :
-                               (fee.payment_status || fee.status) ? (fee.payment_status || fee.status).charAt(0).toUpperCase() + (fee.payment_status || fee.status).slice(1).toLowerCase() : ''}
+                            <span className={cn("text-xs font-semibold px-2.5 py-0.5 rounded-full inline-block mt-0.5", feeMeta.badgeClass)}>
+                              {feeMeta.label}
                             </span>
                           </div>
                         </div>
@@ -678,7 +789,7 @@ export default function StudentBillsPage() {
                                   ₹{Number(fee.electricity_amount).toFixed(2)}
                                 </Link>
                               ) : (
-                                <span className="text-slate-400 font-normal">₹0.00 / In cycle</span>
+                                <span className="text-slate-600 dark:text-slate-400 font-medium">₹0.00 / In cycle</span>
                               )}
                             </span>
                           </div>
@@ -692,11 +803,11 @@ export default function StudentBillsPage() {
                         <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 dark:border-[#1a3d52]">
                           <div className="text-xs text-slate-500 dark:text-slate-400">
                             {fee.status === 'paid' ? (
-                              <span>Paid on {fee.paid_date ? new Date(fee.paid_date).toLocaleDateString() : new Date(fee.updated_at).toLocaleDateString()} via {fee.payment_method || 'Manual'}</span>
+                              <span>Paid on {(fee.paid_date ? new Date(fee.paid_date) : new Date(fee.updated_at)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} via {fee.payment_method || 'Manual'}</span>
                             ) : fee.status === 'pending_verification' ? (
-                              <span className="text-amber-600 dark:text-amber-400">Awaiting Owner Approval</span>
+                              <span className="text-blue-600 dark:text-blue-400 font-medium">Awaiting Owner Approval</span>
                             ) : (
-                              <span className={cn("font-medium", daysBadge.className === 'bg-rose-100 text-rose-800' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300')}>
+                              <span className={cn("font-medium", feeMeta.category === 'overdue' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300')}>
                                 {daysBadge.text}
                               </span>
                             )}
@@ -708,7 +819,7 @@ export default function StudentBillsPage() {
                               </span>
                             )}
                             {fee.status === 'pending_verification' && (
-                              <span className="text-amber-600 dark:text-amber-400 font-medium text-xs flex items-center gap-1">
+                              <span className="text-blue-600 dark:text-blue-400 font-medium text-xs flex items-center gap-1">
                                 <Clock size={14} /> In Review
                               </span>
                             )}
@@ -731,117 +842,12 @@ export default function StudentBillsPage() {
               )}
             </CardContent>
           </Card>
-
-          {/* Payment Methods */}
-          <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-sm">
-            <CardContent className="p-6">
-              <div className="flex items-center gap-2.5 mb-4">
-                <div className="h-8 w-8 rounded-xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center shrink-0">
-                  <Building2 className="h-4 w-4" />
-                </div>
-                <h3 className="font-semibold text-slate-900 dark:text-slate-100">Hostel Payment Details</h3>
-              </div>
-
-              {paymentMethods.length === 0 ? (
-                <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300 text-sm flex items-start gap-3">
-                  <AlertCircle size={18} className="shrink-0 mt-0.5" />
-                  <p>Owner has not set payment methods yet. Please contact your hostel owner for payment instructions.</p>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {paymentMethods.map((method: any) => (
-                    <div key={method.id} className="p-4 bg-slate-50 dark:bg-white/[0.03] rounded-xl border border-slate-100 dark:border-white/5">
-                      <div className="flex items-center justify-between mb-3">
-                        <div className="flex items-center gap-2">
-                          <span className="h-8 w-8 flex items-center justify-center rounded-lg bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 font-bold text-xs uppercase">
-                            {method.payment_type === 'qr_code' ? 'QR' : method.payment_type}
-                          </span>
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">
-                            {method.payment_type === 'upi' && 'UPI Payment'}
-                            {method.payment_type === 'bank' && 'Bank Transfer'}
-                            {method.payment_type === 'qr_code' && 'Scan QR'}
-                          </span>
-                        </div>
-                        {method.is_primary && (
-                          <span className="bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 text-xs font-bold px-2 py-1 rounded-full">Primary</span>
-                        )}
-                      </div>
-
-                      {method.payment_type === 'upi' && (
-                        <div className="flex items-center justify-between p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10">
-                          <div>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">UPI ID</p>
-                            <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">{method.upi_id}</p>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              navigator.clipboard.writeText(method.upi_id || '');
-                              toast.success('UPI ID copied');
-                            }}
-                            className="rounded-lg dark:border-white/10 dark:hover:bg-white/5"
-                          >
-                            <Copy size={14} />
-                          </Button>
-                        </div>
-                      )}
-
-                      {method.payment_type === 'bank' && (
-                        <div className="space-y-2 p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10">
-                          <div>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">Account Holder</p>
-                            <p className="font-semibold text-slate-900 dark:text-slate-100">{method.account_holder_name}</p>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">Account Number</p>
-                              <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">{method.bank_account}</p>
-                            </div>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => {
-                                navigator.clipboard.writeText(method.bank_account || '');
-                                toast.success('Account number copied');
-                              }}
-                              className="rounded-lg dark:border-white/10 dark:hover:bg-white/5"
-                            >
-                              <Copy size={14} />
-                            </Button>
-                          </div>
-                          <div>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">IFSC Code</p>
-                            <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 uppercase">{method.ifsc_code}</p>
-                          </div>
-                        </div>
-                      )}
-
-                      {method.payment_type === 'qr_code' && method.qr_code_url && (
-                        <div className="flex items-center gap-4 p-3 bg-white dark:bg-[#0a1820] rounded-lg border border-slate-200 dark:border-white/10">
-                          <button
-                            className="h-20 w-20 rounded-lg overflow-hidden border border-slate-200 dark:border-white/10 hover:ring-2 hover:ring-teal-400 transition-all"
-                          >
-                            <img src={method.qr_code_url} alt="QR Code" className="h-full w-full object-contain" />
-                          </button>
-                          <div className="flex-1">
-                            <p className="font-semibold text-slate-900 dark:text-slate-100 mb-1">Scan to Pay</p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">Use any UPI app to scan this QR code</p>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
         </div>
       )}
 
       {/* Payment Proof Submission Modal */}
       <Dialog open={isPaymentModalOpen} onOpenChange={setIsPaymentModalOpen}>
-        <DialogContent className="sm:max-w-[480px] bg-white dark:bg-[#0e222e] rounded-2xl p-6 border border-slate-200 dark:border-[#1a3d52] shadow-xl">
+        <DialogContent className="sm:max-w-[540px] max-h-[90vh] overflow-y-auto bg-white dark:bg-[#0e222e] rounded-2xl p-6 border border-slate-200 dark:border-[#1a3d52] shadow-xl">
           <DialogHeader>
             <DialogTitle className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <CreditCard className="h-5 w-5 text-teal-600 dark:text-teal-400" />
@@ -921,6 +927,131 @@ export default function StudentBillsPage() {
                   </button>
                 </div>
               </div>
+
+              {/* Reference / UTR Number */}
+              {/* Inline Verified Owner Payment Details (Accessible without closing modal) */}
+              {paymentMode !== 'cash' && (
+                <div className="space-y-2 p-3.5 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-800/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-teal-900 dark:text-teal-200 uppercase tracking-wider">
+                      Pay To <span className="capitalize">{allocation?.hostels?.name || 'Hostel'}</span>
+                    </span>
+                    <span className="text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                      {paymentMode === 'upi' ? 'UPI / QR Details' : 'Bank Account Details'}
+                    </span>
+                  </div>
+
+                  {(() => {
+                    const matching = paymentMethods.filter((m: any) =>
+                      paymentMode === 'upi' ? m.payment_type === 'upi' || m.payment_type === 'qr_code' : m.payment_type === 'bank'
+                    );
+                    const methodsToShow = matching.length > 0 ? matching : paymentMethods;
+
+                    if (methodsToShow.length === 0) {
+                      return (
+                        <p className="text-xs text-amber-800 dark:text-amber-300">
+                          No owner payment details are configured online yet. Please confirm payment details directly with your hostel owner before submitting.
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="space-y-2">
+                        {matching.length === 0 && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                            No {paymentMode === 'upi' ? 'UPI/QR' : 'bank'} account listed; showing available hostel payment details:
+                          </p>
+                        )}
+                        {methodsToShow.map((method: any) => (
+                          <div key={method.id} className="p-2.5 rounded-lg bg-white dark:bg-[#0a1820] border border-teal-100 dark:border-[#1a3d52] text-xs space-y-1.5">
+                            {method.payment_type === 'upi' && (
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">UPI ID {method.is_primary ? '• Primary' : ''}</span>
+                                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100 break-all">{method.upi_id}</span>
+                                </div>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(method.upi_id || '');
+                                    toast.success('UPI ID copied');
+                                  }}
+                                  className="h-7 px-2.5 text-[11px] font-semibold shrink-0"
+                                >
+                                  <Copy size={12} className="mr-1" /> Copy
+                                </Button>
+                              </div>
+                            )}
+
+                            {method.payment_type === 'bank' && (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">Account Holder</span>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100">{method.account_holder_name}</span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <span className="text-slate-500 dark:text-slate-400 mr-1.5">A/C:</span>
+                                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{method.bank_account}</span>
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(method.bank_account || '');
+                                      toast.success('Account number copied');
+                                    }}
+                                    className="h-6 px-2 text-[11px] shrink-0"
+                                  >
+                                    <Copy size={11} className="mr-1" /> Copy
+                                  </Button>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <div>
+                                    <span className="text-slate-500 dark:text-slate-400 mr-1.5">IFSC:</span>
+                                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 uppercase">{method.ifsc_code}</span>
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(method.ifsc_code || '');
+                                      toast.success('IFSC code copied');
+                                    }}
+                                    className="h-6 px-2 text-[11px] shrink-0"
+                                  >
+                                    <Copy size={11} className="mr-1" /> Copy
+                                  </Button>
+                                </div>
+                              </div>
+                            )}
+
+                            {method.payment_type === 'qr_code' && method.qr_code_url && (
+                              <div className="flex items-center gap-3">
+                                <img
+                                  src={method.qr_code_url}
+                                  alt="Hostel UPI QR Code"
+                                  className="h-16 w-16 rounded-lg border border-slate-200 dark:border-white/10 object-contain bg-white shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 dark:text-slate-100">Scan QR to Pay</p>
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    Scan using any UPI app, then enter the 12-digit UTR below.
+                                  </p>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
 
               {/* Reference / UTR Number */}
               <div className="space-y-1.5">

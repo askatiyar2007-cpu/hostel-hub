@@ -1561,21 +1561,20 @@ function ApprovedAllocationCard({
                 return (
                   <div 
                     key={fee.id} 
-                    className="p-3 border rounded-xl bg-white dark:bg-[#0e222e] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-2 border-slate-200/80 dark:border-[#1a3d52] shadow-2xs"
+                    className="p-3 border rounded-xl bg-white dark:bg-[#0e222e] flex flex-col justify-between gap-2 border-slate-200/80 dark:border-[#1a3d52] shadow-2xs min-w-0"
                   >
-                    {/* Top line: Month label on left, Status badge on right */}
-                    <div className="flex items-center justify-between gap-2 w-full sm:w-auto">
-                      <div className="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
-                        <span>{displayPeriod}</span>
+                    {/* Top row: Month label on left, Status badge on right */}
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap min-w-0">
+                        <span className="truncate">{displayPeriod}</span>
                         {isCurrent && (
-                          <span className="text-[10px] text-teal-600 dark:text-teal-400 font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 border border-teal-200/60 dark:border-teal-800/60 whitespace-nowrap">
-                            (Current)
+                          <span className="text-[10px] text-teal-600 dark:text-teal-400 font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 border border-teal-200/60 dark:border-teal-800/60 shrink-0">
+                            Current
                           </span>
                         )}
                       </div>
-                      
-                      {/* Mobile-only status badge placement */}
-                      <span className={`sm:hidden text-[10px] font-bold px-2 py-0.5 rounded-md capitalize shrink-0 ${
+
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md capitalize shrink-0 ${
                         fee.status === 'paid' 
                           ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800' 
                           : fee.status === 'pending_verification' 
@@ -1586,29 +1585,20 @@ function ApprovedAllocationCard({
                       </span>
                     </div>
 
-                    {/* Bottom line: Due info on left, action button on right */}
-                    <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
-                      <div className="text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">₹{feeAmount.toLocaleString()}</span> &middot; Due: {dueDateFormatted}
+                    {/* Bottom row: Amount + due date wrap cleanly without overlapping */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-[#1a3d52]">
+                      <div className="text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                        <span className="font-bold text-slate-900 dark:text-slate-100">₹{Number(feeAmount).toLocaleString('en-IN')}</span>
+                        <span className="text-slate-300 dark:text-slate-600">&middot;</span>
+                        <span>Due: {dueDateFormatted}</span>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {/* Desktop-only status badge */}
-                        <span className={`hidden sm:inline-flex text-[10px] font-bold px-2 py-0.5 rounded-md capitalize ${
-                          fee.status === 'paid' 
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800' 
-                            : fee.status === 'pending_verification' 
-                            ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800' 
-                            : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                        }`}>
-                          {fee.status.replace('_', ' ')}
-                        </span>
-
                         {fee.status !== 'paid' && (
                           <button 
                             type="button"
                             onClick={() => onMarkFeePaid(fee.id)}
-                            className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-3 py-1.5 rounded-lg text-xs transition-colors shadow-2xs cursor-pointer shrink-0"
+                            className="bg-teal-600 hover:bg-teal-700 text-white font-medium px-2.5 py-1 rounded-lg text-xs transition-colors shadow-2xs cursor-pointer shrink-0"
                           >
                             Mark Paid
                           </button>

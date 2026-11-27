@@ -137,6 +137,7 @@ export default function OwnerDashboard() {
     const {
       totalBeds: hostelTotalBeds,
       occupiedBeds: hostelOccupiedBeds,
+      availableBeds: hostelAvailableBeds,
       occupancyPercentage: hostelOccupancy
     } = calculateHostelOccupancy(hostelRooms, hostelAllocations);
     
@@ -145,26 +146,34 @@ export default function OwnerDashboard() {
       totalRooms: hostelRooms.length,
       totalBeds: hostelTotalBeds,
       occupiedBeds: hostelOccupiedBeds,
+      availableBeds: hostelAvailableBeds,
+      residentsCount: hostelAllocations.length,
       occupancy: hostelOccupancy,
     };
   }) ?? [];
 
   // Limit dashboard to 4 hostels max for better composition
   const displayHostels = hostelOccupancy.slice(0, 4);
+  const rawOwnerName = profile?.full_name || user?.user_metadata?.full_name || 'Owner';
+  const formattedOwnerName = rawOwnerName
+    .trim()
+    .split(/\s+/)
+    .map((part: string) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
 
   return (
     <div className="w-full">
       {/* Welcome + Add Hostel */}
       <PageHeader 
-        title={`Welcome back, ${profile?.full_name || user?.user_metadata?.full_name || 'Owner'}`}
-        className="capitalize"
+        title={`Welcome back, ${formattedOwnerName}`}
         description="Here's what's happening across your hostels today."
+        className="mb-4 sm:mb-5"
       >
         <NewHostelDialog onCreated={() => qc.invalidateQueries({ queryKey: ["owner-hostels"] })} />
       </PageHeader>
 
       {/* Summary Stats - 5 Cards matching reference */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 md:gap-5 mb-8">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
         <StatCard
           title="Total Hostels"
           value={totalHostels}
@@ -208,8 +217,8 @@ export default function OwnerDashboard() {
       </div>
 
       {/* Your Hostels Section - Prominent full-width grid matching reference */}
-      <section className="mb-10">
-        <div className="flex items-center justify-between mb-4">
+      <section className="mb-8">
+        <div className="flex items-center justify-between mb-3">
           <div>
             <h2 className="text-xl md:text-2xl font-bold text-slate-900 tracking-tight">Your Hostels</h2>
             <p className="text-xs md:text-sm text-slate-500">Manage your hostel properties, location details, and operations.</p>
@@ -265,7 +274,7 @@ export default function OwnerDashboard() {
                             <Users className="h-3.5 w-3.5" />
                           </IconWrapper>
                           <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors truncate">{req.profiles?.full_name || 'Student'}</p>
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors truncate capitalize">{req.student_name || req.profiles?.full_name || 'Student'}</p>
                             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">Requested {req.room_type || 'room'}</p>
                           </div>
                         </div>

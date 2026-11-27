@@ -94,37 +94,141 @@ export default function OwnerComplaintsPage() {
         .from('complaints')
         .select(`
           *,
-          hostels!inner (name)
+          hostels!inner (id, name, owner_id)
         `)
         .eq('hostels.owner_id', profile.user_id)
         .order('created_at', { ascending: false });
 
       if (error) throw error;
 
-      const rows = (data as unknown as (Complaint & { hostels: { name: string } | null })[]) || [];
+      const rows = (data as unknown as (Complaint & { hostels: { id?: string; name: string } | null })[]) || [];
 
-      const studentUserIds = Array.from(new Set(rows.map((c) => c.student_id).filter(Boolean)));
-      let profileMap = new Map<string, { full_name: string | null; email: string | null; phone_number: string | null; avatar_url: string | null }>();
+      const studentRefIds = Array.from(new Set(rows.map((c) => c.student_id).filter(Boolean)));
+      const complaintHostelIds = Array.from(new Set(rows.map((c) => c.hostel_id).filter(Boolean)));
 
-      if (studentUserIds.length > 0) {
-        const { data: profilesData, error: profilesError } = await supabase
-          .from('profiles')
-          .select('user_id, full_name, email, phone_number, avatar_url')
-          .in('user_id', studentUserIds);
+      const profileByAnyId = new Map<string, { id?: string; user_id?: string | null; full_name: string | null; email: string | null; phone_number: string | null; avatar_url: string | null }>();
+      const studentById = new Map<string, any>();
+      const allocationsList: any[] = [];
 
-        if (!profilesError && profilesData) {
-          profileMap = new Map(profilesData.map((p) => [p.user_id, p]));
+      if (studentRefIds.length > 0) {
+        const [{ data: profilesByUserId }, { data: profilesById }, { data: studentsById }] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select('id, user_id, full_name, email, phone_number, avatar_url')
+            .in('user_id', studentRefIds),
+          supabase
+            .from('profiles')
+            .select('id, user_id, full_name, email, phone_number, avatar_url')
+            .in('id', studentRefIds),
+          supabase
+            .from('students')
+            .select('id, profile_id, student_name, student_email, profiles(id, user_id, full_name, email, phone_number, avatar_url)')
+            .in('id', studentRefIds),
+        ]);
+
+        for (const p of [...(profilesByUserId || []), ...(profilesById || [])]) {
+          if (p?.user_id) profileByAnyId.set(p.user_id, p);
+          if (p?.id) profileByAnyId.set(p.id, p);
+        }
+
+        for (const s of (studentsById || [])) {
+          if (s?.id) {
+            studentById.set(s.id, s);
+            const nestedProfile = Array.isArray(s.profiles) ? s.profiles[0] : s.profiles;
+            if (nestedProfile?.user_id) profileByAnyId.set(nestedProfile.user_id, nestedProfile);
+            if (nestedProfile?.id) profileByAnyId.set(nestedProfile.id, nestedProfile);
+          }
+        }
+      }
+
+      if (complaintHostelIds.length > 0) {
+        const { data: allocsData } = await supabase
+          .from('room_allocations')
+          .select('id, hostel_id, student_id, student_name, student_email, student_phone, active, created_at, students(id, profile_id, profiles(id, user_id, full_name, email, phone_number, avatar_url))')
+          .in('hostel_id', complaintHostelIds)
+          .order('active', { ascending: false })
+          .order('created_at', { ascending: false });
+
+        if (allocsData) {
+          allocationsList.push(...allocsData);
         }
       }
 
       const withProfiles: ExtendedComplaint[] = rows.map((c) => {
-        const sp = profileMap.get(c.student_id);
+        const directProfile = profileByAnyId.get(c.student_id) || null;
+        const directStudent = studentById.get(c.student_id) || null;
+        const directStudentProfile = Array.isArray(directStudent?.profiles)
+          ? directStudent.profiles[0]
+          : directStudent?.profiles;
+
+        // Verified allocation lookup: match exact student_id or joined profile user_id/id only
+        const matchingAlloc =
+          allocationsList.find((a) => {
+            const allocStudent = Array.isArray(a.students) ? a.students[0] : a.students;
+            const allocProfile = Array.isArray(allocStudent?.profiles) ? allocStudent.profiles[0] : allocStudent?.profiles;
+            const matchesIdentity =
+              a.student_id === c.student_id ||
+              allocStudent?.id === c.student_id ||
+              allocStudent?.profile_id === c.student_id ||
+              allocProfile?.user_id === c.student_id ||
+              allocProfile?.id === c.student_id;
+            return matchesIdentity && a.hostel_id === c.hostel_id;
+          }) ||
+          allocationsList.find((a) => {
+            const allocStudent = Array.isArray(a.students) ? a.students[0] : a.students;
+            const allocProfile = Array.isArray(allocStudent?.profiles) ? allocStudent.profiles[0] : allocStudent?.profiles;
+            return (
+              a.student_id === c.student_id ||
+              allocStudent?.id === c.student_id ||
+              allocStudent?.profile_id === c.student_id ||
+              allocProfile?.user_id === c.student_id ||
+              allocProfile?.id === c.student_id
+            );
+          }) ||
+          null;
+
+        const allocStudent = Array.isArray(matchingAlloc?.students)
+          ? matchingAlloc.students[0]
+          : matchingAlloc?.students;
+        const allocProfile = Array.isArray(allocStudent?.profiles)
+          ? allocStudent.profiles[0]
+          : allocStudent?.profiles;
+
+        const resolvedFullName =
+          directProfile?.full_name ||
+          directStudentProfile?.full_name ||
+          directStudent?.student_name ||
+          allocProfile?.full_name ||
+          matchingAlloc?.student_name ||
+          null;
+
+        const resolvedEmail =
+          directProfile?.email ||
+          directStudentProfile?.email ||
+          directStudent?.student_email ||
+          allocProfile?.email ||
+          matchingAlloc?.student_email ||
+          null;
+
+        const resolvedPhone =
+          directProfile?.phone_number ||
+          directStudentProfile?.phone_number ||
+          allocProfile?.phone_number ||
+          matchingAlloc?.student_phone ||
+          null;
+
+        const resolvedAvatar =
+          directProfile?.avatar_url ||
+          directStudentProfile?.avatar_url ||
+          allocProfile?.avatar_url ||
+          null;
+
         return {
           ...c,
-          student_full_name: sp?.full_name || null,
-          student_email: sp?.email || null,
-          student_phone: sp?.phone_number || null,
-          student_avatar: sp?.avatar_url || null,
+          student_full_name: resolvedFullName,
+          student_email: resolvedEmail,
+          student_phone: resolvedPhone,
+          student_avatar: resolvedAvatar,
         };
       });
 
@@ -229,10 +333,15 @@ export default function OwnerComplaintsPage() {
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'resolved':
-      case 'closed':
         return (
           <Badge className="bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold">
             <CheckCircle2 className="mr-1 h-3 w-3" /> Resolved
+          </Badge>
+        );
+      case 'closed':
+        return (
+          <Badge className="bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold">
+            <CheckCircle2 className="mr-1 h-3 w-3 text-slate-500" /> Closed
           </Badge>
         );
       case 'in_progress':
@@ -269,7 +378,7 @@ export default function OwnerComplaintsPage() {
         {/* Row 1: Status Tabs & Quick "New" toggle */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <Tabs value={statusTab} className="w-full sm:w-auto" onValueChange={setStatusTab}>
-            <TabsList className="bg-slate-100 dark:bg-[#122b3b] border border-slate-200 dark:border-[#1a3d52] p-1 rounded-xl">
+            <TabsList className="bg-slate-100 dark:bg-[#122b3b] border border-slate-200 dark:border-[#1a3d52] p-1 rounded-xl flex-wrap h-auto">
               <TabsTrigger value="all" className="rounded-lg text-xs font-semibold data-[state=active]:bg-teal-600 data-[state=active]:text-white">
                 All ({complaints.length})
               </TabsTrigger>
@@ -280,7 +389,10 @@ export default function OwnerComplaintsPage() {
                 In Progress ({complaints.filter(c => c.status === 'in_progress').length})
               </TabsTrigger>
               <TabsTrigger value="resolved" className="rounded-lg text-xs font-semibold data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
-                Resolved ({complaints.filter(c => c.status === 'resolved' || c.status === 'closed').length})
+                Resolved ({complaints.filter(c => c.status === 'resolved').length})
+              </TabsTrigger>
+              <TabsTrigger value="closed" className="rounded-lg text-xs font-semibold data-[state=active]:bg-slate-700 data-[state=active]:text-white">
+                Closed ({complaints.filter(c => c.status === 'closed').length})
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -450,17 +562,28 @@ export default function OwnerComplaintsPage() {
             <div 
               key={complaint.id} 
               className={cn(
-                "group rounded-2xl border bg-white dark:bg-[#0e222e] p-4 sm:p-5 shadow-xs hover:shadow-md transition-all duration-200 cursor-pointer relative",
+                "group rounded-2xl border bg-white dark:bg-[#0e222e] p-4 pl-5 sm:p-5 sm:pl-6 shadow-xs hover:shadow-md transition-all duration-200 cursor-pointer relative overflow-hidden",
                 isNew
-                  ? "border-rose-300 dark:border-rose-900/80 border-l-4 border-l-rose-500 bg-rose-50/15 dark:bg-rose-950/20"
-                  : complaint.status === 'in_progress'
-                  ? "border-slate-200/90 dark:border-[#1a3d52] border-l-4 border-l-amber-500"
-                  : complaint.status === 'resolved' || complaint.status === 'closed'
-                  ? "border-slate-200/90 dark:border-[#1a3d52] border-l-4 border-l-emerald-500 opacity-90 hover:opacity-100"
-                  : "border-slate-200/90 dark:border-[#1a3d52] border-l-4 border-l-slate-400"
+                  ? "border-rose-300/90 dark:border-rose-900/80 bg-rose-50/15 dark:bg-rose-950/20"
+                  : "border-slate-200/90 dark:border-[#1a3d52]",
+                complaint.status === 'closed' && "opacity-90 hover:opacity-100"
               )}
               onClick={() => setSelectedComplaint(complaint)}
             >
+              {/* Clean interior left status accent bar (keeps rounded-2xl corners smooth) */}
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "absolute inset-y-0 left-0 w-1",
+                  isNew
+                    ? "bg-rose-500"
+                    : complaint.status === 'in_progress'
+                    ? "bg-amber-500"
+                    : complaint.status === 'resolved'
+                    ? "bg-emerald-500"
+                    : "bg-slate-400"
+                )}
+              />
               {/* Top Header Row: Badges, New Marker & Status */}
               <div className="flex items-center justify-between gap-2 flex-wrap mb-2.5">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -517,10 +640,10 @@ export default function OwnerComplaintsPage() {
                     )}
                   </div>
                   <div>
-                    <p className="font-semibold text-slate-900 dark:text-slate-100 leading-tight">
-                      {complaint.student_full_name || 'Student resident'}
+                    <p className="font-semibold text-slate-900 dark:text-slate-100 leading-tight capitalize">
+                      {complaint.student_full_name || 'Unknown Student'}
                     </p>
-                    <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 capitalize">
                       {complaint.hostels?.name || 'Hostel'}
                     </p>
                   </div>
@@ -599,13 +722,23 @@ export default function OwnerComplaintsPage() {
                   </p>
                 </div>
               </div>
+            ) : selectedComplaint.status === 'closed' ? (
+              <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-start gap-2.5">
+                <CheckCircle2 className="h-4.5 w-4.5 text-slate-600 dark:text-slate-300 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100">CLOSED</p>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-normal">
+                    This ticket has been closed.
+                  </p>
+                </div>
+              </div>
             ) : (
               <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 flex items-start gap-2.5">
                 <CheckCircle2 className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                 <div>
                   <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">RESOLVED</p>
                   <p className="text-[11px] text-emerald-700 dark:text-emerald-300 leading-normal">
-                    This issue has been resolved and closed.
+                    This issue has been marked resolved.
                   </p>
                 </div>
               </div>
@@ -615,13 +748,13 @@ export default function OwnerComplaintsPage() {
             <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#122b3b] border border-slate-200/80 dark:border-[#1a3d52] space-y-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-500 dark:text-slate-400">Student Name</span>
-                <span className="font-bold text-slate-900 dark:text-slate-100">
-                  {selectedComplaint.student_full_name || 'Student resident'}
+                <span className="font-bold text-slate-900 dark:text-slate-100 capitalize">
+                  {selectedComplaint.student_full_name || 'Unknown Student'}
                 </span>
               </div>
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-500 dark:text-slate-400">Hostel Property</span>
-                <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1">
+                <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1 capitalize">
                   <Building2 className="h-3.5 w-3.5 text-teal-600" />
                   {selectedComplaint.hostels?.name}
                 </span>
@@ -680,7 +813,7 @@ export default function OwnerComplaintsPage() {
               </div>
 
               <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                {selectedComplaint.status !== 'in_progress' && selectedComplaint.status !== 'resolved' && (
+                {selectedComplaint.status !== 'in_progress' && selectedComplaint.status !== 'resolved' && selectedComplaint.status !== 'closed' && (
                   <Button
                     size="sm"
                     className="h-8.5 rounded-xl text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white cursor-pointer"
@@ -691,7 +824,7 @@ export default function OwnerComplaintsPage() {
                   </Button>
                 )}
 
-                {selectedComplaint.status !== 'resolved' ? (
+                {selectedComplaint.status !== 'resolved' && selectedComplaint.status !== 'closed' ? (
                   <Button
                     size="sm"
                     className="h-8.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"

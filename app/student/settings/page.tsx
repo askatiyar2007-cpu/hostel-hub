@@ -5,9 +5,9 @@ import React, { useState, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
-  User, Lock, Bell, ShieldCheck, FileText,
-  Building2, Calendar, ShieldAlert, ArrowRight, Home,
-  Palette, Sun, Moon, Monitor, Check, KeyRound, ChevronRight
+  User, Lock, Bell, AlertCircle,
+  Building2, ShieldAlert, ArrowRight, Home,
+  Palette, Sun, Moon, Monitor, Check, KeyRound
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,6 +18,7 @@ import { useAuth } from '@/lib/auth/context';
 import { useTheme } from '@/lib/theme-context';
 import { AccountPasswordDialog } from '@/components/auth/AccountPasswordDialog';
 import { cn } from '@/lib/utils';
+import { resolveAuthoritativeStudentAllocation } from '@/lib/utils/student-allocation';
 
 function ToggleSwitch({
   checked,
@@ -77,38 +78,26 @@ export default function StudentSettingsPage() {
     }
   }, [user]);
 
-  // Fetch student record
-  const { data: studentRecord } = useQuery({
-    queryKey: ['student-record', profile?.id],
-    enabled: !!profile?.id,
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from('students')
-        .select('id')
-        .eq('profile_id', profile!.id)
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    }
+  // Resolve active allocation consistently with Dashboard & Bills
+  const {
+    data: resolvedAllocData,
+    isLoading: allocationLoading,
+    error: allocationError,
+  } = useQuery({
+    queryKey: ['allocation', profile?.id, user?.id, profile?.email || user?.email],
+    enabled: !!(profile?.id || user?.id || profile?.email || user?.email),
+    queryFn: () =>
+      resolveAuthoritativeStudentAllocation({
+        supabase,
+        profileId: profile?.id,
+        userId: user?.id,
+        email: profile?.email || user?.email,
+      }),
+    staleTime: 10 * 1000,
+    refetchOnMount: true,
   });
 
-  const studentId = studentRecord?.id;
-
-  // Fetch active allocation
-  const { data: allocation } = useQuery({
-    queryKey: ['allocation', studentId],
-    enabled: !!studentId,
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from('room_allocations')
-        .select('*, rooms(*), hostels(*)')
-        .eq('student_id', studentId!)
-        .eq('active', true)
-        .maybeSingle();
-      if (error) throw error;
-      return data;
-    }
-  });
+  const allocation = resolvedAllocData?.allocation ?? null;
 
   // Save Preferences
   const savePreferences = async () => {
@@ -152,7 +141,7 @@ export default function StudentSettingsPage() {
               />
             ) : (
               <div className="h-16 w-16 sm:h-18 sm:w-18 rounded-full bg-gradient-to-tr from-teal-600 to-emerald-500 text-white flex items-center justify-center text-xl sm:text-2xl font-bold ring-2 ring-teal-400/40 shrink-0 select-none">
-                {(() => { const parts = (profile?.full_name || 'Shubham Singh').trim().split(/\s+/); return parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (parts[0]?.slice(0, 2) || 'SS').toUpperCase(); })()}
+                {(() => { const parts = (profile?.full_name || 'Student').trim().split(/\s+/); return parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (parts[0]?.slice(0, 2) || 'ST').toUpperCase(); })()}
               </div>
             )}
             <div className="flex-1 min-w-0">
@@ -394,7 +383,7 @@ export default function StudentSettingsPage() {
           </Card>
         </div>
 
-        {/* Right Column: Current Allocation, Security, Documents */}
+        {/* Right Column: Current Allocation, Security */}
         <div className="space-y-4 sm:space-y-5">
           {/* 1. Allocation Card */}
           <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-xs rounded-2xl">
@@ -409,20 +398,33 @@ export default function StudentSettingsPage() {
                 </div>
               </div>
 
-              {allocation ? (
+              {allocationLoading ? (
+                <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Loading allocation details...
+                </div>
+              ) : allocationError ? (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>Unable to verify your active room allocation right now. Please refresh and try again.</span>
+                </div>
+              ) : allocation ? (
                 <div className="space-y-2.5 pt-1">
                   <div className="space-y-1.5 text-xs">
                     <div className="flex justify-between py-1 border-b border-slate-100 dark:border-[#1a3d52]">
                       <span className="text-slate-600 dark:text-slate-400">Hostel</span>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100 capitalize">{allocation.hostels?.name}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 capitalize">{allocation.hostels?.name || 'Hostel'}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b border-slate-100 dark:border-[#1a3d52]">
                       <span className="text-slate-600 dark:text-slate-400">Room</span>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">Room {allocation.rooms?.room_number}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">Room {allocation.rooms?.room_number || '—'}</span>
                     </div>
                     <div className="flex justify-between py-1 border-b border-slate-100 dark:border-[#1a3d52]">
                       <span className="text-slate-600 dark:text-slate-400">Check-in</span>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">{new Date(allocation.start_date).toLocaleDateString()}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {allocation.start_date
+                          ? new Date(allocation.start_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+                          : 'Active'}
+                      </span>
                     </div>
                     <div className="flex justify-between py-1">
                       <span className="text-slate-600 dark:text-slate-400">Residency Status</span>
@@ -448,7 +450,7 @@ export default function StudentSettingsPage() {
                   <Home className="h-7 w-7 text-slate-300 dark:text-slate-600 mx-auto" />
                   <p className="text-xs text-slate-600 dark:text-slate-400">No active room allocation</p>
                   <a href="/student/room-request" className="inline-block">
-                    <Button variant="outline" size="sm" className="rounded-xl font-semibold text-xs border-slate-200 dark:border-[#1a3d52] h-8.5 text-slate-700 dark:text-slate-200">
+                    <Button variant="outline" size="sm" className="rounded-xl font-semibold text-xs border-slate-200 dark:border-[#1a3d52] h-9 px-4 text-slate-700 dark:text-slate-200">
                       Request a Room
                     </Button>
                   </a>
@@ -478,44 +480,6 @@ export default function StudentSettingsPage() {
                 <KeyRound className="h-3.5 w-3.5 transition-transform group-hover:rotate-45" />
                 <span>Change Password</span>
               </Button>
-            </CardContent>
-          </Card>
-
-          {/* 3. Documents Card */}
-          <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-xs rounded-2xl">
-            <CardContent className="p-4 sm:p-5 space-y-3">
-              <div className="flex items-center gap-3">
-                <div className="h-9 w-9 rounded-xl bg-teal-50 text-teal-700 border border-teal-200/60 dark:bg-teal-500/10 dark:text-teal-400 dark:border-teal-500/20 flex items-center justify-center shrink-0">
-                  <FileText className="h-4.5 w-4.5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100">Documents</h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-400">Agreements, certificates &amp; records</p>
-                </div>
-              </div>
-
-              <div className="space-y-1.5 pt-1">
-                <div 
-                  className="flex items-center justify-between p-2.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer text-slate-700 dark:text-slate-200 text-xs font-medium" 
-                  onClick={() => toast.info('Document download coming soon')}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    <span>Allocation Certificate</span>
-                  </div>
-                  <ChevronRight className="h-4 w-4 text-slate-400 dark:text-slate-500" />
-                </div>
-                <div 
-                  className="flex items-center justify-between p-2.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer text-slate-700 dark:text-slate-200 text-xs font-medium" 
-                  onClick={() => toast.info('Payment receipt export coming soon')}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Calendar className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                    <span>Payment Receipts</span>
-                  </div>
-                  <ChevronRight className="h-4 w-4 text-slate-400 dark:text-slate-500" />
-                </div>
-              </div>
             </CardContent>
           </Card>
         </div>

@@ -188,14 +188,15 @@ export default function HostelsListPage() {
       ) : filteredHostels.length === 0 ? (
         <EmptyState hasFilters={!!searchQuery} onClearFilters={clearFilters} type="hostels" />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className={filteredHostels.length === 2 ? "grid grid-cols-1 md:grid-cols-2 gap-6" : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6"}>
           {filteredHostels.map((hostel) => (
             <OwnerHostelCard 
               key={hostel.id} 
               hostel={{
                 ...hostel,
-                occupiedBeds: hostel.totalResidents ?? 0,
+                occupiedBeds: hostel.occupiedBeds ?? 0,
                 availableBeds: hostel.availableBeds ?? 0,
+                residentsCount: hostel.totalResidents ?? 0,
               }} 
               variant="hostels-page" 
               onDelete={handleDelete}

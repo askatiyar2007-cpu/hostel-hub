@@ -121,16 +121,22 @@ export default function OwnerRoomsPage() {
   const availableBeds = Math.max(0, totalBeds - occupiedBeds);
   const overallOccupancy = totalBeds > 0 ? Math.round((occupiedBeds / totalBeds) * 100) : 0;
 
-  // Filter rooms
-  const filteredRooms = roomsWithMetrics.filter(room => {
-    const matchesHostel = selectedHostel === 'all' || room.hostel_id === selectedHostel;
-    const matchesSearch = searchQuery === '' ||
-      room.room_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      room.hostels?.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      room.room_type.toLowerCase().includes(searchQuery.toLowerCase());
-    
-    return matchesHostel && matchesSearch;
-  });
+  // Filter & sort rooms consistently by hostel then numeric room number
+  const filteredRooms = roomsWithMetrics
+    .filter(room => {
+      const matchesHostel = selectedHostel === 'all' || room.hostel_id === selectedHostel;
+      const matchesSearch = searchQuery === '' ||
+        room.room_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        room.hostels?.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        room.room_type.toLowerCase().includes(searchQuery.toLowerCase());
+      
+      return matchesHostel && matchesSearch;
+    })
+    .sort((a, b) => {
+      const hostelCompare = (a.hostels?.name || '').localeCompare(b.hostels?.name || '', undefined, { sensitivity: 'base' });
+      if (hostelCompare !== 0) return hostelCompare;
+      return String(a.room_number || '').localeCompare(String(b.room_number || ''), undefined, { numeric: true, sensitivity: 'base' });
+    });
 
   const clearFilters = () => {
     setSearchQuery('');
@@ -248,31 +254,29 @@ export default function OwnerRoomsPage() {
                 className="bg-white dark:bg-[#0e222e] border border-slate-200/90 dark:border-[#1a3d52] hover:border-blue-300 dark:hover:border-blue-700 rounded-xl p-5 shadow-xs hover:shadow-md transition-all flex flex-col justify-between"
               >
                 <div>
-                  {/* Card Header: Room Number + Status Badge + Actions */}
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5">
-                      <IconWrapper color="blue" size="md">
+                  {/* Card Header: Unwrapped Room Title + Status Badge + Actions */}
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <IconWrapper color="blue" size="md" className="shrink-0">
                         <Bed className="h-4 w-4" />
                       </IconWrapper>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-                            Room {room.room_number}
-                          </span>
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#16364a] text-slate-600 dark:text-slate-300 capitalize">
+                      <div className="min-w-0 flex-1">
+                        <span className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight whitespace-nowrap block">
+                          Room {room.room_number}
+                        </span>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-1 flex-wrap">
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#16364a] text-slate-600 dark:text-slate-300 capitalize shrink-0">
                             {room.room_type}
                           </span>
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                          <span className="font-medium text-slate-700 dark:text-slate-300 truncate max-w-[180px] block" title={room.hostels?.name}>
+                          <span className="font-medium text-slate-700 dark:text-slate-300 truncate max-w-[160px] capitalize" title={room.hostels?.name}>
                             {room.hostels?.name}
                           </span>
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      <StatusBadge status={room.status} />
+                    <div className="flex items-center gap-1 shrink-0">
+                      <StatusBadge status={room.status === 'maintenance' ? 'maintenance' : isFull ? 'occupied' : room.status || 'available'} />
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button variant="ghost" size="icon" className="h-8 w-8 text-slate-400 hover:text-slate-700 dark:hover:text-slate-300 rounded-lg">
@@ -310,7 +314,7 @@ export default function OwnerRoomsPage() {
                     <div className="w-full h-2 bg-blue-100 dark:bg-[#16364a] rounded-full overflow-hidden">
                       <div 
                         className={`h-full rounded-full transition-all ${
-                          isFull ? 'bg-amber-500' : 'bg-blue-600 dark:bg-blue-500'
+                          isFull ? 'bg-amber-500' : 'bg-emerald-600 dark:bg-emerald-500'
                         }`}
                         style={{ width: `${Math.min(100, room.occupancy)}%` }}
                       />

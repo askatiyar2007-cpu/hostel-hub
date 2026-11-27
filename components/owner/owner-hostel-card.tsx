@@ -30,6 +30,7 @@ export interface OwnerHostelCardData {
   status?: string;
   totalRooms: number;
   occupiedBeds: number;
+  residentsCount?: number;
   totalBeds?: number;
   availableBeds?: number;
   occupancy?: number;
@@ -64,7 +65,7 @@ export function OwnerHostelCard({ hostel, variant = 'dashboard', onDelete }: Own
       {/* ========================================================================= */}
       {/* 1. MEDIA / IMAGE REGION (Strictly Bounded, Never Bleeds Outside)          */}
       {/* ========================================================================= */}
-      <div className="relative h-36 sm:h-38 w-full overflow-hidden shrink-0 border-b border-sky-100/90 bg-slate-50 select-none">
+      <div className={variant === 'dashboard' ? "relative h-28 sm:h-30 w-full overflow-hidden shrink-0 border-b border-sky-100/90 bg-slate-50 select-none" : "relative h-32 sm:h-34 w-full overflow-hidden shrink-0 border-b border-sky-100/90 bg-slate-50 select-none"}>
         {hostel.cover_image_url ? (
           <Link
             href={`/owner/hostels/${hostel.id}`}
@@ -177,21 +178,21 @@ export function OwnerHostelCard({ hostel, variant = 'dashboard', onDelete }: Own
       {/* ========================================================================= */}
       {/* 2. INFORMATION REGION (Solid White, 100% Isolated, Zero Overlap)           */}
       {/* ========================================================================= */}
-      <div className="relative z-10 flex flex-col flex-1 p-4 sm:p-5 bg-white">
+      <div className="relative z-10 flex flex-col flex-1 p-4 bg-white">
         {/* Hostel Name & Location */}
-        <div className="mb-3 min-w-0">
+        <div className="mb-2.5 min-w-0">
           <Link
             href={`/owner/hostels/${hostel.id}`}
             className="group/title block cursor-pointer focus-visible:outline-none focus-visible:underline"
           >
             <h3 
-              className="text-lg sm:text-xl font-bold text-slate-900 leading-snug truncate group-hover/title:text-teal-700 transition-colors capitalize" 
+              className="text-lg font-bold text-slate-900 leading-snug truncate group-hover/title:text-teal-700 transition-colors capitalize" 
               title={hostel.name}
             >
               {hostel.name}
             </h3>
           </Link>
-          <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-1 min-w-0">
+          <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5 min-w-0">
             <MapPin className="h-3.5 w-3.5 shrink-0 text-teal-600" />
             <span className="truncate font-medium capitalize">{locationText || 'Location not specified'}</span>
           </div>
@@ -199,38 +200,40 @@ export function OwnerHostelCard({ hostel, variant = 'dashboard', onDelete }: Own
 
         {/* Short Description */}
         {hostel.description ? (
-          <p className="text-xs text-slate-500 line-clamp-1 mb-3.5 leading-relaxed first-letter:uppercase">
+          <p className="text-xs text-slate-500 line-clamp-1 mb-2.5 leading-relaxed first-letter:uppercase">
             {hostel.description}
           </p>
         ) : (
-          <p className="text-xs text-slate-400 italic mb-3.5">
+          <p className="text-xs text-slate-400 italic mb-2.5">
             Active property management
           </p>
         )}
 
-        {/* Room & Bed Statistics Row - Ultra Compact Row */}
-        <div className="flex items-center justify-between mb-3.5 border-y border-slate-100 py-2.5">
+        {/* Room & Bed Statistics Row - Compact & Verified */}
+        <div className="flex items-center justify-between mb-2.5 border-y border-slate-100 py-2">
           <div className="flex flex-col min-w-0 text-left">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-0.5">Rooms</span>
-            <span className="text-sm font-semibold text-slate-900 dark:text-white">{hostel.totalRooms}</span>
+            <span className="text-sm font-semibold text-slate-900">{hostel.totalRooms}</span>
           </div>
-          <div className="w-px h-8 bg-slate-200" />
+          <div className="w-px h-7 bg-slate-200" />
           <div className="flex flex-col min-w-0 text-center">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-0.5">Residents</span>
-            <span className="text-sm font-semibold text-slate-900 dark:text-white">{hostel.occupiedBeds}</span>
+            <span className="text-sm font-semibold text-slate-900">{hostel.residentsCount ?? hostel.occupiedBeds}</span>
           </div>
-          <div className="w-px h-8 bg-slate-200" />
+          <div className="w-px h-7 bg-slate-200" />
           <div className="flex flex-col min-w-0 text-right">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-0.5">Available</span>
-            <span className="text-sm font-semibold text-teal-600 dark:text-teal-400">{availableBeds}</span>
+            <span className="text-sm font-semibold text-teal-600">{availableBeds} beds</span>
           </div>
         </div>
 
         {/* Occupancy Progress */}
         <div className="space-y-1.5 mb-2">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex items-center justify-between text-xs gap-2">
             <span className="text-slate-500 font-medium">Occupancy Rate</span>
-            <span className="font-bold text-teal-700">{occupancyRate}%</span>
+            <span className="font-bold text-teal-700 whitespace-nowrap">
+              {occupancyRate}% <span className="font-medium text-slate-400">({hostel.occupiedBeds}/{totalBeds} beds)</span>
+            </span>
           </div>
           <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
             <div 
@@ -244,7 +247,7 @@ export function OwnerHostelCard({ hostel, variant = 'dashboard', onDelete }: Own
         <div className="flex-1" />
 
         {/* Card Footer: Starting Price / Rent & Action Buttons */}
-        <div className="pt-3.5 border-t border-slate-100 space-y-2.5">
+        <div className="pt-2.5 border-t border-slate-100 space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider">
               {hostel.starting_price ? 'Starting Price' : 'Beds Occupied'}
