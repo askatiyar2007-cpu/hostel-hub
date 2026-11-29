@@ -1,0 +1,1114 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { NextRequest } from 'next/server';
+import fs from 'node:fs';
+import path from 'node:path';
+
+let mockAuthUser: { id: string; email: string } | null = {
+  id: 'owner-user-1',
+  email: 'owner@staykosh.test',
+};
+
+const mockRpc = vi.fn();
+const mockFromServer = vi.fn();
+const mockFromAuth = vi.fn();
+
+vi.mock('@/lib/supabase/server', () => ({
+  createClient: vi.fn(() => ({
+    auth: {
+      getUser: vi.fn(async () => ({
+        data: { user: mockAuthUser },
+        error: mockAuthUser ? null : new Error('Unauthenticated'),
+      })),
+    },
+    from: (...args: unknown[]) => mockFromAuth(...args),
+    rpc: (...args: unknown[]) => mockRpc(...args),
+  })),
+  supabaseServer: {
+    rpc: (...args: unknown[]) => mockRpc(...args),
+    from: (...args: unknown[]) => mockFromServer(...args),
+  },
+}));
+
+describe('StayKosh Electricity P0 Data Integrity & Lifecycle Suite', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRpc.mockResolvedValue({
+      data: null,
+      error: { code: 'PGRST202', message: 'Could not find the function' },
+    });
+    mockAuthUser = { id: 'owner-user-1', email: 'owner@staykosh.test' };
+  });
+
+  describe('1. Billing Overview — Allocation Isolation, Ghost Exclusion, Entire Room & Month-Year Fees', () => {
+    it('isolates charges per allocation for returning students, excludes legacy ghosts, and preserves entire_room occupancy', async () => {
+      const { GET } = await import('@/app/api/billing/overview/route');
+
+      const hostelId = '11111111-1111-1111-1111-111111111111';
+      const studentId = 'student-returning-1';
+      const allocOld = 'alloc-old-nov16';
+      const allocNew = 'alloc-new-nov20';
+      const allocGhost = 'alloc-legacy-ghost';
+      const allocEntire = 'alloc-entire-room';
+
+      const queriedFeeCols: string[] = [];
+
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  Promise.resolve({ data: { id: 'prof-1', role: 'owner', user_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'hostels') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () => Promise.resolve({ data: { id: hostelId, owner_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'rooms') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      { id: 'room-101', room_number: '101', floor: 1, capacity: 2, occupancy: 1 },
+                      { id: 'room-102', room_number: '102', floor: 1, capacity: 2, occupancy: 2 },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () =>
+                  Promise.resolve({
+                    data: [{ id: 'meter-101', room_id: 'room-101', meter_number: 'M-101', status: 'active' }],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'meter_readings') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      { id: 'r-2', meter_id: 'meter-101', room_id: 'room-101', reading_value: 200, reading_timestamp: '2026-11-16T10:00:00Z', reason: 'occupancy_change' },
+                      { id: 'r-1', meter_id: 'meter-101', room_id: 'room-101', reading_value: 100, reading_timestamp: '2026-11-01T10:00:00Z', reason: 'initial' },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'billing_segments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () =>
+                  Promise.resolve({
+                    data: [
+                      {
+                        id: 'seg-closed-old',
+                        room_id: 'room-101',
+                        meter_id: 'meter-101',
+                        start_date: '2026-11-01T10:00:00Z',
+                        end_date: '2026-11-16T10:00:00Z',
+                        consumption_units: 100,
+                        total_cost_paise: 100000,
+                        segment_type: 'occupied',
+                        occupant_count: 1,
+                        rate_per_unit: 10,
+                      },
+                      {
+                        id: 'seg-open-new',
+                        room_id: 'room-101',
+                        meter_id: 'meter-101',
+                        start_date: '2026-11-20T10:00:00Z',
+                        end_date: null,
+                        consumption_units: null,
+                        total_cost_paise: null,
+                        segment_type: 'occupied',
+                        occupant_count: 1,
+                        rate_per_unit: 10,
+                      },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'student_electricity_charges') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () =>
+                  Promise.resolve({
+                    data: [
+                      {
+                        id: 'chg-old-1',
+                        segment_id: 'seg-closed-old',
+                        student_id: studentId,
+                        room_id: 'room-101',
+                        charge_amount_paise: 100000,
+                        billing_month: '2026-11',
+                      },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'segment_occupants') {
+          return {
+            select: () => ({
+              in: () =>
+                Promise.resolve({
+                  data: [
+                    { segment_id: 'seg-closed-old', student_id: studentId, allocation_id: allocOld },
+                    { segment_id: 'seg-open-new', student_id: studentId, allocation_id: allocNew },
+                  ],
+                  error: null,
+                }),
+            }),
+          };
+        }
+        if (table === 'student_fees') {
+          return {
+            select: (cols: string) => {
+              queriedFeeCols.push(cols);
+              return {
+                eq: () => ({
+                  eq: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          id: 'fee-old',
+                          allocation_id: allocOld,
+                          student_id: studentId,
+                          room_id: 'room-101',
+                          amount_due: 5000,
+                          amount: 5000,
+                          status: 'paid',
+                          due_date: '2026-11-05',
+                          month_year: '2026-11',
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'payments') {
+          return {
+            select: () => ({
+              in: () =>
+                Promise.resolve({
+                  data: [{ id: 'pay-old', fee_id: 'fee-old', amount: 6000, status: 'completed' }],
+                  error: null,
+                }),
+            }),
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              eq: () => ({
+                lte: () => ({
+                  or: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          id: allocOld,
+                          room_id: 'room-101',
+                          student_id: studentId,
+                          student_name: 'Returning Student',
+                          student_email: 'ret@example.com',
+                          start_date: '2026-11-01',
+                          end_date: '2026-11-16',
+                          active: false,
+                          status: 'checked_out',
+                          booking_type: 'shared_bed',
+                          students: null,
+                        },
+                        {
+                          id: allocNew,
+                          room_id: 'room-101',
+                          student_id: studentId,
+                          student_name: 'Returning Student',
+                          student_email: 'ret@example.com',
+                          start_date: '2026-11-20',
+                          end_date: null,
+                          active: true,
+                          status: 'active',
+                          booking_type: 'shared_bed',
+                          students: null,
+                        },
+                        {
+                          id: allocGhost,
+                          room_id: 'room-101',
+                          student_id: 'student-ghost',
+                          student_name: 'Legacy Ghost',
+                          student_email: 'ghost@example.com',
+                          start_date: '2025-01-01',
+                          end_date: null,
+                          active: false,
+                          status: 'inactive',
+                          booking_type: 'shared_bed',
+                          students: null,
+                        },
+                        {
+                          id: allocEntire,
+                          room_id: 'room-102',
+                          student_id: 'student-entire',
+                          student_name: 'Entire Room Resident',
+                          student_email: 'entire@example.com',
+                          start_date: '2026-11-01',
+                          end_date: null,
+                          active: true,
+                          status: 'active',
+                          booking_type: 'entire_room',
+                          students: null,
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      const req = new NextRequest(
+        `http://localhost:3000/api/billing/overview?hostel_id=${hostelId}&billing_month=2026-11`
+      );
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      // Must query month_year and never legacy billing_period
+      expect(queriedFeeCols[0]).toContain('month_year');
+      expect(queriedFeeCols[0]).not.toContain('billing_period');
+
+      interface OverviewStudentEntry {
+        allocation_id: string;
+        charge_amount_paise: number;
+        allocation_active: boolean;
+        status: string;
+      }
+      interface OverviewRoomEntry {
+        room_id: string;
+        current_occupants: unknown[];
+        occupancy: number;
+      }
+      const students = body.students as OverviewStudentEntry[];
+      const rooms = body.rooms as OverviewRoomEntry[];
+
+      // Legacy ghost excluded
+      expect(students.find((s) => s.allocation_id === allocGhost)).toBeUndefined();
+
+      // Prior closed allocation keeps its own 1000 rupees charge and is marked inactive/checked out
+      const oldEntry = students.find((s) => s.allocation_id === allocOld);
+      expect(oldEntry).toBeDefined();
+      expect(oldEntry?.charge_amount_paise).toBe(100000);
+      expect(oldEntry?.allocation_active).toBe(false);
+      expect(oldEntry?.status).toBe('paid');
+
+      // New readmission allocation gets fresh 0 charge and active status
+      const newEntry = students.find((s) => s.allocation_id === allocNew);
+      expect(newEntry).toBeDefined();
+      expect(newEntry?.charge_amount_paise).toBe(0);
+      expect(newEntry?.allocation_active).toBe(true);
+
+      // Summary counts ONLY active allocations (allocNew + allocEntire = 2)
+      expect(body.summary.total_students).toBe(2);
+
+      // Room 101 current_occupants lists only active allocation, excluding checked-out & ghost
+      const r101 = rooms.find((r) => r.room_id === 'room-101');
+      expect(r101?.current_occupants).toHaveLength(1);
+      expect(r101?.occupancy).toBe(1);
+
+      // Room 102 preserves entire_room effective occupancy = room.capacity (2)
+      const r102 = rooms.find((r) => r.room_id === 'room-102');
+      expect(r102?.occupancy).toBe(2);
+    });
+  });
+
+  describe('2. Student Charges API — Allocation Isolation, Real Tariff & Month-Year Fee Lookup', () => {
+    it('prevents cross-allocation charge leakage and removes hardcoded 10/1 fallback', async () => {
+      const { GET } = await import('@/app/api/billing/student-charges/route');
+
+      const studentId = '22222222-2222-2222-2222-222222222222';
+      const allocOld = '33333333-3333-3333-3333-333333333333';
+      const allocNew = '44444444-4444-4444-4444-444444444444';
+
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  Promise.resolve({ data: { id: 'prof-owner', role: 'owner', user_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'students') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () =>
+                  Promise.resolve({ data: { id: studentId, profiles: { full_name: 'Returning Student' } }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: (cols: string) => ({
+              eq: (_col: string, val: string) => {
+                // Ownership check
+                if (cols.includes('hostels!inner')) {
+                  return Promise.resolve({
+                    data: [{ id: allocNew, hostel_id: 'h-1', hostels: { owner_id: 'owner-user-1' } }],
+                    error: null,
+                  });
+                }
+                // Active occupants count when no open segment
+                if (cols.includes('student_name')) {
+                  return {
+                    eq: () =>
+                      Promise.resolve({
+                        data: [
+                          { id: allocNew, student_id: studentId, student_name: 'Returning Student' },
+                          { id: 'alloc-roommate', student_id: 'stu-2', student_name: 'Roommate Two' },
+                        ],
+                        error: null,
+                      }),
+                  };
+                }
+                return {
+                  eq: () => ({
+                    maybeSingle: () =>
+                      Promise.resolve({
+                        data:
+                          val === allocNew
+                            ? {
+                                id: allocNew,
+                                room_id: 'room-101',
+                                hostel_id: 'h-1',
+                                start_date: '2026-11-20',
+                                end_date: null,
+                                active: true,
+                                rooms: { id: 'room-101', room_number: '105', hostel_id: 'h-1' },
+                              }
+                            : null,
+                        error: null,
+                      }),
+                  }),
+                };
+              },
+            }),
+          };
+        }
+        if (table === 'student_electricity_charges') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  limit: () => Promise.resolve({ data: [], error: null }),
+                  order: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          segment_id: 'seg-old-1',
+                          charge_amount_paise: 120000,
+                          billing_segments: {
+                            id: 'seg-old-1',
+                            start_date: '2026-11-01T00:00:00Z',
+                            end_date: '2026-11-16T00:00:00Z',
+                            consumption_units: 120,
+                            rate_per_unit: 10,
+                            occupant_count: 1,
+                            room_id: 'room-101',
+                            hostel_id: 'h-1',
+                            rooms: { room_number: '101' },
+                            segment_occupants: [{ student_id: studentId, allocation_id: allocOld }],
+                          },
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'student_fees') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  maybeSingle: () => Promise.resolve({ data: null, error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  maybeSingle: () =>
+                    Promise.resolve({ data: { id: 'm-105', meter_number: 'MTR-105', status: 'active' }, error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'billing_segments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: () => Promise.resolve({ data: null, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'electricity_rate_history') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () => ({
+                  limit: () => ({
+                    maybeSingle: () => Promise.resolve({ data: { rate_per_unit: 8.75 }, error: null }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'meter_readings') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () => ({
+                  limit: () => ({
+                    maybeSingle: () =>
+                      Promise.resolve({
+                        data: { id: 'rd-init', reading_value: 450, reading_timestamp: '2026-11-20T09:00:00Z', reason: 'initial' },
+                        error: null,
+                      }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      const req = new NextRequest(
+        `http://localhost:3000/api/billing/student-charges?student_id=${studentId}&billing_month=2026-11&allocation_id=${allocNew}`
+      );
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      // Old allocation's 120000 paise charge MUST NOT appear under allocNew
+      expect(body.charges).toEqual([]);
+      expect(body.total_paise).toBe(0);
+      expect(body.allocation_id).toBe(allocNew);
+
+      // Uses real room number 105, real rate 8.75, and real occupant count 2 (not 10 or 1!)
+      expect(body.active_cycle?.room_number).toBe('105');
+      expect(body.active_cycle?.rate_per_unit).toBe(8.75);
+      expect(body.active_cycle?.occupant_count).toBe(2);
+    });
+  });
+
+  describe('3. Pending Readings API, Meters List API, and Readings History API', () => {
+    it('pending-readings returns HTTP 200 without invalid PostgREST !inner joins', async () => {
+      const { GET } = await import('@/app/api/notifications/pending-readings/route');
+
+      const hostelId = '55555555-5555-5555-5555-555555555555';
+      const capturedSelects: string[] = [];
+
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  Promise.resolve({ data: { id: 'p-1', role: 'owner', user_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'hostels') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () => Promise.resolve({ data: { id: hostelId, owner_id: 'owner-user-1', name: 'Test' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'occupancy_change_events') {
+          return {
+            select: (cols: string) => {
+              capturedSelects.push(cols);
+              return {
+                eq: () => ({
+                  eq: () => ({
+                    order: () =>
+                      Promise.resolve({
+                        data: [
+                          {
+                            id: 'ev-1',
+                            room_id: 'room-1',
+                            student_id: 'stu-1',
+                            allocation_id: 'alloc-1',
+                            reading_deadline: '2026-11-29T10:00:00Z',
+                            change_type: 'student_leave',
+                            change_timestamp: '2026-11-28T10:00:00Z',
+                          },
+                        ],
+                        error: null,
+                      }),
+                  }),
+                }),
+              };
+            },
+          };
+        }
+        if (table === 'rooms') {
+          return {
+            select: () => ({
+              in: () => Promise.resolve({ data: [{ id: 'room-1', room_number: '101' }], error: null }),
+            }),
+          };
+        }
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              in: () => ({
+                eq: () => Promise.resolve({ data: [{ id: 'm-1', room_id: 'room-1', meter_number: 'M-101', status: 'active' }], error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              in: () => Promise.resolve({ data: [{ id: 'alloc-1', student_name: 'Alice' }], error: null }),
+            }),
+          };
+        }
+        if (table === 'students') {
+          return {
+            select: () => ({
+              in: () => Promise.resolve({ data: [], error: null }),
+            }),
+          };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      mockRpc.mockResolvedValue({ data: [], error: null });
+
+      const req = new NextRequest(`http://localhost:3000/api/notifications/pending-readings?hostel_id=${hostelId}`);
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      expect(capturedSelects[0]).not.toContain('electricity_meters!inner');
+      expect(capturedSelects[0]).not.toContain('profiles!inner');
+      expect(body.pending_count).toBe(1);
+      expect(body.readings[0].event_details.student_name).toBe('Alice');
+    });
+
+    it('GET /api/meters never auto-completes events and detects allocation drift cleanly', async () => {
+      const { GET } = await import('@/app/api/meters/route');
+
+      const hostelId = '66666666-6666-6666-6666-666666666666';
+      const updateSpy = vi.fn();
+
+      mockRpc.mockResolvedValue({
+        data: [
+          {
+            id: 'm-101',
+            room_id: 'room-101',
+            room_number: '101',
+            meter_number: 'MTR-101',
+            status: 'active',
+            last_reading: { value: 500, timestamp: '2026-11-28T10:00:00Z' },
+            open_segment_id: 'seg-1',
+            pending_reading: true,
+          },
+        ],
+        error: null,
+      });
+
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'profiles') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  Promise.resolve({ data: { id: 'p-1', role: 'owner', user_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'hostels') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () => Promise.resolve({ data: { id: hostelId, owner_id: 'owner-user-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'occupancy_change_events') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () =>
+                  Promise.resolve({
+                    data: [{ id: 'ev-midnight', change_timestamp: '2026-11-28T00:00:00Z', created_at: '2026-11-28T11:00:00Z', status: 'pending_reading' }],
+                    error: null,
+                  }),
+              }),
+            }),
+            update: updateSpy,
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => Promise.resolve({ data: [], error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'billing_segments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: () =>
+                        Promise.resolve({
+                          data: { id: 'seg-1', segment_occupants: [{ allocation_id: 'alloc-left-earlier' }] },
+                          error: null,
+                        }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      const req = new NextRequest(`http://localhost:3000/api/meters?hostel_id=${hostelId}`);
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(body.meters[0].pending_reading).toBe(true);
+    });
+
+    it('readings/history resolves student ID via profile and rounds consumption to 2 decimals', async () => {
+      mockAuthUser = { id: 'student-auth-uid', email: 'student@staykosh.test' };
+      const { GET } = await import('@/app/api/readings/history/route');
+
+      const meterId = '77777777-7777-7777-7777-777777777777';
+      mockRpc.mockResolvedValue({
+        data: null,
+        error: { message: 'function get_reading_history does not exist' },
+      });
+
+      mockFromAuth.mockImplementation((table: string) => {
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () => Promise.resolve({ data: { id: meterId, room_id: 'r-1', hostel_id: 'h-1' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'profiles') {
+          return {
+            select: (cols: string) => {
+              if (cols.includes('role')) {
+                return {
+                  eq: () => ({
+                    single: () => Promise.resolve({ data: { id: 'prof-s1', role: 'student', user_id: 'student-auth-uid' }, error: null }),
+                  }),
+                };
+              }
+              return {
+                in: () => Promise.resolve({ data: [{ user_id: 'owner-1', full_name: 'Owner One' }], error: null }),
+              };
+            },
+          };
+        }
+        if (table === 'students') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () => Promise.resolve({ data: { id: 'stu-record-id' }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              in: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    limit: () => ({
+                      maybeSingle: () => Promise.resolve({ data: { id: 'alloc-active' }, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'meter_readings') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      { id: 'rd-2', reading_value: 1450.2, reading_timestamp: '2026-11-28T10:00:00Z', reason: 'month_end', notes: null, recorded_by: 'owner-1' },
+                      { id: 'rd-1', reading_value: 1250.1, reading_timestamp: '2026-11-01T10:00:00Z', reason: 'initial', notes: null, recorded_by: 'owner-1' },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      const req = new NextRequest(`http://localhost:3000/api/readings/history?meter_id=${meterId}`);
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      expect(body.readings[0].consumption_since_previous).toBe(200.1);
+    });
+  });
+
+  describe('4. Fail-Closed Atomic RPC, Error Preservation & Caller Safety', () => {
+    it('executes record_meter_reading_atomic RPC directly when available', async () => {
+      const { recordMeterReading } = await import('@/lib/electricity/reading-validation');
+
+      mockRpc.mockResolvedValueOnce({
+        data: { reading_id: 'rpc-reading-1', segments_affected: ['seg-closed', 'seg-new'] },
+        error: null,
+      });
+
+      const res = await recordMeterReading('m-1', 1500, 'month_end', 'owner-user-1');
+      expect(mockRpc).toHaveBeenCalledWith('record_meter_reading_atomic', {
+        p_meter_id: 'm-1',
+        p_reading_value: 1500,
+        p_reason: 'month_end',
+        p_recorded_by: 'owner-user-1',
+        p_notes: null,
+      });
+      expect(res).toEqual({
+        readingId: 'rpc-reading-1',
+        segmentsAffected: ['seg-closed', 'seg-new'],
+      });
+    });
+
+    it('fails closed when RPC is missing or unavailable without falling back to direct table inserts', async () => {
+      const { recordMeterReading } = await import('@/lib/electricity/reading-validation');
+
+      // Default beforeEach mock returns PGRST202
+      await expect(
+        recordMeterReading('m-1', 1500, 'month_end', 'owner-user-1')
+      ).rejects.toMatchObject({
+        code: 'PGRST202',
+        statusCode: 503,
+      });
+
+      // Missing .rpc method on explicit authClient must NEVER silently fall back to supabaseServer
+      const noRpcAuthClient = { from: mockFromAuth };
+      await expect(
+        recordMeterReading('m-1', 1500, 'month_end', 'owner-user-1', undefined, noRpcAuthClient)
+      ).rejects.toMatchObject({
+        code: 'ATOMIC_RPC_UNAVAILABLE',
+        statusCode: 503,
+      });
+
+      // Permission denied message mentioning function name must preserve 42501 rather than 503
+      mockRpc.mockResolvedValueOnce({
+        data: null,
+        error: { code: '42501', message: 'permission denied for function record_meter_reading_atomic' },
+      });
+      await expect(
+        recordMeterReading('m-1', 1500, 'month_end', 'owner-user-1')
+      ).rejects.toMatchObject({
+        code: '42501',
+      });
+
+      expect(mockFromServer).not.toHaveBeenCalled();
+      expect(mockFromAuth).not.toHaveBeenCalled();
+    });
+
+    it('throws explicitly on malformed/empty RPC response and propagates 42501 through POST /api/readings/record as 403 and PGRST202 as 503', async () => {
+      const { recordMeterReading } = await import('@/lib/electricity/reading-validation');
+      const { POST } = await import('@/app/api/readings/record/route');
+
+      mockRpc.mockResolvedValueOnce({ data: null, error: null });
+      await expect(
+        recordMeterReading('m-1', 1500, 'manual_check', 'owner-user-1')
+      ).rejects.toMatchObject({ code: 'INVALID_RPC_RESPONSE', statusCode: 500 });
+
+      const meterId = '123e4567-e89b-12d3-a456-426614174000';
+      mockFromAuth.mockImplementation((table: string) => {
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () =>
+                  Promise.resolve({
+                    data: {
+                      id: meterId,
+                      hostel_id: 'h-1',
+                      room_id: 'r-1',
+                      meter_number: '001',
+                      status: 'active',
+                      hostels: { id: 'h-1', owner_id: 'owner-user-1' },
+                    },
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'meter_readings') {
+          const maybeSingleNull = () => Promise.resolve({ data: null, error: null });
+          const orderChain = () => ({
+            limit: () => ({
+              maybeSingle: maybeSingleNull,
+            }),
+          });
+          return {
+            select: () => ({
+              eq: () => ({
+                order: orderChain,
+                eq: () => ({
+                  gte: () => ({
+                    order: orderChain,
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        return {};
+      });
+
+      // 1) Missing RPC returns controlled HTTP 503
+      mockRpc.mockResolvedValueOnce({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      });
+      const res503 = await POST(
+        new NextRequest('http://localhost/api/readings/record', {
+          method: 'POST',
+          body: JSON.stringify({ meter_id: meterId, reading_value: 500, reason: 'initial' }),
+        })
+      );
+      expect(res503.status).toBe(503);
+
+      // 2) Atomic 42501 error preserves code and maps cleanly to HTTP 403
+      mockRpc.mockResolvedValueOnce({
+        data: null,
+        error: { code: '42501', message: 'Unauthorized: Invalid recorded_by identity' },
+      });
+      const res403 = await POST(
+        new NextRequest('http://localhost/api/readings/record', {
+          method: 'POST',
+          body: JSON.stringify({ meter_id: meterId, reading_value: 500, reason: 'initial' }),
+        })
+      );
+      expect(res403.status).toBe(403);
+
+      // 3) Atomic concurrent duplicate error preserves HTTP 409 Conflict
+      mockRpc.mockResolvedValueOnce({
+        data: null,
+        error: { code: 'P0001', message: 'Duplicate reading detected within 60 seconds. Previous reading recorded at 2026-11-29T00:00:00Z' },
+      });
+      const res409 = await POST(
+        new NextRequest('http://localhost/api/readings/record', {
+          method: 'POST',
+          body: JSON.stringify({ meter_id: meterId, reading_value: 500, reason: 'initial' }),
+        })
+      );
+      expect(res409.status).toBe(409);
+    });
+
+    it('handleOccupancyChange and recordMonthEndReading fail safely when atomic RPC is unavailable without corrupting events', async () => {
+      const { handleOccupancyChange } = await import('@/lib/electricity/occupancy-change');
+      const { recordMonthEndReading } = await import('@/lib/electricity/month-end');
+
+      const eventUpdateSpy = vi.fn();
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () =>
+                  Promise.resolve({
+                    data: { room_id: 'r-1', hostel_id: 'h-1', student_id: 's-1' },
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'electricity_meters') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  maybeSingle: () => Promise.resolve({ data: { id: 'm-1' }, error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'occupancy_change_events') {
+          return { update: eventUpdateSpy };
+        }
+        return {};
+      });
+
+      await expect(
+        handleOccupancyChange('alloc-1', 'student_leave', 1200, 'owner-user-1')
+      ).rejects.toMatchObject({ statusCode: 503 });
+      expect(eventUpdateSpy).not.toHaveBeenCalled();
+
+      await expect(
+        recordMonthEndReading('m-1', 1200, 'owner-user-1')
+      ).rejects.toMatchObject({ statusCode: 503 });
+    });
+  });
+
+  describe('5. Migration 20261129000000 SQL Invariant & Security Regression Verification (Static)', () => {
+    it('enforces P0 trigger search_path, SECURITY DEFINER revokes/roles, lock/clock_timestamp duplicate protection, 1-2ms segment boundary, ghost backfill guard, and atomic transaction invariants', () => {
+      const sqlPath = path.resolve(
+        process.cwd(),
+        'supabase/migrations/20261129000000_electricity_lifecycle_and_atomic_recording.sql'
+      );
+      const sql = fs.readFileSync(sqlPath, 'utf8');
+
+      // Must NOT alter student_electricity_charges to add allocation_id or weaken RLS
+      expect(sql).not.toMatch(/ALTER\s+TABLE\s+(public\.)?student_electricity_charges\s+ADD\s+COLUMN/i);
+      expect(sql).not.toMatch(/DISABLE\s+ROW\s+LEVEL\s+SECURITY/i);
+
+      // 1. Trigger search_path blocker fixed for validate_meter_reading_value() without removing trigger
+      expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.validate_meter_reading_value\(\)[\s\S]*?SET search_path = ''[\s\S]*?FROM public\.meter_readings/i);
+      expect(sql).not.toMatch(/DROP TRIGGER.*trg_validate_meter_reading_value/i);
+
+      // 2. Anonymous RPC denial & explicit REVOKE on functions (no auth.uid() IS NULL bypass)
+      expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.validate_meter_reading_value\(\) FROM PUBLIC, anon/i);
+      expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.detect_occupancy_change\(\) FROM PUBLIC, anon/i);
+      expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.get_meters_list\(UUID, TEXT\) FROM PUBLIC, anon/i);
+      expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION public\.get_meters_list\(UUID, TEXT\) TO authenticated, service_role/i);
+      expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.record_meter_reading_atomic\(UUID, NUMERIC, public\.reading_reason, UUID, TEXT, TIMESTAMPTZ\) FROM PUBLIC, anon/i);
+      expect(sql).not.toMatch(/auth\.uid\(\)\s+IS\s+NULL\s+OR\s+EXISTS/i);
+      expect(sql).not.toMatch(/IF\s+auth\.uid\(\)\s+IS\s+NOT\s+NULL\s+AND/i);
+
+      // 3 & 4. Authenticated owner isolation & explicit service_role / session_user verification
+      // Must NEVER check current_user inside SECURITY DEFINER (current_user = function owner!)
+      expect(sql).not.toMatch(/\bcurrent_user\b/i);
+      expect(sql).toMatch(/COALESCE\(\s*auth\.role\(\),\s*''\s*\)\s*=\s*'service_role'/i);
+      expect(sql).toMatch(/session_user\s+IN\s*\('postgres',\s*'supabase_admin'\)/i);
+      expect(sql).toMatch(/current_setting\('role',\s*true\)/i);
+      expect(sql).toMatch(/v_caller_uid\s+IS\s+NOT\s+NULL[\s\S]*?h\.owner_id\s*=\s*v_caller_uid/i);
+      expect(sql).toMatch(/IF\s+p_recorded_by\s+IS\s+NULL\s+OR\s+p_recorded_by\s*!=\s*v_meter\.owner_id/i);
+
+      // 5. Concurrent duplicate submissions: locks before clock_timestamp() and ABS <= 60s difference
+      expect(sql).toMatch(/FOR UPDATE OF em[\s\S]*?FOR UPDATE[\s\S]*?clock_timestamp\(\)/i);
+      expect(sql).toMatch(/ABS\(\s*EXTRACT\(\s*EPOCH\s+FROM\s*\(\s*v_reading_ts\s*-\s*v_prev_reading\.reading_timestamp\s*\)\s*\)\s*\)\s*<=\s*60/i);
+
+      // 6. 1-2ms segment boundary protection & valid interval bounds
+      expect(sql).toMatch(/IF\s+p_reading_timestamp\s+IS\s+NULL\s+AND\s+v_reading_ts\s*<=\s*v_open_seg\.start_date[\s\S]*?v_open_seg\.start_date\s*\+\s*INTERVAL\s*'1 millisecond'/i);
+      expect(sql).toMatch(/WHEN\s+v_close_end_ts\s+IS\s+NOT\s+NULL\s+THEN\s+GREATEST\(v_reading_ts,\s*v_close_end_ts\)\s*\+\s*INTERVAL\s*'1 millisecond'/i);
+
+      // 7. Ghost allocation end_date backfill hazard guard + real-time active transitions
+      expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.detect_occupancy_change\(\)/i);
+      expect(sql).toMatch(/OLD\.active = TRUE AND NEW\.active = FALSE/i);
+      expect(sql).toMatch(/\(OLD\.active IS DISTINCT FROM FALSE\)[\s\S]*?\(OLD\.active = TRUE OR OLD\.status = 'active'\)/i);
+      expect(sql).toMatch(/GREATEST\(\s*NOW\(\)/i);
+
+      // 8, 9, 10. Atomic RPC SQLSTATE preservation & single transaction rollback
+      expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.record_meter_reading_atomic/i);
+      expect(sql).toMatch(/USING ERRCODE = 'insufficient_privilege'/i);
+      expect(sql).toMatch(/so\.allocation_id = ra\.id/i);
+
+      // 11. Residual P0 hardening: get_month_end_pending_readings() service_role-only isolation + search_path = ''
+      expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.get_month_end_pending_readings\(\s*p_hostel_id UUID\s*\)[\s\S]*?SECURITY DEFINER[\s\S]*?SET search_path = ''/i);
+      expect(sql).toMatch(/FROM public\.electricity_meters em[\s\S]*?JOIN public\.rooms r[\s\S]*?FROM public\.meter_readings mr[\s\S]*?FROM public\.occupancy_change_events oce/i);
+      expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.get_month_end_pending_readings\(UUID\) FROM PUBLIC, anon, authenticated;/i);
+      expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION public\.get_month_end_pending_readings\(UUID\) TO service_role;/i);
+
+      // 12. Residual P0 hardening: billing_segments direct client write closure + RLS UPDATE defense-in-depth
+      expect(sql).toMatch(/REVOKE ALL PRIVILEGES ON TABLE public\.billing_segments FROM PUBLIC, anon, authenticated;/i);
+      expect(sql).toMatch(/REVOKE INSERT, UPDATE, DELETE ON TABLE public\.billing_segments FROM PUBLIC, anon, authenticated;/i);
+      expect(sql).toMatch(/GRANT SELECT ON TABLE public\.billing_segments TO authenticated;/i);
+      expect(sql).toMatch(/GRANT ALL PRIVILEGES ON TABLE public\.billing_segments TO service_role;/i);
+      expect(sql).toMatch(/REVOKE INSERT \(%I\), UPDATE \(%I\), REFERENCES \(%I\) ON TABLE public\.billing_segments FROM PUBLIC, anon, authenticated/i);
+      expect(sql).toMatch(/REVOKE SELECT \(%I\) ON TABLE public\.billing_segments FROM PUBLIC, anon/i);
+      expect(sql).toMatch(/CREATE POLICY "prevent_closed_segment_updates"[\s\S]*?FOR UPDATE[\s\S]*?TO authenticated[\s\S]*?USING \(FALSE\)[\s\S]*?WITH CHECK \(FALSE\);/i);
+      expect(sql).toMatch(/CREATE POLICY "deny_direct_segment_updates"[\s\S]*?AS RESTRICTIVE[\s\S]*?FOR UPDATE[\s\S]*?TO PUBLIC[\s\S]*?USING \(FALSE\)[\s\S]*?WITH CHECK \(FALSE\);/i);
+      expect(sql).toMatch(/BEGIN[\s\S]*COMMIT;/i);
+    });
+  });
+});

@@ -86,7 +86,7 @@ export default function RootLayout({
             <AuthProvider>
               <div className="relative flex min-h-screen flex-col">
                 <SiteHeader />
-                <main className="flex-1">{children}</main>
+                <main className="flex-1 min-w-0">{children}</main>
               </div>
               <Toaster position="top-right" />
             </AuthProvider>

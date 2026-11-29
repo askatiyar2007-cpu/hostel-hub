@@ -362,4 +362,123 @@ describe('POST /api/readings/record API Route Tests', () => {
     const data = await res.json();
     expect(data.error).toBe('Duplicate reading');
   });
+
+  it('returns 403 Permission denied when atomic RPC raises SQLSTATE 42501', async () => {
+    const { POST } = await import('@/app/api/readings/record/route');
+
+    mockFromAuthClient.mockImplementation((table: string) => {
+      if (table === 'electricity_meters') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              single: vi.fn().mockResolvedValue({
+                data: {
+                  id: validMeterId,
+                  hostel_id: 'hostel-uuid-1',
+                  room_id: 'room-uuid-1',
+                  meter_number: 'MTR-101',
+                  status: 'active',
+                  hostels: { id: 'hostel-uuid-1', owner_id: 'owner-uuid-1' },
+                },
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'meter_readings') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              order: vi.fn().mockReturnValue({
+                limit: vi.fn().mockReturnValue({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    const rpcPermErr = Object.assign(new Error('Unauthorized: You do not own this hostel'), {
+      code: '42501',
+    });
+    mockRecordMeterReadingWithLock.mockRejectedValue(rpcPermErr);
+
+    const request = new NextRequest('http://localhost:3000/api/readings/record', {
+      method: 'POST',
+      body: JSON.stringify({
+        meter_id: validMeterId,
+        reading_value: 1500,
+        reason: 'month_end',
+      }),
+    });
+
+    const res = await POST(request);
+    expect(res.status).toBe(403);
+    const data = await res.json();
+    expect(data.error).toBe('Permission denied');
+  });
+
+  it('returns controlled 503 error when atomic RPC migration has not been applied', async () => {
+    const { POST } = await import('@/app/api/readings/record/route');
+
+    mockFromAuthClient.mockImplementation((table: string) => {
+      if (table === 'electricity_meters') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              single: vi.fn().mockResolvedValue({
+                data: {
+                  id: validMeterId,
+                  hostel_id: 'hostel-uuid-1',
+                  room_id: 'room-uuid-1',
+                  meter_number: 'MTR-101',
+                  status: 'active',
+                  hostels: { id: 'hostel-uuid-1', owner_id: 'owner-uuid-1' },
+                },
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'meter_readings') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              order: vi.fn().mockReturnValue({
+                limit: vi.fn().mockReturnValue({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    const unavailableErr = Object.assign(
+      new Error('Electricity meter recording service requires database migration (record_meter_reading_atomic unavailable).'),
+      { code: 'PGRST202', statusCode: 503 }
+    );
+    mockRecordMeterReadingWithLock.mockRejectedValue(unavailableErr);
+
+    const request = new NextRequest('http://localhost:3000/api/readings/record', {
+      method: 'POST',
+      body: JSON.stringify({
+        meter_id: validMeterId,
+        reading_value: 1500,
+        reason: 'month_end',
+      }),
+    });
+
+    const res = await POST(request);
+    expect(res.status).toBe(503);
+    const data = await res.json();
+    expect(data.error).toBe('Meter recording temporarily unavailable');
+  });
 });

@@ -140,72 +140,64 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 6. Enrich and validate pending_reading flags
-    // A meter only genuinely requires an occupancy-change reading if an occupancy change (join/leave)
-    // occurred strictly AFTER the latest recorded meter reading.
+    // 6. Enrich and validate pending_reading flags (read-only: never mutate occupancy_change_events on GET)
+    // A meter requires an occupancy-change reading if:
+    //   - It already has a baseline reading AND
+    //   - (a) A pending occupancy change event exists for the room AFTER the latest reading (or with open drift), OR
+    //   - (b) Authoritative active room allocations differ from open segment occupants by allocation_id.
     const meters: MeterListItem[] = await Promise.all((metersData || []).map(async (meter: any) => {
       let isPending = Boolean(meter.pending_reading);
 
       // If no reading exists at all, it needs an initial baseline, not an occupancy change alert
       if (!meter.last_reading) {
         isPending = false;
-      } else if (isPending && meter.last_reading.timestamp) {
-        const lastReadingTs = new Date(meter.last_reading.timestamp).getTime();
+      } else {
+        const lastReadingTs = meter.last_reading.timestamp
+          ? new Date(meter.last_reading.timestamp).getTime()
+          : 0;
 
         try {
-          // Fetch pending occupancy change events for this room
-          const { data: events } = await supabaseServer
-            .from('occupancy_change_events')
-            .select('id, change_timestamp, status')
-            .eq('room_id', meter.room_id)
-            .eq('status', 'pending_reading');
-
-          if (events && events.length > 0) {
-            // Find any event that happened strictly AFTER the last reading
-            const newerEvents = events.filter((ev: any) => {
-              const evTs = new Date(ev.change_timestamp).getTime();
-              return evTs > lastReadingTs;
-            });
-
-            // Auto-complete stale events that occurred on or before last reading
-            const staleEventIds = events
-              .filter((ev: any) => new Date(ev.change_timestamp).getTime() <= lastReadingTs)
-              .map((ev: any) => ev.id);
-
-            if (staleEventIds.length > 0) {
-              await supabaseServer
-                .from('occupancy_change_events')
-                .update({ 
-                  status: 'completed', 
-                  completed_at: new Date().toISOString() 
-                })
-                .in('id', staleEventIds);
-            }
-
-            isPending = newerEvents.length > 0;
-          } else {
-            isPending = false;
-          }
-
-          // Cross-verify with active room allocations:
-          // If all active allocations for the room were created on or before the last reading, no new allocation exists
-          if (isPending) {
-            const { data: allocations } = await supabaseServer
-              .from('room_allocations')
-              .select('id, created_at, start_date')
+          const [eventsRes, activeAllocRes, openSegRes] = await Promise.all([
+            supabaseServer
+              .from('occupancy_change_events')
+              .select('id, change_timestamp, created_at, status')
               .eq('room_id', meter.room_id)
-              .eq('active', true);
+              .eq('status', 'pending_reading'),
+            supabaseServer
+              .from('room_allocations')
+              .select('id, created_at, start_date, active')
+              .eq('room_id', meter.room_id)
+              .eq('active', true),
+            supabaseServer
+              .from('billing_segments')
+              .select('id, segment_occupants(allocation_id)')
+              .eq('room_id', meter.room_id)
+              .is('end_date', null)
+              .order('start_date', { ascending: false })
+              .limit(1)
+              .maybeSingle()
+          ]);
 
-            if (allocations && allocations.length > 0) {
-              const hasNewAllocation = allocations.some((al: any) => {
-                const alTs = new Date(al.created_at || al.start_date).getTime();
-                return alTs > lastReadingTs;
-              });
-              if (!hasNewAllocation) {
-                isPending = false;
-              }
-            }
-          }
+          const events = eventsRes.data || [];
+          const activeAllocations = activeAllocRes.data || [];
+          const openSegment = openSegRes.data;
+          const openOccIds = new Set(
+            ((openSegment?.segment_occupants as any[]) || []).map((o: any) => o.allocation_id).filter(Boolean)
+          );
+          const activeAllocIds = new Set(activeAllocations.map((a: any) => a.id));
+
+          const hasJoining = activeAllocations.some((a: any) => !openOccIds.has(a.id));
+          const hasLeaving = Array.from(openOccIds).some((id) => !activeAllocIds.has(id));
+          const hasMissingOpenSegment = !openSegment && activeAllocations.length > 0;
+          const hasAllocationDrift = hasJoining || hasLeaving || hasMissingOpenSegment;
+
+          const hasNewEvent = events.some((ev: any) => {
+            const evChangeTs = ev.change_timestamp ? new Date(ev.change_timestamp).getTime() : 0;
+            const evCreatedTs = ev.created_at ? new Date(ev.created_at).getTime() : 0;
+            return evChangeTs > lastReadingTs || evCreatedTs > lastReadingTs;
+          });
+
+          isPending = hasAllocationDrift || hasNewEvent;
         } catch (enrichErr) {
           console.warn('[List Meters API] Non-fatal error validating pending_reading:', enrichErr);
         }

@@ -1,234 +1,70 @@
 /**
- * Integration tests for billing segment lifecycle with reading operations
+ * Integration tests for billing segment lifecycle with reading operations (Mocked DB / RPC)
  * Tests the complete workflow from recording readings to segment creation/closure
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { recordMeterReading } from './reading-validation';
+import { closeOpenSegment, createBillingSegment } from './segment-lifecycle';
 
 // Mock Supabase
 vi.mock('@/lib/supabase/server', () => ({
   supabaseServer: {
-    from: vi.fn()
+    from: vi.fn(),
+    rpc: vi.fn()
   }
 }));
 
 import { supabaseServer } from '@/lib/supabase/server';
 
-describe('Segment Lifecycle Integration Tests', () => {
+describe('Segment Lifecycle Integration Tests (Mocked DB / RPC)', () => {
+  const supabaseHost = supabaseServer as unknown as {
+    rpc: (...args: unknown[]) => unknown;
+    from: (...args: unknown[]) => unknown;
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('complete workflow: occupancy_change closes and creates segments', async () => {
-    const mockMeter = {
-      id: 'meter-1',
-      room_id: 'room-1',
-      hostel_id: 'hostel-1'
-    };
-
-    const mockReading = {
-      id: 'reading-end'
-    };
-
-    // Mock open segment to close
-    const mockOpenSegment = {
-      id: 'segment-old',
-      start_reading_id: 'reading-start',
-      rate_per_unit: 8.5,
-      occupant_count: 2,
-      segment_type: 'occupied'
-    };
-
-    const mockStartReading = {
-      reading_value: 1000
-    };
-
-    // Mock rate for new segment
-    const mockRate = {
-      rate_per_unit: 8.5
-    };
-
-    // Mock new occupants (one student left)
-    const mockNewOccupants = [
-      {
-        id: 'alloc-2',
-        student_id: 'student-b',
-        student_name: 'Bob',
-        student_email: 'bob@test.com'
-      }
-    ];
-
-    const mockSegmentUpdate = { error: null };
-    const mockNewSegment = { id: 'segment-new' };
-    const mockOccupantsInsert = { error: null };
-
-    let fromCallCount = 0;
-    const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'meter_readings') {
-        fromCallCount++;
-        if (fromCallCount === 1) {
-          // Insert new reading
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: mockReading,
-                  error: null
-                })
-              })
-            })
-          };
-        } else {
-          // Fetch start reading for consumption calculation
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: mockStartReading,
-                  error: null
-                })
-              })
-            })
-          };
-        }
-      }
-      
-      if (table === 'billing_segments') {
-        fromCallCount++;
-        if (fromCallCount === 2) {
-          // Find open segment
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                is: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({
-                    data: mockOpenSegment,
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        } else if (fromCallCount === 4) {
-          // Update/close segment
-          return {
-            update: vi.fn().mockReturnValue({
-              eq: vi.fn().mockResolvedValue(mockSegmentUpdate)
-            })
-          };
-        } else {
-          // Create new segment
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: mockNewSegment,
-                  error: null
-                })
-              })
-            })
-          };
-        }
-      }
-      
-      if (table === 'electricity_rate_history') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              lte: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({
-                      data: mockRate,
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'room_allocations') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                lte: vi.fn().mockReturnValue({
-                  or: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({
-                      data: mockNewOccupants,
-                      error: null
-                    })
-                  })
-                })
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'segment_occupants') {
-        return {
-          insert: vi.fn().mockResolvedValue(mockOccupantsInsert)
-        };
-      }
-      
-      return null;
+  it('complete workflow: occupancy_change delegates atomically via record_meter_reading_atomic RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: {
+        reading_id: 'reading-end',
+        segments_affected: ['segment-old', 'segment-new']
+      },
+      error: null
     });
+    supabaseHost.rpc = mockRpc;
 
-    (supabaseServer.from as any) = mockFrom;
-
-    // Execute: Record occupancy_change reading
     const result = await recordMeterReading(
       'meter-1',
-      1150, // 150 units consumed
+      1150,
       'occupancy_change',
       'owner-id',
       'Student A left'
     );
 
-    // Verify: Reading recorded
+    expect(mockRpc).toHaveBeenCalledWith('record_meter_reading_atomic', {
+      p_meter_id: 'meter-1',
+      p_reading_value: 1150,
+      p_reason: 'occupancy_change',
+      p_recorded_by: 'owner-id',
+      p_notes: 'Student A left'
+    });
     expect(result.readingId).toBe('reading-end');
-    
-    // Verify: Both segments affected (closed old, created new)
-    expect(result.segmentsAffected).toHaveLength(2);
-    expect(result.segmentsAffected[0]).toBe('segment-old'); // Closed
-    expect(result.segmentsAffected[1]).toBe('segment-new'); // Created
+    expect(result.segmentsAffected).toEqual(['segment-old', 'segment-new']);
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 
-  it('month_end reading: closes and creates segment with same occupants', async () => {
-    const mockMeter = {
-      id: 'meter-1',
-      room_id: 'room-1',
-      hostel_id: 'hostel-1'
-    };
-
-    const mockReading = {
-      id: 'reading-month-end'
-    };
-
+  it('segment-lifecycle helpers close open segment with charges and create occupied/month_end segments', async () => {
     const mockOpenSegment = {
       id: 'segment-jan',
       start_reading_id: 'reading-jan-start',
       rate_per_unit: 8.0,
       occupant_count: 2,
-      segment_type: 'occupied'
+      segment_type: 'occupied',
+      start_date: '2026-01-01T00:00:00.000Z'
     };
 
     const mockStartReading = {
@@ -239,241 +75,92 @@ describe('Segment Lifecycle Integration Tests', () => {
       rate_per_unit: 8.5
     };
 
-    // Same occupants continue in February
     const mockOccupants = [
-      {
-        id: 'alloc-1',
-        student_id: 'student-a',
-        student_name: 'Alice',
-        student_email: 'alice@test.com'
-      },
-      {
-        id: 'alloc-2',
-        student_id: 'student-b',
-        student_name: 'Bob',
-        student_email: 'bob@test.com'
-      }
+      { id: 'alloc-1', student_id: 'student-a', student_name: 'Alice', student_email: 'alice@test.com' },
+      { id: 'alloc-2', student_id: 'student-b', student_name: 'Bob', student_email: 'bob@test.com' }
     ];
 
-    let fromCallCount = 0;
+    let segmentFromCalls = 0;
+    const insertedCharges: Array<{ charge_amount_paise: number }> = [];
     const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'meter_readings') {
-        fromCallCount++;
-        if (fromCallCount === 1) {
-          return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: mockReading,
-                  error: null
-                })
-              })
-            })
-          };
-        } else {
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                single: vi.fn().mockResolvedValue({
-                  data: mockStartReading,
-                  error: null
-                })
-              })
-            })
-          };
-        }
-      }
-      
       if (table === 'billing_segments') {
-        fromCallCount++;
-        if (fromCallCount === 2) {
+        segmentFromCalls++;
+        if (segmentFromCalls === 1) {
           return {
             select: vi.fn().mockReturnValue({
               eq: vi.fn().mockReturnValue({
                 is: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({
-                    data: mockOpenSegment,
-                    error: null
+                  order: vi.fn().mockReturnValue({
+                    limit: vi.fn().mockResolvedValue({ data: [mockOpenSegment], error: null })
                   })
                 })
               })
             })
           };
-        } else if (fromCallCount === 4) {
+        }
+        if (segmentFromCalls === 2) {
           return {
             update: vi.fn().mockReturnValue({
               eq: vi.fn().mockResolvedValue({ error: null })
             })
           };
-        } else {
+        }
+        if (segmentFromCalls === 3) {
           return {
-            insert: vi.fn().mockReturnValue({
-              select: vi.fn().mockReturnValue({
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
                 single: vi.fn().mockResolvedValue({
-                  data: { id: 'segment-feb' },
+                  data: { hostel_id: 'hostel-1', room_id: 'room-1', billing_month: '2026-01' },
                   error: null
                 })
               })
             })
           };
         }
-      }
-      
-      if (table === 'electricity_rate_history') {
         return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              lte: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({
-                      data: mockRate,
-                      error: null
-                    })
-                  })
-                })
-              })
+          insert: vi.fn().mockReturnValue({
+            select: vi.fn().mockReturnValue({
+              single: vi.fn().mockResolvedValue({ data: { id: 'segment-feb' }, error: null })
             })
           })
         };
       }
-      
-      if (table === 'room_allocations') {
-        // Same occupants for month_end
+
+      if (table === 'meter_readings') {
         return {
           select: vi.fn().mockReturnValue({
             eq: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                lte: vi.fn().mockReturnValue({
-                  or: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({
-                      data: mockOccupants,
-                      error: null
-                    })
-                  })
-                })
-              })
+              single: vi.fn().mockResolvedValue({ data: mockStartReading, error: null })
             })
           })
         };
       }
-      
+
+      if (table === 'student_electricity_charges') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue({ data: [], error: null })
+            })
+          }),
+          insert: vi.fn().mockImplementation(async (rows: Array<{ charge_amount_paise: number }>) => {
+            insertedCharges.push(...rows);
+            return { error: null };
+          })
+        };
+      }
+
       if (table === 'segment_occupants') {
         return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              order: vi.fn().mockResolvedValue({ data: mockOccupants, error: null })
+            })
+          }),
           insert: vi.fn().mockResolvedValue({ error: null })
         };
       }
-      
-      return null;
-    });
 
-    (supabaseServer.from as any) = mockFrom;
-
-    // Execute: Record month_end reading
-    const result = await recordMeterReading(
-      'meter-1',
-      700, // 200 units consumed in January
-      'month_end',
-      'owner-id',
-      'End of January'
-    );
-
-    // Verify: Month-end closes January and creates February segment
-    expect(result.readingId).toBe('reading-month-end');
-    expect(result.segmentsAffected).toHaveLength(2);
-    expect(result.segmentsAffected[0]).toBe('segment-jan');
-    expect(result.segmentsAffected[1]).toBe('segment-feb');
-  });
-
-  it('empty room: creates empty segment with zero charges', async () => {
-    const mockMeter = {
-      id: 'meter-1',
-      room_id: 'room-1',
-      hostel_id: 'hostel-1'
-    };
-
-    const mockReading = {
-      id: 'reading-empty'
-    };
-
-    const mockRate = {
-      rate_per_unit: 8.5
-    };
-
-    // No occupants (empty room)
-    const mockOccupants: any[] = [];
-
-    let fromCallCount = 0;
-    const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'meter_readings') {
-        return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      
-      if (table === 'billing_segments') {
-        fromCallCount++;
-        if (fromCallCount === 1) {
-          // No open segment
-          return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                is: vi.fn().mockReturnValue({
-                  maybeSingle: vi.fn().mockResolvedValue({
-                    data: null,
-                    error: null
-                  })
-                })
-              })
-            })
-          };
-        } else {
-          // Create empty segment
-          const insertSpy = vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: { id: 'segment-empty' },
-                error: null
-              })
-            })
-          });
-          return { insert: insertSpy };
-        }
-      }
-      
       if (table === 'electricity_rate_history') {
         return {
           select: vi.fn().mockReturnValue({
@@ -481,10 +168,7 @@ describe('Segment Lifecycle Integration Tests', () => {
               lte: vi.fn().mockReturnValue({
                 order: vi.fn().mockReturnValue({
                   limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({
-                      data: mockRate,
-                      error: null
-                    })
+                    maybeSingle: vi.fn().mockResolvedValue({ data: mockRate, error: null })
                   })
                 })
               })
@@ -492,7 +176,7 @@ describe('Segment Lifecycle Integration Tests', () => {
           })
         };
       }
-      
+
       if (table === 'room_allocations') {
         return {
           select: vi.fn().mockReturnValue({
@@ -500,10 +184,7 @@ describe('Segment Lifecycle Integration Tests', () => {
               eq: vi.fn().mockReturnValue({
                 lte: vi.fn().mockReturnValue({
                   or: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({
-                      data: mockOccupants,
-                      error: null
-                    })
+                    order: vi.fn().mockResolvedValue({ data: mockOccupants, error: null })
                   })
                 })
               })
@@ -511,71 +192,107 @@ describe('Segment Lifecycle Integration Tests', () => {
           })
         };
       }
-      
+
       return null;
     });
 
-    (supabaseServer.from as any) = mockFrom;
+    supabaseHost.from = mockFrom;
 
-    // Execute: Record occupancy_change for empty room
-    const result = await recordMeterReading(
+    const closedId = await closeOpenSegment(
+      'room-1',
+      'reading-month-end',
+      700,
+      new Date('2026-01-31T23:59:59.000Z')
+    );
+    const createdId = await createBillingSegment(
+      'hostel-1',
+      'room-1',
       'meter-1',
-      1000,
-      'occupancy_change',
-      'owner-id',
-      'Last student left'
+      'reading-month-end',
+      new Date('2026-02-01T00:00:00.000Z'),
+      false
     );
 
-    // Verify: Empty segment created
-    expect(result.readingId).toBe('reading-empty');
-    expect(result.segmentsAffected).toHaveLength(1);
-    expect(result.segmentsAffected[0]).toBe('segment-empty');
+    expect(closedId).toBe('segment-jan');
+    expect(createdId).toBe('segment-feb');
+    expect(insertedCharges).toHaveLength(2);
+    expect(insertedCharges[0].charge_amount_paise + insertedCharges[1].charge_amount_paise).toBe(160000);
   });
 
-  it('manual_check reading: does NOT trigger segment operations', async () => {
-    const mockMeter = {
-      id: 'meter-1',
-      room_id: 'room-1',
-      hostel_id: 'hostel-1'
-    };
+  it('empty room: createBillingSegment creates empty segment without occupants', async () => {
+    const insertSegmentMock = vi.fn().mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        single: vi.fn().mockResolvedValue({ data: { id: 'segment-empty' }, error: null })
+      })
+    });
+    const occupantInsertMock = vi.fn();
 
-    const mockReading = {
-      id: 'reading-manual'
-    };
-
-    const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
+    supabaseHost.from = vi.fn().mockImplementation((table: string) => {
+      if (table === 'electricity_rate_history') {
         return {
           select: vi.fn().mockReturnValue({
             eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
+              lte: vi.fn().mockReturnValue({
+                order: vi.fn().mockReturnValue({
+                  limit: vi.fn().mockReturnValue({
+                    maybeSingle: vi.fn().mockResolvedValue({ data: { rate_per_unit: 8.5 }, error: null })
+                  })
+                })
               })
             })
           })
         };
       }
-      
-      if (table === 'meter_readings') {
+      if (table === 'room_allocations') {
         return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                lte: vi.fn().mockReturnValue({
+                  or: vi.fn().mockReturnValue({
+                    order: vi.fn().mockResolvedValue({ data: [], error: null })
+                  })
+                })
               })
             })
           })
         };
       }
-      
+      if (table === 'billing_segments') {
+        return { insert: insertSegmentMock };
+      }
+      if (table === 'segment_occupants') {
+        return { insert: occupantInsertMock };
+      }
       return null;
     });
 
-    (supabaseServer.from as any) = mockFrom;
+    const segId = await createBillingSegment(
+      'hostel-1',
+      'room-1',
+      'meter-1',
+      'reading-empty',
+      new Date('2026-02-01T00:00:00.000Z'),
+      true
+    );
 
-    // Execute: Record manual_check reading
+    expect(segId).toBe('segment-empty');
+    expect(occupantInsertMock).not.toHaveBeenCalled();
+  });
+
+  it('manual_check reading: returns empty segmentsAffected and fails closed when RPC missing', async () => {
+    const mockRpc = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: { reading_id: 'reading-manual', segments_affected: [] },
+        error: null
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { code: '42883', message: 'function public.record_meter_reading_atomic does not exist' }
+      });
+    supabaseHost.rpc = mockRpc;
+
     const result = await recordMeterReading(
       'meter-1',
       1050,
@@ -584,8 +301,15 @@ describe('Segment Lifecycle Integration Tests', () => {
       'Just checking meter'
     );
 
-    // Verify: No segments affected
     expect(result.readingId).toBe('reading-manual');
     expect(result.segmentsAffected).toHaveLength(0);
+
+    await expect(
+      recordMeterReading('meter-1', 1051, 'manual_check', 'owner-id', 'Should fail closed')
+    ).rejects.toMatchObject({
+      code: '42883',
+      statusCode: 503
+    });
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 });

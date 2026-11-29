@@ -188,6 +188,15 @@ export async function createBillingSegment(
       .insert(occupantRecords);
       
     if (occupantsError) {
+      // Best-effort rollback of newly created segment so no occupant-less occupied segment persists
+      try {
+        const segTable = supabaseServer.from('billing_segments');
+        if (segTable && typeof (segTable as any).delete === 'function') {
+          await (segTable as any).delete().eq('id', segment.id);
+        }
+      } catch (rollbackErr) {
+        console.error('Failed to roll back billing segment after occupants insert failure:', rollbackErr);
+      }
       throw new Error(`Failed to create segment occupants: ${occupantsError.message}`);
     }
   }
@@ -398,8 +407,8 @@ export async function closeOpenSegment(
     throw new Error(`Start reading not found: ${startReadingError?.message || 'Unknown error'}`);
   }
   
-  // Step 3: Calculate consumption and cost
-  const consumptionUnits = endReadingValue - startReading.reading_value;
+  // Step 3: Calculate consumption and cost (round consumption to avoid float noise)
+  const consumptionUnits = Number((endReadingValue - startReading.reading_value).toFixed(2));
   const totalCostRupees = consumptionUnits * openSegment.rate_per_unit;
   const totalCostPaise = Math.round(totalCostRupees * 100);  // Convert to paise
   
@@ -447,9 +456,27 @@ export async function closeOpenSegment(
     throw new Error(`Failed to close segment: ${updateError.message}`);
   }
   
-  // Step 6: Calculate student charges (only if occupied)
+  // Step 6: Calculate student charges (only if occupied); rollback segment closure on failure
   if (openSegment.segment_type === 'occupied' && openSegment.occupant_count > 0) {
-    await calculateStudentCharges(openSegment.id, totalCostPaise, openSegment.occupant_count);
+    try {
+      await calculateStudentCharges(openSegment.id, totalCostPaise, openSegment.occupant_count);
+    } catch (chargeErr) {
+      try {
+        const segTable = supabaseServer.from('billing_segments');
+        if (segTable && typeof (segTable as any).update === 'function') {
+          await (segTable as any).update({
+            end_reading_id: null,
+            end_date: null,
+            consumption_units: null,
+            total_cost_paise: null,
+            closed_at: null
+          }).eq('id', openSegment.id);
+        }
+      } catch (revertErr) {
+        console.error('Failed to revert closed segment after charge calculation error:', revertErr);
+      }
+      throw chargeErr;
+    }
   }
   // Empty segments: no student charges created (REQ-8.4)
   

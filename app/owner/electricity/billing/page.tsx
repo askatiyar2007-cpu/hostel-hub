@@ -88,6 +88,8 @@ interface StudentBilling {
   allocation_id: string;
   allocation_start: string;
   allocation_end?: string | null;
+  allocation_active?: boolean;
+  allocation_status?: string;
   meter_id?: string | null;
   meter_number?: string | null;
   consumption_units: number;
@@ -527,7 +529,7 @@ export default function BillingOverviewPage() {
               <Users className="h-4 w-4 text-blue-500 dark:text-blue-400" />
             </div>
             <p className="text-xl font-bold text-slate-900 dark:text-white">
-              {studentBilling.length}
+              {summary.total_students ?? studentBilling.filter(s => s.allocation_active !== false).length}
             </p>
             <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 truncate">
               In {roomBilling.filter(r => (r.occupancy ?? 0) > 0).length} occupied rooms
@@ -552,16 +554,16 @@ export default function BillingOverviewPage() {
       {/* Main Content Tabs */}
       <Tabs value={activeTab} onValueChange={(v: any) => setActiveTab(v)} className="space-y-3">
         <div className="flex items-center justify-between">
-          <TabsList className="bg-slate-100 dark:bg-[#122b3b] p-1 rounded-xl border border-slate-200 dark:border-[#1a3d52] h-9">
+          <TabsList className="bg-slate-100 dark:bg-[#122b3b] p-1 rounded-xl border border-slate-200 dark:border-[#1a3d52] flex flex-wrap sm:inline-flex w-full sm:w-auto h-auto sm:h-9 gap-1">
             <TabsTrigger 
               value="students" 
-              className="rounded-lg text-xs font-semibold px-4 py-1.5 transition-all data-[state=active]:bg-slate-900 dark:data-[state=active]:bg-[#1a3d52] data-[state=active]:text-white data-[state=active]:shadow-xs data-[state=inactive]:text-slate-600 dark:data-[state=inactive]:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+              className="flex-1 sm:flex-initial rounded-lg text-xs font-semibold px-3 sm:px-4 py-1.5 whitespace-normal sm:whitespace-nowrap text-center transition-all data-[state=active]:bg-slate-900 dark:data-[state=active]:bg-[#1a3d52] data-[state=active]:text-white data-[state=active]:shadow-xs data-[state=inactive]:text-slate-600 dark:data-[state=inactive]:text-slate-400 hover:text-slate-900 dark:hover:text-white"
             >
               Allocated Students ({filteredStudents.length})
             </TabsTrigger>
             <TabsTrigger 
               value="rooms" 
-              className="rounded-lg text-xs font-semibold px-4 py-1.5 transition-all data-[state=active]:bg-slate-900 dark:data-[state=active]:bg-[#1a3d52] data-[state=active]:text-white data-[state=active]:shadow-xs data-[state=inactive]:text-slate-600 dark:data-[state=inactive]:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+              className="flex-1 sm:flex-initial rounded-lg text-xs font-semibold px-3 sm:px-4 py-1.5 whitespace-normal sm:whitespace-nowrap text-center transition-all data-[state=active]:bg-slate-900 dark:data-[state=active]:bg-[#1a3d52] data-[state=active]:text-white data-[state=active]:shadow-xs data-[state=inactive]:text-slate-600 dark:data-[state=inactive]:text-slate-400 hover:text-slate-900 dark:hover:text-white"
             >
               Room Electricity Consumption ({filteredRooms.length})
             </TabsTrigger>
@@ -598,7 +600,14 @@ export default function BillingOverviewPage() {
                     {filteredStudents.map(student => (
                       <TableRow key={student.allocation_id} className="hover:bg-slate-50/60 dark:hover:bg-[#122b3b]/40 border-b border-slate-100 dark:border-[#1a3d52] transition-colors">
                         <TableCell className="px-3.5 py-2.5 font-medium text-slate-900 dark:text-white">
-                          <div>{student.student_name}</div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span>{student.student_name}</span>
+                            {student.allocation_active === false && (
+                              <Badge variant="outline" className="text-[10px] py-0 px-1.5 h-4 bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-700">
+                                Checked Out
+                              </Badge>
+                            )}
+                          </div>
                           {student.student_email && (
                             <div className="text-[11px] text-slate-400 dark:text-slate-400 font-normal truncate max-w-[150px]">{student.student_email}</div>
                           )}
@@ -635,7 +644,7 @@ export default function BillingOverviewPage() {
                             asChild
                             className="h-7 text-xs px-2.5 border-slate-200 dark:border-[#1a3d52] hover:bg-slate-50 dark:hover:bg-[#122b3b] text-slate-700 dark:text-slate-200"
                           >
-                            <Link href={`/owner/electricity/billing/room-details?room_id=${student.room_id}&month=${selectedMonth}`}>
+                            <Link href={`/owner/electricity/billing/room-details?room_id=${student.room_id}&month=${selectedMonth}&allocation_id=${student.allocation_id}`}>
                               Details
                             </Link>
                           </Button>

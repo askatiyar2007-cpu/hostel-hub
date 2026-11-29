@@ -104,6 +104,8 @@ export async function recordMeterReadingWithLock(
       .eq('meter_id', meterId)
       .eq('reading_value', readingValue)
       .gte('reading_timestamp', sixtySecondsAgo.toISOString())
+      .order('reading_timestamp', { ascending: false })
+      .limit(1)
       .maybeSingle();
       
     if (checkError) {

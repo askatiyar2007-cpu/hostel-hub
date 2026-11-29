@@ -5,7 +5,8 @@ import { z } from 'zod';
 // Query parameter validation schema (Design Section 6.4.1)
 const StudentChargesQuerySchema = z.object({
   student_id: z.string().uuid('Invalid student ID format'),
-  billing_month: z.string().regex(/^\d{4}-\d{2}$/, 'Billing month must be in YYYY-MM format')
+  billing_month: z.string().regex(/^\d{4}-\d{2}$/, 'Billing month must be in YYYY-MM format'),
+  allocation_id: z.string().uuid('Invalid allocation ID format').optional().nullable()
 });
 
 interface StudentChargeDetail {
@@ -30,14 +31,15 @@ export interface ActiveCycleDetail {
   meter_number?: string | null;
   start_date?: string;
   start_reading_value?: number | null;
-  rate_per_unit?: number;
+  rate_per_unit?: number | null;
   occupant_count?: number;
-  occupants?: { student_id: string; student_name: string }[];
+  occupants?: { student_id: string; allocation_id?: string; student_name: string }[];
   message?: string;
 }
 
 interface StudentChargesResponse {
   student_id: string;
+  allocation_id?: string | null;
   student_name: string;
   billing_month: string;
   charges: StudentChargeDetail[];
@@ -112,6 +114,7 @@ export async function GET(req: NextRequest) {
     const searchParams = req.nextUrl.searchParams;
     const studentId = searchParams.get('student_id');
     const billingMonth = searchParams.get('billing_month');
+    const allocationId = searchParams.get('allocation_id');
 
     if (!studentId) {
       return NextResponse.json(
@@ -124,7 +127,8 @@ export async function GET(req: NextRequest) {
     const currentMonth = new Date().toISOString().substring(0, 7); // YYYY-MM format
     const validated = StudentChargesQuerySchema.parse({
       student_id: studentId,
-      billing_month: billingMonth || currentMonth
+      billing_month: billingMonth || currentMonth,
+      allocation_id: allocationId || undefined
     });
 
     // 4. Authorization check: Students can only view their own charges (REQ-19.3)
@@ -160,35 +164,59 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // 5. If owner, verify they own the hostel that the student belongs to (REQ-19.1)
+    // 5. If owner, verify they own the hostel via room_allocations AND student_electricity_charges (REQ-19.1)
     if (profile.role === 'owner' || profile.role === 'hostel_owner') {
-      // Check if the student has any charges in hostels owned by this owner
+      const { data: ownerAllocs, error: allocOwnerError } = await supabaseServer
+        .from('room_allocations')
+        .select('id, hostel_id, hostels!inner(owner_id)')
+        .eq('student_id', validated.student_id);
+
       const { data: ownershipCheck, error: ownershipError } = await supabaseServer
         .from('student_electricity_charges')
         .select('hostel_id, hostels!inner(owner_id)')
         .eq('student_id', validated.student_id)
         .eq('billing_month', validated.billing_month)
-        .limit(1);
+        .limit(5);
 
-      if (ownershipError) {
-        console.error('[Student Charges API] Ownership check failed:', ownershipError);
+      if (allocOwnerError || ownershipError) {
+        console.error('[Student Charges API] Ownership check failed:', allocOwnerError || ownershipError);
         return NextResponse.json(
           { error: 'Failed to verify hostel ownership' },
           { status: 500 }
         );
       }
 
-      // If no charges exist, that's ok (empty response), but if they do, verify ownership
-      if (ownershipCheck && ownershipCheck.length > 0) {
-        const hostels = ownershipCheck[0].hostels as unknown as { owner_id: string } | { owner_id: string }[] | null;
-        const hostelOwnerId = (Array.isArray(hostels) ? hostels[0] : hostels)?.owner_id;
-        if (hostelOwnerId !== user.id) {
-          console.log('[Student Charges API] Authorization failed - owner viewing charges from different hostel');
-          return NextResponse.json(
-            { error: 'Forbidden: You can only view charges for students in your hostels' },
-            { status: 403 }
-          );
+      if (validated.allocation_id && ownerAllocs) {
+        const requestedAlloc = ownerAllocs.find((a: any) => a.id === validated.allocation_id);
+        if (requestedAlloc) {
+          const reqHostelOwner = Array.isArray((requestedAlloc as any).hostels)
+            ? (requestedAlloc as any).hostels[0]?.owner_id
+            : (requestedAlloc as any).hostels?.owner_id;
+          if (reqHostelOwner !== user.id) {
+            return NextResponse.json(
+              { error: 'Forbidden: You can only view charges for allocations in your hostels' },
+              { status: 403 }
+            );
+          }
         }
+      }
+
+      const allOwnerIds = new Set<string>();
+      for (const a of (ownerAllocs || [])) {
+        const h = Array.isArray((a as any).hostels) ? (a as any).hostels[0] : (a as any).hostels;
+        if (h?.owner_id) allOwnerIds.add(h.owner_id);
+      }
+      for (const c of (ownershipCheck || [])) {
+        const h = Array.isArray((c as any).hostels) ? (c as any).hostels[0] : (c as any).hostels;
+        if (h?.owner_id) allOwnerIds.add(h.owner_id);
+      }
+
+      if (allOwnerIds.size > 0 && !allOwnerIds.has(user.id)) {
+        console.log('[Student Charges API] Authorization failed - owner viewing charges from different hostel');
+        return NextResponse.json(
+          { error: 'Forbidden: You can only view charges for students in your hostels' },
+          { status: 403 }
+        );
       }
     }
 
@@ -211,6 +239,91 @@ export async function GET(req: NextRequest) {
     // Extract full_name from the nested profiles object
     const studentName = (studentProfile as any)?.profiles?.full_name || 'Unknown';
 
+    // 6.1 Resolve target allocation for the student (Allocation Isolation - REQ-17)
+    let targetAllocation: any = null;
+    if (validated.allocation_id) {
+      const { data: alloc } = await supabaseServer
+        .from('room_allocations')
+        .select(`
+          id,
+          room_id,
+          hostel_id,
+          start_date,
+          end_date,
+          active,
+          rooms (
+            id,
+            room_number,
+            hostel_id
+          )
+        `)
+        .eq('id', validated.allocation_id)
+        .eq('student_id', validated.student_id)
+        .maybeSingle();
+
+      if (!alloc) {
+        return NextResponse.json(
+          { error: 'Allocation not found for student' },
+          { status: 404 }
+        );
+      }
+      targetAllocation = alloc;
+    }
+
+    if (!targetAllocation) {
+      const { data: activeAlloc } = await supabaseServer
+        .from('room_allocations')
+        .select(`
+          id,
+          room_id,
+          hostel_id,
+          start_date,
+          end_date,
+          active,
+          rooms (
+            id,
+            room_number,
+            hostel_id
+          )
+        `)
+        .eq('student_id', validated.student_id)
+        .eq('active', true)
+        .order('start_date', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      targetAllocation = activeAlloc;
+    }
+
+    if (!targetAllocation) {
+      const [bYear, bMonthNum] = (validated.billing_month || currentMonth).split('-').map(Number);
+      const startOfMonthStr = `${validated.billing_month || currentMonth}-01`;
+      const lastDayOfMonthVal = new Date(bYear, bMonthNum, 0).getDate();
+      const endOfMonthStr = `${validated.billing_month || currentMonth}-${String(lastDayOfMonthVal).padStart(2, '0')}`;
+
+      const { data: monthAllocs } = await supabaseServer
+        .from('room_allocations')
+        .select(`
+          id,
+          room_id,
+          hostel_id,
+          start_date,
+          end_date,
+          active,
+          rooms (
+            id,
+            room_number,
+            hostel_id
+          )
+        `)
+        .eq('student_id', validated.student_id)
+        .lte('start_date', endOfMonthStr)
+        .or(`end_date.is.null,end_date.gte.${startOfMonthStr}`)
+        .order('start_date', { ascending: false });
+
+      // Exclude legacy ghost allocations (active=false AND end_date IS NULL)
+      targetAllocation = (monthAllocs || []).find((a: any) => a.active === true || Boolean(a.end_date)) || null;
+    }
+
     // 7. Query student charges with segment details (Design Section 6.4.1)
     const { data: chargesData, error: chargesError } = await supabaseServer
       .from('student_electricity_charges')
@@ -218,15 +331,21 @@ export async function GET(req: NextRequest) {
         segment_id,
         charge_amount_paise,
         billing_segments!inner(
+          id,
           start_date,
           end_date,
           consumption_units,
           rate_per_unit,
           occupant_count,
           room_id,
+          hostel_id,
           start_reading_id,
           end_reading_id,
-          rooms!inner(room_number)
+          rooms!inner(room_number),
+          segment_occupants(
+            student_id,
+            allocation_id
+          )
         )
       `)
       .eq('student_id', validated.student_id)
@@ -241,9 +360,43 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // Filter charges strictly to target allocation to prevent historical breakdown leakage
+    const filteredChargesData = (chargesData || []).filter((chargeRaw: any) => {
+      if (!targetAllocation) return false;
+      const rawSegment = chargeRaw.billing_segments;
+      const segment = Array.isArray(rawSegment) ? rawSegment[0] : rawSegment;
+      if (!segment) return false;
+
+      const occupants = segment.segment_occupants || [];
+      if (occupants.some((o: any) => o.allocation_id === targetAllocation.id)) {
+        return true;
+      }
+
+      // If segment_occupants explicitly carries another allocation_id for this student, exclude strictly
+      const hasOtherAllocForStudent = occupants.some(
+        (o: any) => o.student_id === validated.student_id && Boolean(o.allocation_id) && o.allocation_id !== targetAllocation.id
+      );
+      if (hasOtherAllocForStudent) {
+        return false;
+      }
+
+      // Legacy fallback only when allocation_id is absent on segment_occupants
+      const segRoomId = segment.room_id;
+      if (segRoomId !== targetAllocation.room_id) {
+        return false;
+      }
+
+      const allocStart = targetAllocation.start_date || '';
+      const allocEnd = targetAllocation.end_date || '9999-12-31';
+      const segStart = (segment.start_date || '').split('T')[0];
+      const segEnd = (segment.end_date || new Date().toISOString()).split('T')[0];
+
+      return allocStart <= segEnd && allocEnd >= segStart;
+    });
+
     // 8. Fetch meter readings for previous and current reading values
     const readingIds = new Set<string>();
-    for (const item of (chargesData || [])) {
+    for (const item of filteredChargesData) {
       const seg = (item as any)?.billing_segments;
       const segment = Array.isArray(seg) ? seg[0] : seg;
       if (segment?.start_reading_id) readingIds.add(segment.start_reading_id);
@@ -264,18 +417,22 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // 9. Fetch monthly fee record if billed
-    const { data: feeRecord } = await supabaseServer
-      .from('student_fees')
-      .select('id, status, amount, due_date')
-      .eq('student_id', validated.student_id)
-      .eq('billing_period', validated.billing_month)
-      .maybeSingle();
+    // 9. Fetch monthly fee record if billed using verified schema columns (allocation_id, month_year, amount_due)
+    let feeRecord: any = null;
+    if (targetAllocation) {
+      const { data: fee } = await supabaseServer
+        .from('student_fees')
+        .select('id, status, amount_due, amount, due_date, allocation_id, month_year')
+        .eq('allocation_id', targetAllocation.id)
+        .eq('month_year', validated.billing_month)
+        .maybeSingle();
+      feeRecord = fee;
+    }
 
     // 10. Transform database response to API response format
     const charges: StudentChargeDetail[] = [];
     
-    for (const chargeRaw of (chargesData || [])) {
+    for (const chargeRaw of filteredChargesData) {
       const charge = chargeRaw as unknown as {
         segment_id: string;
         charge_amount_paise: number;
@@ -347,35 +504,46 @@ export async function GET(req: NextRequest) {
     const totalPaise = charges.reduce((sum, charge) => sum + charge.charge_amount_paise, 0);
     const totalRupees = totalPaise / 100;
 
-    // 12. Check room allocation, meter, and active open billing cycle for this student
-    const [bYear, bMonthNum] = (validated.billing_month || currentMonth).split('-').map(Number);
-    const startOfMonthStr = `${validated.billing_month || currentMonth}-01`;
-    const lastDayOfMonthVal = new Date(bYear, bMonthNum, 0).getDate();
-    const endOfMonthStr = `${validated.billing_month || currentMonth}-${String(lastDayOfMonthVal).padStart(2, '0')}`;
+    // Determine verified fee coverage including electricity when feeRecord exists
+    let resolvedFeeStatus: string | null = feeRecord?.status || null;
+    if (feeRecord && charges.length > 0) {
+      try {
+        const payTable = supabaseServer.from('payments');
+        if (payTable && typeof payTable.select === 'function') {
+          const { data: feePayments } = await payTable
+            .select('id, amount, status')
+            .eq('fee_id', feeRecord.id);
 
-    const { data: allocationData } = await supabaseServer
-      .from('room_allocations')
-      .select(`
-        id,
-        room_id,
-        start_date,
-        end_date,
-        active,
-        rooms (
-          id,
-          room_number,
-          hostel_id
-        )
-      `)
-      .eq('student_id', validated.student_id)
-      .lte('start_date', endOfMonthStr)
-      .or(`end_date.is.null,end_date.gte.${startOfMonthStr}`)
-      .order('start_date', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+          const completedPaid = (feePayments || [])
+            .filter((p: any) => p.status === 'completed')
+            .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+          const pendingPaid = (feePayments || [])
+            .filter((p: any) => p.status === 'pending_verification')
+            .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+
+          const rentAmount = Number(feeRecord.amount_due ?? feeRecord.amount ?? 0);
+          const totalDueRupees = rentAmount + totalRupees;
+
+          if (completedPaid >= totalDueRupees - 0.01 && totalDueRupees > 0) {
+            resolvedFeeStatus = 'paid';
+          } else if (completedPaid + pendingPaid >= totalDueRupees - 0.01 && totalDueRupees > 0) {
+            resolvedFeeStatus = 'pending_verification';
+          } else if (feeRecord.status === 'pending_verification' || pendingPaid > 0) {
+            resolvedFeeStatus = 'pending_verification';
+          } else {
+            resolvedFeeStatus = 'payment_due';
+          }
+        }
+      } catch (err) {
+        console.warn('[Student Charges API] Fee payment coverage fallback:', err);
+      }
+    }
+
+    // 12. Check room allocation, meter, and active open billing cycle for this student
+    const allocationData = targetAllocation;
 
     let activeCycleInfo: ActiveCycleDetail | null = null;
-    let cycleStatus: string = charges.length > 0 ? (feeRecord?.status || 'payment_due') : 'no_allocation';
+    let cycleStatus: string = charges.length > 0 ? (resolvedFeeStatus || 'payment_due') : (allocationData ? 'awaiting_reading' : 'no_allocation');
 
     if (allocationData) {
       const room = allocationData.rooms as any;
@@ -398,7 +566,7 @@ export async function GET(req: NextRequest) {
           };
         }
       } else {
-        // Check for open segment in this month
+        // Check for open segment for this room
         const { data: openSegmentData } = await supabaseServer
           .from('billing_segments')
           .select(`
@@ -407,20 +575,31 @@ export async function GET(req: NextRequest) {
             rate_per_unit,
             occupant_count,
             start_reading_id,
+            billing_month,
             start_reading:meter_readings!billing_segments_start_reading_id_fkey (
               reading_value
             ),
             segment_occupants (
               student_id,
+              allocation_id,
               student_name
             )
           `)
           .eq('room_id', roomId)
-          .eq('billing_month', validated.billing_month || currentMonth)
           .is('end_date', null)
           .order('start_date', { ascending: false })
           .limit(1)
           .maybeSingle();
+
+        const { data: latestRateData } = await supabaseServer
+          .from('electricity_rate_history')
+          .select('rate_per_unit')
+          .eq('hostel_id', allocationData.hostel_id)
+          .order('effective_from', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        const configuredRate = latestRateData?.rate_per_unit != null ? Number(latestRateData.rate_per_unit) : null;
 
         if (openSegmentData) {
           if (charges.length === 0) {
@@ -436,10 +615,11 @@ export async function GET(req: NextRequest) {
             meter_number: meterData.meter_number,
             start_date: openSegmentData.start_date,
             start_reading_value: startReadingVal !== undefined ? Number(startReadingVal) : null,
-            rate_per_unit: Number(openSegmentData.rate_per_unit) || 10,
-            occupant_count: openSegmentData.occupant_count || 1,
+            rate_per_unit: openSegmentData.rate_per_unit != null ? Number(openSegmentData.rate_per_unit) : configuredRate,
+            occupant_count: openSegmentData.occupant_count ?? (openSegmentData.segment_occupants?.length || 0),
             occupants: (openSegmentData.segment_occupants || []).map((o: any) => ({
               student_id: o.student_id,
+              allocation_id: o.allocation_id,
               student_name: o.student_name
             }))
           };
@@ -462,6 +642,18 @@ export async function GET(req: NextRequest) {
               message: 'Room sub-meter requires an initial baseline reading.'
             };
           } else {
+            const { data: activeRoomAllocs } = await supabaseServer
+              .from('room_allocations')
+              .select('id, student_id, student_name, start_date')
+              .eq('room_id', roomId)
+              .eq('active', true);
+
+            const activeOccList = (activeRoomAllocs || []).map((a: any) => ({
+              student_id: a.student_id,
+              allocation_id: a.id,
+              student_name: a.student_name || 'Resident'
+            }));
+
             cycleStatus = 'awaiting_month_end_reading';
             activeCycleInfo = {
               status: 'awaiting_month_end_reading',
@@ -469,17 +661,25 @@ export async function GET(req: NextRequest) {
               meter_number: meterData.meter_number,
               start_date: latestReading.reading_timestamp,
               start_reading_value: Number(latestReading.reading_value),
-              rate_per_unit: 10,
-              occupant_count: 1,
-              occupants: []
+              rate_per_unit: configuredRate,
+              occupant_count: activeOccList.length,
+              occupants: activeOccList
             };
           }
         }
       }
+    } else if (charges.length === 0) {
+      cycleStatus = 'no_allocation';
+      activeCycleInfo = {
+        status: 'no_allocation',
+        room_number: 'Unassigned',
+        message: 'No active or matching room allocation found for this period.'
+      };
     }
 
     const response: StudentChargesResponse = {
       student_id: validated.student_id,
+      allocation_id: targetAllocation?.id || null,
       student_name: studentName,
       billing_month: validated.billing_month || currentMonth,
       charges,
@@ -488,7 +688,7 @@ export async function GET(req: NextRequest) {
       total_paise: totalPaise,
       total_rupees: totalRupees,
       fee_id: feeRecord?.id || null,
-      fee_status: feeRecord?.status || null,
+      fee_status: resolvedFeeStatus,
       fee_due_date: feeRecord?.due_date || null,
       cycle_status: cycleStatus,
       active_cycle: activeCycleInfo

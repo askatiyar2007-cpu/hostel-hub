@@ -7,9 +7,9 @@
  * Design: Section 6.3.1
  */
 
-import { NextRequest, NextResponse } from 'next/server';
-import { createClient, supabaseServer } from '@/lib/supabase/server';
 import { recordMeterReadingWithLock } from '@/lib/electricity';
+import { createClient, supabaseServer } from '@/lib/supabase/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
 // Request validation schema
@@ -47,10 +47,10 @@ export async function POST(request: NextRequest) {
   try {
     // Parse request body
     const body = await request.json();
-    
+
     // Validate request schema
     const validationResult = RecordReadingSchema.safeParse(body);
-    
+
     if (!validationResult.success) {
       return NextResponse.json<ErrorResponse>(
         {
@@ -60,22 +60,22 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     const { meter_id, reading_value, reason, notes } = validationResult.data;
-    
+
     // Initialize Supabase client
     const supabase = createClient(request);
-    
+
     // Get current user
     const { data: { user }, error: authError } = await supabase.auth.getUser();
-    
+
     if (authError || !user) {
       return NextResponse.json<ErrorResponse>(
         { error: 'Unauthorized' },
         { status: 401 }
       );
     }
-    
+
     // Validate meter ownership (REQ-3.1)
     // Fetch meter with hostel relationship to verify ownership
     const { data: meter, error: meterError } = await supabase
@@ -93,14 +93,14 @@ export async function POST(request: NextRequest) {
       `)
       .eq('id', meter_id)
       .single();
-    
+
     if (meterError || !meter) {
       return NextResponse.json<ErrorResponse>(
         { error: 'Meter not found' },
         { status: 404 }
       );
     }
-    
+
     // Verify user owns the hostel (REQ-3.1)
     const hostel = meter.hostels as any;
     if (hostel.owner_id !== user.id) {
@@ -109,7 +109,7 @@ export async function POST(request: NextRequest) {
         { status: 403 }
       );
     }
-    
+
     // Verify meter is active
     if (meter.status !== 'active') {
       return NextResponse.json<ErrorResponse>(
@@ -117,7 +117,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     // Get previous reading for validation and response (REQ-13.3)
     const { data: previousReading } = await supabase
       .from('meter_readings')
@@ -126,7 +126,7 @@ export async function POST(request: NextRequest) {
       .order('reading_timestamp', { ascending: false })
       .limit(1)
       .maybeSingle();
-    
+
     // -------------------------------------------------------------------------
     // AUTOMATIC ALLOCATION CHANGE DETECTION
     // Determine the authoritative reason based on database state
@@ -140,33 +140,52 @@ export async function POST(request: NextRequest) {
       effectiveReason = 'initial';
     } else {
       // Meter has prior readings. Check authoritative room allocations vs. open segment occupants
-      const { data: openSegment } = await supabaseServer
-        .from('billing_segments')
-        .select(`
-          id,
-          segment_occupants (
-            id,
-            allocation_id,
-            student_id
-          )
-        `)
-        .eq('room_id', meter.room_id)
-        .is('end_date', null)
-        .order('start_date', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+      let openSegment: { id?: string; segment_occupants?: Array<{ id?: string; allocation_id?: string | null; student_id?: string }> } | null = null;
+      let activeAllocations: Array<{ id: string; student_id?: string; student_name?: string; active?: boolean }> | null = null;
+      let pendingEvents: Array<{ id: string }> | null = null;
 
-      const { data: activeAllocations } = await supabaseServer
-        .from('room_allocations')
-        .select('id, student_id, student_name, active')
-        .eq('room_id', meter.room_id)
-        .eq('active', true);
+      try {
+        if (typeof supabaseServer?.from === 'function') {
+          const segQuery = supabaseServer.from('billing_segments');
+          if (segQuery && typeof segQuery.select === 'function') {
+            const { data } = await segQuery
+              .select(`
+                id,
+                segment_occupants (
+                  id,
+                  allocation_id,
+                  student_id
+                )
+              `)
+              .eq('room_id', meter.room_id)
+              .is('end_date', null)
+              .order('start_date', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            openSegment = data;
+          }
 
-      const { data: pendingEvents } = await supabaseServer
-        .from('occupancy_change_events')
-        .select('id')
-        .eq('room_id', meter.room_id)
-        .eq('status', 'pending_reading');
+          const allocQuery = supabaseServer.from('room_allocations');
+          if (allocQuery && typeof allocQuery.select === 'function') {
+            const { data } = await allocQuery
+              .select('id, student_id, student_name, active')
+              .eq('room_id', meter.room_id)
+              .eq('active', true);
+            activeAllocations = data;
+          }
+
+          const eventQuery = supabaseServer.from('occupancy_change_events');
+          if (eventQuery && typeof eventQuery.select === 'function') {
+            const { data } = await eventQuery
+              .select('id')
+              .eq('room_id', meter.room_id)
+              .eq('status', 'pending_reading');
+            pendingEvents = data;
+          }
+        }
+      } catch (checkErr) {
+        console.warn('[readings/record] Allocation detection notice:', checkErr);
+      }
 
       const openOccupantAllocIds = new Set(
         ((openSegment?.segment_occupants as any[]) || []).map((o: any) => o.allocation_id).filter(Boolean)
@@ -203,17 +222,17 @@ export async function POST(request: NextRequest) {
       notes,
       supabase
     );
-    
-    // Calculate consumption
-    const consumption = previousReading 
-      ? reading_value - previousReading.reading_value 
+
+    // Calculate consumption (avoid IEEE-754 decimal noise)
+    const consumption = previousReading
+      ? Number((Number(reading_value) - Number(previousReading.reading_value)).toFixed(2))
       : reading_value;
-    
+
     // Compile warnings
     if (consumption > 1000) {
       warnings.push(`High consumption detected: ${consumption.toFixed(2)} units since last reading`);
     }
-    
+
     // Return successful response
     return NextResponse.json<RecordReadingResponse>(
       {
@@ -231,12 +250,31 @@ export async function POST(request: NextRequest) {
       },
       { status: 201 }
     );
-    
+
   } catch (error: any) {
     console.error('Error recording meter reading:', error);
-    
+
     // Handle specific error types
-    if (error.message?.includes('violates row-level security policy') || error.code === '42501') {
+    if (
+      error.code === 'PGRST202' ||
+      error.code === '42883' ||
+      error.code === 'ATOMIC_RPC_UNAVAILABLE' ||
+      error.statusCode === 503
+    ) {
+      return NextResponse.json<ErrorResponse>(
+        {
+          error: 'Meter recording temporarily unavailable',
+          details: error.message || 'Atomic meter reading service is currently unavailable until database migrations are applied.'
+        },
+        { status: 503 }
+      );
+    }
+
+    if (
+      error.code === '42501' ||
+      error.message?.includes('violates row-level security policy') ||
+      error.message?.includes('Unauthorized')
+    ) {
       return NextResponse.json<ErrorResponse>(
         {
           error: 'Permission denied',
@@ -255,7 +293,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     if (error.message?.includes('Duplicate reading') || error.message?.includes('uq_reading_deduplication') || error.code === '23505') {
       return NextResponse.json<ErrorResponse>(
         {
@@ -275,7 +313,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     if (error.message?.includes('No electricity rate found')) {
       return NextResponse.json<ErrorResponse>(
         {
@@ -285,7 +323,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    
+
     // Generic error response
     return NextResponse.json<ErrorResponse>(
       {

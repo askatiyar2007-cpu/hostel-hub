@@ -94,9 +94,11 @@ interface RoomBillingDetails {
     student_id: string;
     student_name: string;
     student_email: string | null;
+    allocation_id?: string;
+    booking_type?: string;
     start_date: string;
   }[];
-  tariff_rate_rupees?: number;
+  tariff_rate_rupees?: number | null;
   segments: BillingSegment[];
   student_charges: StudentCharge[];
   total_consumption: number;
@@ -230,9 +232,11 @@ export default function RoomBillingDetailsPage() {
     );
   }
 
-  // Segment classification
+  // Segment classification scoped cleanly to the selected billing month
   const openSegments = (details.segments || []).filter(s => !s.end_date);
-  const closedSegments = (details.segments || []).filter(s => s.end_date !== null);
+  const allClosedSegments = (details.segments || []).filter(s => s.end_date !== null);
+  const closedSegments = allClosedSegments.filter(s => s.billing_month === details.billing_month);
+  const priorClosedSegmentsCount = allClosedSegments.length - closedSegments.length;
   const hasOpenSegment = openSegments.length > 0 || !!details.is_cycle_in_progress;
   const activeSegment = openSegments[0] || null;
   const latestClosedSegment = closedSegments.length > 0 ? closedSegments[0] : null;
@@ -249,7 +253,7 @@ export default function RoomBillingDetailsPage() {
   const endReadingVal = activeSegment ? null : (latestClosedSegment?.end_reading_value ?? null);
   const endReadingDate = activeSegment ? null : ((latestClosedSegment?.end_reading_timestamp || latestClosedSegment?.end_date) ?? null);
 
-  const tariffRate = details.tariff_rate_rupees || 10.0;
+  const tariffRate = details.tariff_rate_rupees ?? null;
   const isZeroConsumption = details.status === 'zero_consumption' || (closedSegments.length > 0 && details.total_consumption === 0 && !hasOpenSegment);
 
   return (
@@ -301,7 +305,7 @@ export default function RoomBillingDetailsPage() {
                   <span>&bull;</span>
                   <span>{formatMonth(details.billing_month)}</span>
                   <span>&bull;</span>
-                  <span>Tariff: <strong className="text-slate-800 dark:text-slate-200">₹{tariffRate.toFixed(2)}/kWh</strong></span>
+                  <span>Tariff: <strong className="text-slate-800 dark:text-slate-200">{tariffRate !== null ? `₹${tariffRate.toFixed(2)}/kWh` : 'Not Configured'}</strong></span>
                 </div>
               </div>
             </div>
@@ -385,7 +389,11 @@ export default function RoomBillingDetailsPage() {
                     Cycle Tariff Rate
                   </span>
                   <p className="text-base font-bold text-slate-900 dark:text-white">
-                    ₹{tariffRate.toFixed(2)} <span className="text-xs font-normal text-slate-500 dark:text-slate-400">/ kWh</span>
+                    {tariffRate !== null ? (
+                      <>₹{tariffRate.toFixed(2)} <span className="text-xs font-normal text-slate-500 dark:text-slate-400">/ kWh</span></>
+                    ) : (
+                      <span className="text-sm text-amber-700 dark:text-amber-300">Not Configured</span>
+                    )}
                   </p>
                 </div>
                 {details.meter_id && (
@@ -410,7 +418,7 @@ export default function RoomBillingDetailsPage() {
               {details.current_occupants && details.current_occupants.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {details.current_occupants.map(occ => (
-                    <div key={occ.student_id} className="bg-white/90 dark:bg-[#122b3b] border border-amber-200/70 dark:border-[#1a3d52] rounded-lg p-2.5 flex items-center justify-between text-xs">
+                    <div key={occ.allocation_id || occ.student_id} className="bg-white/90 dark:bg-[#122b3b] border border-amber-200/70 dark:border-[#1a3d52] rounded-lg p-2.5 flex items-center justify-between text-xs">
                       <div>
                         <p className="font-bold text-slate-900 dark:text-white">{occ.student_name}</p>
                         {occ.student_email && (
@@ -489,9 +497,15 @@ export default function RoomBillingDetailsPage() {
                 )}
               </div>
               <p className={`text-[11px] ${hasOpenSegment ? 'text-amber-700 dark:text-amber-400' : 'text-slate-400 dark:text-slate-400'}`}>
-                {hasOpenSegment 
-                  ? 'Awaiting month-end meter recording' 
-                  : endReadingDate ? `Recorded: ${formatDateTime(endReadingDate)}` : 'Cycle finalized'}
+                {hasOpenSegment
+                  ? 'Awaiting month-end meter recording'
+                  : closedSegments.length > 0
+                    ? (endReadingDate ? `Recorded: ${formatDateTime(endReadingDate)}` : 'Cycle finalized')
+                    : details.status === 'unmetered'
+                      ? 'No active sub-meter'
+                      : details.status === 'awaiting_initial_reading'
+                        ? 'Initial reading required'
+                        : 'No closing reading for period'}
               </p>
             </div>
           </div>
@@ -522,14 +536,15 @@ export default function RoomBillingDetailsPage() {
           ========================================================================= */}
       <Card className="border border-slate-200/90 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] shadow-2xs rounded-xl overflow-hidden">
         <CardContent className="p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-[#1a3d52]">
+          <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-[#1a3d52] gap-2 flex-wrap">
             <div>
               <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                 <ReceiptIndianRupee className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-                Billing Segment History
+                Billing Segment History ({formatMonth(details.billing_month)})
               </span>
               <p className="text-[11px] text-slate-400 dark:text-slate-400 mt-0.5">
                 Immutable record of finalized intervals, verified meter delta, and resident cost allocations
+                {priorClosedSegmentsCount > 0 ? ` • ${priorClosedSegmentsCount} prior-month historical segment(s) preserved` : ''}
               </p>
             </div>
             <Badge variant="outline" className="text-xs font-medium text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#1a3d52] bg-slate-50 dark:bg-[#122b3b]">
@@ -537,7 +552,7 @@ export default function RoomBillingDetailsPage() {
             </Badge>
           </div>
 
-          {/* Case 1: No Finalized Segments in Database */}
+          {/* Case 1: No Finalized Segments in Database for Selected Month */}
           {closedSegments.length === 0 ? (
             <div className="py-10 text-center px-4">
               <div className="h-10 w-10 rounded-full bg-slate-100 dark:bg-[#122b3b] text-slate-400 dark:text-slate-400 flex items-center justify-center mx-auto mb-3">
@@ -545,7 +560,7 @@ export default function RoomBillingDetailsPage() {
               </div>
               <h3 className="text-sm font-bold text-slate-800 dark:text-slate-200">No Finalized Segments Yet</h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto leading-relaxed">
-                There are currently no closed billing intervals recorded for this room. When a month-end or an occupancy-change meter reading is submitted, the finalized segment will appear here with previous/closing readings, calculated kilowatt-hours, historical tariff, and student share breakdowns.
+                There are currently no closed billing intervals recorded for {formatMonth(details.billing_month)}. When a month-end or an occupancy-change meter reading is submitted, the finalized segment will appear here with previous/closing readings, calculated kilowatt-hours, historical tariff, and student share breakdowns.
               </p>
               {hasOpenSegment && (
                 <p className="text-xs text-amber-700 dark:text-amber-400 font-medium mt-3">
@@ -698,7 +713,7 @@ export default function RoomBillingDetailsPage() {
                               
                               return (
                                 <div 
-                                  key={occ.student_id} 
+                                  key={`${segment.id}:${occ.allocation_id || occ.student_id}`} 
                                   className="bg-white dark:bg-[#0e222e] p-2.5 rounded-lg border border-slate-200 dark:border-[#1a3d52] flex items-center justify-between text-xs"
                                 >
                                   <div>

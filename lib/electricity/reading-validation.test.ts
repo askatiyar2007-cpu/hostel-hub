@@ -10,7 +10,8 @@ import { supabaseServer } from '@/lib/supabase/server';
 // Mock the Supabase server client
 vi.mock('@/lib/supabase/server', () => ({
   supabaseServer: {
-    from: vi.fn()
+    from: vi.fn(),
+    rpc: vi.fn()
   }
 }));
 
@@ -239,50 +240,23 @@ describe('validateMeterReading', () => {
   });
 });
 
-describe('recordMeterReading', () => {
+describe('recordMeterReading (atomic RPC fail-closed)', () => {
+  const supabaseRpcHost = supabaseServer as unknown as {
+    rpc: (...args: unknown[]) => unknown;
+    from: (...args: unknown[]) => unknown;
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  test('successfully records initial reading', async () => {
-    // Setup: Meter exists
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
+  test('successfully records initial reading via record_meter_reading_atomic RPC', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { reading_id: 'reading-id-abc', segments_affected: [] },
+      error: null
+    });
+    supabaseRpcHost.rpc = mockRpc;
 
-    const mockReading = {
-      id: 'reading-id-abc'
-    };
-
-    const mockFrom = vi.fn()
-      .mockReturnValueOnce({
-        // First call: Get meter details
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockMeter,
-              error: null
-            })
-          })
-        })
-      })
-      .mockReturnValueOnce({
-        // Second call: Insert reading
-        insert: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockReading,
-              error: null
-            })
-          })
-        })
-      });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record initial reading
     const result = await recordMeterReading(
       'meter-id-123',
       500,
@@ -291,47 +265,25 @@ describe('recordMeterReading', () => {
       'Initial meter setup'
     );
 
+    expect(mockRpc).toHaveBeenCalledWith('record_meter_reading_atomic', {
+      p_meter_id: 'meter-id-123',
+      p_reading_value: 500,
+      p_reason: 'initial',
+      p_recorded_by: 'user-id-xyz',
+      p_notes: 'Initial meter setup'
+    });
     expect(result.readingId).toBe('reading-id-abc');
     expect(result.segmentsAffected).toHaveLength(0);
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 
   test('successfully records manual_check reading without closing segments', async () => {
-    // Setup: Meter exists
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: { reading_id: 'reading-id-def', segments_affected: [] },
+      error: null
+    });
+    supabaseRpcHost.rpc = mockRpc;
 
-    const mockReading = {
-      id: 'reading-id-def'
-    };
-
-    const mockFrom = vi.fn()
-      .mockReturnValueOnce({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockMeter,
-              error: null
-            })
-          })
-        })
-      })
-      .mockReturnValueOnce({
-        insert: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockReading,
-              error: null
-            })
-          })
-        })
-      });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record manual_check reading (should NOT close segments)
     const result = await recordMeterReading(
       'meter-id-123',
       750,
@@ -342,341 +294,115 @@ describe('recordMeterReading', () => {
 
     expect(result.readingId).toBe('reading-id-def');
     expect(result.segmentsAffected).toHaveLength(0);
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 
-  test('records occupancy_change reading (segment operations placeholder)', async () => {
-    // Setup: Meter exists
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
-
-    const mockReading = {
-      id: 'reading-id-ghi'
-    };
-
-    // Mock for open segment (to close)
-    const mockOpenSegmentChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      is: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-    };
-
-    // Mock for rate history
-    const mockRateChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      lte: vi.fn().mockReturnThis(),
-      order: vi.fn().mockReturnThis(),
-      limit: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ 
-        data: { rate_per_unit: 8.5 }, 
-        error: null 
+  test('records occupancy_change and month_end readings atomically with affected segments', async () => {
+    const mockRpc = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: { reading_id: 'reading-id-ghi', segments_affected: ['new-segment-id'] },
+        error: null
       })
-    };
+      .mockResolvedValueOnce({
+        data: { reading_id: 'reading-id-jkl', segments_affected: ['seg-closed', 'new-segment-id'] },
+        error: null
+      });
+    supabaseRpcHost.rpc = mockRpc;
 
-    // Mock for room allocations
-    const mockAllocationsChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      lte: vi.fn().mockReturnThis(),
-      or: vi.fn().mockReturnThis(),
-      order: vi.fn().mockResolvedValue({ data: [], error: null })
-    };
-
-    // Mock for segment insert
-    const mockSegmentInsertChain = {
-      insert: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      single: vi.fn().mockResolvedValue({ 
-        data: { id: 'new-segment-id' }, 
-        error: null 
-      })
-    };
-
-    let fromCallCount = 0;
-    const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      if (table === 'meter_readings') {
-        return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      if (table === 'billing_segments') {
-        fromCallCount++;
-        return fromCallCount === 1 ? mockOpenSegmentChain : mockSegmentInsertChain;
-      }
-      if (table === 'electricity_rate_history') return mockRateChain;
-      if (table === 'room_allocations') return mockAllocationsChain;
-      return null;
-    });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record occupancy_change reading
-    const result = await recordMeterReading(
+    const occRes = await recordMeterReading(
       'meter-id-123',
       1000,
       'occupancy_change',
       'user-id-xyz',
       'Student joined'
     );
+    expect(occRes.readingId).toBe('reading-id-ghi');
+    expect(occRes.segmentsAffected).toEqual(['new-segment-id']);
 
-    expect(result.readingId).toBe('reading-id-ghi');
-    // Segment operations now implemented in Task 7
-    expect(result.segmentsAffected).toHaveLength(1);
-    expect(result.segmentsAffected[0]).toBe('new-segment-id');
-  });
-
-  test('records month_end reading (segment operations placeholder)', async () => {
-    // Setup: Meter exists
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
-
-    const mockReading = {
-      id: 'reading-id-jkl'
-    };
-
-    // Mock for open segment (to close)
-    const mockOpenSegmentChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      is: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-    };
-
-    // Mock for rate history
-    const mockRateChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      lte: vi.fn().mockReturnThis(),
-      order: vi.fn().mockReturnThis(),
-      limit: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ 
-        data: { rate_per_unit: 8.5 }, 
-        error: null 
-      })
-    };
-
-    // Mock for room allocations
-    const mockAllocationsChain = {
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      lte: vi.fn().mockReturnThis(),
-      or: vi.fn().mockReturnThis(),
-      order: vi.fn().mockResolvedValue({ data: [], error: null })
-    };
-
-    // Mock for segment insert
-    const mockSegmentInsertChain = {
-      insert: vi.fn().mockReturnThis(),
-      select: vi.fn().mockReturnThis(),
-      single: vi.fn().mockResolvedValue({ 
-        data: { id: 'new-segment-id' }, 
-        error: null 
-      })
-    };
-
-    let fromCallCount = 0;
-    const mockFrom = vi.fn().mockImplementation((table: string) => {
-      if (table === 'electricity_meters') {
-        return {
-          select: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockMeter,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      if (table === 'meter_readings') {
-        return {
-          insert: vi.fn().mockReturnValue({
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
-              })
-            })
-          })
-        };
-      }
-      if (table === 'billing_segments') {
-        fromCallCount++;
-        return fromCallCount === 1 ? mockOpenSegmentChain : mockSegmentInsertChain;
-      }
-      if (table === 'electricity_rate_history') return mockRateChain;
-      if (table === 'room_allocations') return mockAllocationsChain;
-      return null;
-    });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record month_end reading
-    const result = await recordMeterReading(
+    const monthRes = await recordMeterReading(
       'meter-id-123',
       1200,
       'month_end',
       'user-id-xyz',
       'End of January'
     );
-
-    expect(result.readingId).toBe('reading-id-jkl');
-    // Segment operations now implemented in Task 7
-    expect(result.segmentsAffected).toHaveLength(1);
-    expect(result.segmentsAffected[0]).toBe('new-segment-id');
+    expect(monthRes.readingId).toBe('reading-id-jkl');
+    expect(monthRes.segmentsAffected).toEqual(['seg-closed', 'new-segment-id']);
   });
 
-  test('throws error when meter not found', async () => {
-    // Setup: Meter does not exist
-    const mockFrom = vi.fn().mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockReturnValue({
-          single: vi.fn().mockResolvedValue({
-            data: null,
-            error: { message: 'Meter not found' }
-          })
-        })
-      })
+  test('preserves RPC errors and SQLSTATE 42501 without falling back to direct table inserts', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: null,
+      error: {
+        code: '42501',
+        message: 'Unauthorized: You do not own this hostel',
+        details: 'owner mismatch'
+      }
+    });
+    const authClient = { rpc: mockRpc, from: vi.fn() };
+
+    await expect(
+      recordMeterReading('invalid-meter-id', 1000, 'initial', 'user-id-xyz', undefined, authClient)
+    ).rejects.toMatchObject({
+      code: '42501',
+      message: 'Unauthorized: You do not own this hostel',
+      details: 'owner mismatch'
     });
 
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Should throw error when meter doesn't exist
-    await expect(
-      recordMeterReading(
-        'invalid-meter-id',
-        1000,
-        'initial',
-        'user-id-xyz'
-      )
-    ).rejects.toThrow('Meter not found');
+    expect(authClient.from).not.toHaveBeenCalled();
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 
-  test('throws error when reading insert fails', async () => {
-    // Setup: Meter exists but insert fails
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
+  test('fails closed with 503 ATOMIC_RPC_UNAVAILABLE when atomic RPC migration is missing', async () => {
+    const mockRpc = vi.fn().mockResolvedValue({
+      data: null,
+      error: { code: 'PGRST202', message: 'Could not find the function public.record_meter_reading_atomic' }
+    });
+    supabaseRpcHost.rpc = mockRpc;
 
-    const mockFrom = vi.fn()
-      .mockReturnValueOnce({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockMeter,
-              error: null
-            })
-          })
-        })
-      })
-      .mockReturnValueOnce({
-        insert: vi.fn().mockReturnValue({
-          select: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: null,
-              error: { message: 'Insert failed' }
-            })
-          })
-        })
-      });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Should throw error on insert failure
     await expect(
-      recordMeterReading(
-        'meter-id-123',
-        1000,
-        'initial',
-        'user-id-xyz'
-      )
-    ).rejects.toThrow('Failed to insert reading');
+      recordMeterReading('meter-id-123', 1000, 'initial', 'user-id-xyz')
+    ).rejects.toMatchObject({
+      code: 'PGRST202',
+      statusCode: 503
+    });
+    expect(supabaseServer.from).not.toHaveBeenCalled();
   });
 
-  test('includes notes when provided', async () => {
-    // Setup: Meter exists
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
+  test('throws explicit error on empty or malformed RPC payload and passes null notes when omitted', async () => {
+    const mockRpc = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { reading_id: 'reading-id-mno' }, error: null })
+      .mockResolvedValueOnce({ data: null, error: null })
+      .mockResolvedValueOnce({ data: '{invalid-json', error: null });
+    supabaseRpcHost.rpc = mockRpc;
 
-    const mockReading = {
-      id: 'reading-id-mno'
-    };
+    const ok = await recordMeterReading('meter-id-123', 1500, 'manual_check', 'user-id-xyz');
+    expect(ok.readingId).toBe('reading-id-mno');
+    expect(mockRpc).toHaveBeenCalledWith('record_meter_reading_atomic', {
+      p_meter_id: 'meter-id-123',
+      p_reading_value: 1500,
+      p_reason: 'manual_check',
+      p_recorded_by: 'user-id-xyz',
+      p_notes: null
+    });
 
-    let capturedInsertData: any = null;
+    await expect(
+      recordMeterReading('meter-id-123', 1500, 'manual_check', 'user-id-xyz')
+    ).rejects.toMatchObject({ code: 'INVALID_RPC_RESPONSE', statusCode: 500 });
 
-    const mockFrom = vi.fn()
-      .mockReturnValueOnce({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockMeter,
-              error: null
-            })
-          })
-        })
-      })
-      .mockReturnValueOnce({
-        insert: vi.fn().mockImplementation((data) => {
-          capturedInsertData = data;
-          return {
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
-              })
-            })
-          };
-        })
-      });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record reading with notes
-    const result = await recordMeterReading(
-      'meter-id-123',
-      1500,
-      'manual_check',
-      'user-id-xyz',
-      'Regular monthly check'
-    );
-
-    expect(result.readingId).toBe('reading-id-mno');
-    expect(capturedInsertData.notes).toBe('Regular monthly check');
+    await expect(
+      recordMeterReading('meter-id-123', 1500, 'manual_check', 'user-id-xyz')
+    ).rejects.toMatchObject({ code: 'INVALID_RPC_RESPONSE', statusCode: 500 });
   });
 });
 
 describe('Edge Cases', () => {
+  const supabaseFromHost = supabaseServer as unknown as {
+    from: (...args: unknown[]) => unknown;
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -702,7 +428,7 @@ describe('Edge Cases', () => {
       })
     });
 
-    (supabaseServer.from as any) = mockFrom;
+    supabaseFromHost.from = mockFrom;
 
     // Test: Exactly 1000 units should NOT trigger warning
     const result = await validateMeterReading(
@@ -736,7 +462,7 @@ describe('Edge Cases', () => {
       })
     });
 
-    (supabaseServer.from as any) = mockFrom;
+    supabaseFromHost.from = mockFrom;
 
     // Test: 1001 units should trigger warning
     const result = await validateMeterReading(
@@ -748,58 +474,5 @@ describe('Edge Cases', () => {
     expect(result.isValid).toBe(true);
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]).toContain('1001 units');
-  });
-
-  test('recordMeterReading: handles reading without notes', async () => {
-    const mockMeter = {
-      id: 'meter-id-123',
-      room_id: 'room-id-456',
-      hostel_id: 'hostel-id-789'
-    };
-
-    const mockReading = {
-      id: 'reading-id-pqr'
-    };
-
-    let capturedInsertData: any = null;
-
-    const mockFrom = vi.fn()
-      .mockReturnValueOnce({
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            single: vi.fn().mockResolvedValue({
-              data: mockMeter,
-              error: null
-            })
-          })
-        })
-      })
-      .mockReturnValueOnce({
-        insert: vi.fn().mockImplementation((data) => {
-          capturedInsertData = data;
-          return {
-            select: vi.fn().mockReturnValue({
-              single: vi.fn().mockResolvedValue({
-                data: mockReading,
-                error: null
-              })
-            })
-          };
-        })
-      });
-
-    (supabaseServer.from as any) = mockFrom;
-
-    // Test: Record reading without notes
-    const result = await recordMeterReading(
-      'meter-id-123',
-      1500,
-      'manual_check',
-      'user-id-xyz'
-      // No notes parameter
-    );
-
-    expect(result.readingId).toBe('reading-id-pqr');
-    expect(capturedInsertData.notes).toBeNull();
   });
 });

@@ -137,18 +137,37 @@ export default function OwnerBillingPage() {
 
       if (feesError) throw feesError;
 
-      // 2b. Fetch student electricity charges for these hostels
+      // 2b. Fetch student electricity charges isolated by allocation_id via segment_occupants
       const { data: electricityChargesData } = await supabase
         .from('student_electricity_charges')
-        .select('student_id, billing_month, charge_amount_paise')
+        .select(`
+          student_id,
+          billing_month,
+          charge_amount_paise,
+          billing_segments (
+            segment_occupants (
+              student_id,
+              allocation_id
+            )
+          )
+        `)
         .in('hostel_id', hostelIds);
 
-      const electricityChargesMap = new Map<string, number>();
+      const electricityByAllocationMonth = new Map<string, number>();
+      const legacyElectricityByStudentMonth = new Map<string, number>();
       if (electricityChargesData) {
         electricityChargesData.forEach((ec: any) => {
-          const key = `${ec.student_id}_${ec.billing_month}`;
-          const cur = electricityChargesMap.get(key) || 0;
-          electricityChargesMap.set(key, cur + (ec.charge_amount_paise || 0));
+          const rawSeg = ec.billing_segments;
+          const seg = Array.isArray(rawSeg) ? rawSeg[0] : rawSeg;
+          const occs = seg?.segment_occupants || [];
+          const matchedOcc = occs.find((o: any) => o.student_id === ec.student_id && o.allocation_id);
+          if (matchedOcc?.allocation_id) {
+            const key = `${matchedOcc.allocation_id}_${ec.billing_month}`;
+            electricityByAllocationMonth.set(key, (electricityByAllocationMonth.get(key) || 0) + (ec.charge_amount_paise || 0));
+          } else {
+            const key = `${ec.student_id}_${ec.billing_month}`;
+            legacyElectricityByStudentMonth.set(key, (legacyElectricityByStudentMonth.get(key) || 0) + (ec.charge_amount_paise || 0));
+          }
         });
       }
 
@@ -225,7 +244,9 @@ export default function OwnerBillingPage() {
           '—';
 
         const monthKey = f.month_year || f.billing_period || '';
-        const electricityPaise = electricityChargesMap.get(`${f.student_id}_${monthKey}`) || 0;
+        const electricityPaise = f.allocation_id
+          ? (electricityByAllocationMonth.get(`${f.allocation_id}_${monthKey}`) ?? 0)
+          : (legacyElectricityByStudentMonth.get(`${f.student_id}_${monthKey}`) ?? 0);
         const electricityAmount = electricityPaise / 100;
         const rentAmount = Number(f.amount_due ?? f.amount ?? 0);
         const totalAmount = rentAmount + electricityAmount;

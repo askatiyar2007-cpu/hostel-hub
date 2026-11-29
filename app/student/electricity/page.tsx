@@ -13,6 +13,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import Link from 'next/link';
+import { resolveAuthoritativeStudentAllocation } from '@/lib/utils/student-allocation';
 
 interface ChargeData {
   segment_id: string;
@@ -36,14 +37,15 @@ interface ActiveCycleData {
   meter_number?: string | null;
   start_date?: string;
   start_reading_value?: number | null;
-  rate_per_unit?: number;
+  rate_per_unit?: number | null;
   occupant_count?: number;
-  occupants?: { student_id: string; student_name: string }[];
+  occupants?: { student_id: string; allocation_id?: string; student_name: string }[];
   message?: string;
 }
 
 interface ApiResponse {
   student_id: string;
+  allocation_id?: string | null;
   student_name: string;
   billing_month: string;
   charges: ChargeData[];
@@ -59,7 +61,7 @@ interface ApiResponse {
 }
 
 export default function StudentElectricityPage() {
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
   const [charges, setCharges] = useState<ChargeData[]>([]);
   const [totalStudentConsumption, setTotalStudentConsumption] = useState<number>(0);
   const [feeStatus, setFeeStatus] = useState<string | null>(null);
@@ -70,6 +72,8 @@ export default function StudentElectricityPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [studentId, setStudentId] = useState<string | null>(null);
+  const [allocationId, setAllocationId] = useState<string | null>(null);
+  const [resolvedRoomNumber, setResolvedRoomNumber] = useState<string | null>(null);
 
   // Available last 6 months list
   const availableMonths = useMemo(() => {
@@ -89,35 +93,52 @@ export default function StudentElectricityPage() {
     }
   }, [availableMonths, month]);
   
-  // Resolve student id from profile
-  const fetchStudentId = useCallback(async () => {
-    if (!profile?.id) return;
-    
+  // Resolve authoritative student id and allocation id from profile/user
+  const fetchStudentIdentity = useCallback(async () => {
+    if (!profile?.id && !user?.id && !profile?.email && !user?.email) {
+      setLoading(false);
+      return;
+    }
+
     try {
-      const { data: studentRecord } = await supabase
-        .from('students')
-        .select('id')
-        .eq('profile_id', profile.id)
-        .maybeSingle();
-      
-      if (studentRecord) {
-        setStudentId(studentRecord.id);
+      const resolved = await resolveAuthoritativeStudentAllocation({
+        supabase,
+        profileId: profile?.id,
+        userId: user?.id,
+        email: profile?.email || user?.email,
+      });
+
+      const resolvedStudentId = resolved.studentRecord?.id || resolved.allocation?.student_id || null;
+      setStudentId(resolvedStudentId);
+      setAllocationId(resolved.allocation?.id || null);
+      setResolvedRoomNumber((resolved.allocation?.rooms as any)?.room_number || null);
+      if (!resolvedStudentId) {
+        setCycleStatus('no_allocation');
+        setLoading(false);
       }
     } catch (err) {
       console.error('Error fetching student record:', err);
+      setLoading(false);
     }
-  }, [profile?.id]);
-  
-  useEffect(() => {
-    fetchStudentId();
-  }, [fetchStudentId]);
+  }, [profile?.id, user?.id, profile?.email, user?.email]);
 
-  // Fetch electricity charges when studentId or month changes
-  const fetchCharges = useCallback(async (sId: string, bMonth: string) => {
+  useEffect(() => {
+    fetchStudentIdentity();
+  }, [fetchStudentIdentity]);
+
+  // Fetch electricity charges scoped to exact allocation when available
+  const fetchCharges = useCallback(async (sId: string, bMonth: string, allocId?: string | null) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/billing/student-charges?student_id=${sId}&billing_month=${bMonth}`);
+      const params = new URLSearchParams({
+        student_id: sId,
+        billing_month: bMonth,
+      });
+      if (allocId) {
+        params.set('allocation_id', allocId);
+      }
+      const res = await fetch(`/api/billing/student-charges?${params.toString()}`);
       if (!res.ok) throw new Error(`Failed to fetch charges: ${res.status}`);
       
       const data: ApiResponse = await res.json();
@@ -137,11 +158,11 @@ export default function StudentElectricityPage() {
 
   useEffect(() => {
     if (studentId && month) {
-      fetchCharges(studentId, month);
-    } else if (!studentId && !profile?.id) {
+      fetchCharges(studentId, month, allocationId);
+    } else if (!studentId && !profile?.id && !user?.id) {
       setLoading(false);
     }
-  }, [studentId, month, fetchCharges, profile?.id]);
+  }, [studentId, allocationId, month, fetchCharges, profile?.id, user?.id]);
   
   const totalCost = charges.reduce((sum, c) => sum + (c.charge_amount_paise || 0), 0);
   
@@ -160,9 +181,15 @@ export default function StudentElectricityPage() {
   const isOpenCycle = cycleStatus === 'awaiting_month_end_reading' || (!charges.length && activeCycle?.status === 'awaiting_month_end_reading');
   const isZeroMeasured = cycleStatus === 'zero_consumption';
   const isUnmetered = cycleStatus === 'unmetered';
-  const roomNumber = activeCycle?.room_number || charges[0]?.room_number || '101';
-  const meterNumber = activeCycle?.meter_number || 'Sub-Meter';
-  const tariffRate = activeCycle?.rate_per_unit || charges[0]?.rate_per_unit || 10.0;
+  const isUnallocated = cycleStatus === 'no_allocation';
+  const roomNumber =
+    charges[0]?.room_number ||
+    (activeCycle?.room_number && activeCycle.room_number !== 'Unknown' && activeCycle.room_number !== 'Unassigned'
+      ? activeCycle.room_number
+      : null) ||
+    resolvedRoomNumber;
+  const meterNumber = activeCycle?.meter_number || null;
+  const tariffRate = activeCycle?.rate_per_unit ?? charges[0]?.rate_per_unit ?? null;
 
   return (
     <div className="max-w-4xl mx-auto space-y-4">
@@ -233,10 +260,10 @@ export default function StudentElectricityPage() {
                 Room &amp; Meter
               </span>
               <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-1 truncate">
-                Room {roomNumber}
+                {roomNumber ? `Room ${roomNumber}` : 'Not Assigned'}
               </p>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-0.5 truncate uppercase">
-                Meter: {meterNumber ? meterNumber.replace(/^meter:\s*/i, '').toUpperCase() : 'M-104'}
+                Meter: {meterNumber ? meterNumber.replace(/^meter:\s*/i, '').toUpperCase() : (isUnmetered ? 'Unmetered' : 'No Active Meter')}
               </p>
             </div>
 
@@ -258,6 +285,10 @@ export default function StudentElectricityPage() {
                   <Badge className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[11px] font-semibold py-0 px-2 h-5">
                     Paid
                   </Badge>
+                ) : feeStatus === 'pending_verification' ? (
+                  <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-[11px] font-semibold py-0 px-2 h-5">
+                    Pending Verification
+                  </Badge>
                 ) : charges.length > 0 ? (
                   <Badge className="bg-amber-50 text-amber-700 border-amber-200 text-[11px] font-semibold py-0 px-2 h-5">
                     Payment Due
@@ -265,6 +296,10 @@ export default function StudentElectricityPage() {
                 ) : isUnmetered ? (
                   <Badge variant="outline" className="text-slate-500 border-slate-200 text-[11px] font-normal py-0 px-2 h-5">
                     Unmetered
+                  </Badge>
+                ) : isUnallocated ? (
+                  <Badge variant="outline" className="text-slate-500 border-slate-200 text-[11px] font-normal py-0 px-2 h-5">
+                    No Active Allocation
                   </Badge>
                 ) : (
                   <Badge variant="outline" className="text-slate-500 border-slate-200 text-[11px] font-normal py-0 px-2 h-5">
@@ -331,7 +366,7 @@ export default function StudentElectricityPage() {
                   <div className="flex items-center gap-2">
                     <Clock className="h-4 w-4 text-amber-700" />
                     <span className="font-bold text-slate-900 text-xs">
-                      Active Billing Cycle &bull; Room {roomNumber}
+                      Active Billing Cycle{roomNumber ? ` • Room ${roomNumber}` : ''}
                     </span>
                   </div>
                   <Badge className="bg-amber-100 text-amber-800 border-amber-300 text-[10px] font-semibold">
@@ -352,11 +387,15 @@ export default function StudentElectricityPage() {
                   </div>
                   <div>
                     <span className="text-slate-600 dark:text-slate-400 block text-[11px]">Tariff Rate</span>
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">₹{tariffRate.toFixed(2)}/kWh</span>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {tariffRate !== null ? `₹${tariffRate.toFixed(2)}/kWh` : 'Not Configured'}
+                    </span>
                   </div>
                   <div>
                     <span className="text-slate-600 dark:text-slate-400 block text-[11px]">Roommates</span>
-                    <span className="font-medium text-slate-800 dark:text-slate-200">{activeCycle?.occupant_count || 1} Resident(s)</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {activeCycle?.occupant_count != null ? `${activeCycle.occupant_count} Resident(s)` : '—'}
+                    </span>
                   </div>
                 </div>
 

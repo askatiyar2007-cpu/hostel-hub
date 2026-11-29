@@ -83,9 +83,11 @@ interface RoomBillingDetails {
     student_id: string;
     student_name: string;
     student_email: string | null;
+    allocation_id?: string;
+    booking_type?: string;
     start_date: string;
   }[];
-  tariff_rate_rupees: number;
+  tariff_rate_rupees: number | null;
   segments: (BillingSegment & { occupants: SegmentOccupant[] })[];
   student_charges: StudentCharge[];
   total_consumption: number;
@@ -158,12 +160,7 @@ export async function GET(req: NextRequest) {
 
     const meterReadings = readingsData || [];
 
-    // Fetch room allocations overlapping this month
-    const [year, monthNum] = validated.billing_month.split('-').map(Number);
-    const startOfMonth = `${validated.billing_month}-01`;
-    const lastDayOfMonth = new Date(year, monthNum, 0).getDate();
-    const endOfMonth = `${validated.billing_month}-${String(lastDayOfMonth).padStart(2, '0')}`;
-
+    // Fetch authoritative currently active room occupants (exclude checked-out / inactive rows)
     const { data: roomAllocationsData } = await supabaseServer
       .from('room_allocations')
       .select(`
@@ -174,6 +171,7 @@ export async function GET(req: NextRequest) {
         start_date,
         end_date,
         active,
+        booking_type,
         students (
           id,
           profiles (
@@ -183,18 +181,21 @@ export async function GET(req: NextRequest) {
         )
       `)
       .eq('room_id', validated.room_id)
-      .lte('start_date', endOfMonth)
-      .or(`end_date.is.null,end_date.gte.${startOfMonth}`);
+      .eq('active', true);
 
-    const currentOccupants = (roomAllocationsData || []).map((alloc: any) => {
-      const profile = alloc.students?.profiles;
-      return {
-        student_id: alloc.student_id,
-        student_name: alloc.student_name || profile?.full_name || 'Resident Student',
-        student_email: alloc.student_email || profile?.email || null,
-        start_date: alloc.start_date
-      };
-    });
+    const currentOccupants = (roomAllocationsData || [])
+      .filter((alloc: any) => alloc.active === true)
+      .map((alloc: any) => {
+        const profile = alloc.students?.profiles;
+        return {
+          student_id: alloc.student_id,
+          student_name: alloc.student_name || profile?.full_name || 'Resident Student',
+          student_email: alloc.student_email || profile?.email || null,
+          allocation_id: alloc.id,
+          booking_type: alloc.booking_type,
+          start_date: alloc.start_date
+        };
+      });
 
     // Fetch billing segments with occupants and both readings using explicit foreign keys
     // Query all segments for this room ordered by start_date DESC to display full historical timeline
@@ -258,20 +259,28 @@ export async function GET(req: NextRequest) {
       console.error('Error fetching charges:', chargesError);
     }
 
-    // Fetch student fees for this hostel to resolve fee/payment status
+    // Fetch student fees for this hostel using verified schema columns (allocation_id, month_year)
     const { data: studentFees } = await supabaseServer
       .from('student_fees')
-      .select('id, student_id, billing_period, status, due_date')
+      .select('id, allocation_id, student_id, month_year, status, due_date')
       .eq('hostel_id', room.hostel_id);
 
     const feeMap = new Map<string, { id: string; status: string; due_date: string }>();
     if (studentFees) {
       for (const fee of studentFees) {
-        feeMap.set(`${fee.student_id}:${fee.billing_period}`, {
-          id: fee.id,
-          status: fee.status,
-          due_date: fee.due_date
-        });
+        if (fee.allocation_id) {
+          feeMap.set(`${fee.allocation_id}:${fee.month_year}`, {
+            id: fee.id,
+            status: fee.status,
+            due_date: fee.due_date
+          });
+        } else {
+          feeMap.set(`student:${fee.student_id}:${fee.month_year}`, {
+            id: fee.id,
+            status: fee.status,
+            due_date: fee.due_date
+          });
+        }
       }
     }
 
@@ -290,7 +299,9 @@ export async function GET(req: NextRequest) {
 
       const occupantsWithCharges = (segment.segment_occupants || []).map((occ: any) => {
         const chargePaise = chargeMap.get(`${segment.id}:${occ.student_id}`);
-        const feeInfo = feeMap.get(`${occ.student_id}:${segment.billing_month}`);
+        const feeInfo =
+          (occ.allocation_id ? feeMap.get(`${occ.allocation_id}:${segment.billing_month}`) : undefined) ??
+          feeMap.get(`student:${occ.student_id}:${segment.billing_month}`);
 
         return {
           student_id: occ.student_id,
@@ -359,15 +370,15 @@ export async function GET(req: NextRequest) {
     const closedSegments = segmentsWithReadings.filter(s => s.end_date !== null);
     const openSegments = segmentsWithReadings.filter(s => s.end_date === null);
     const hasOpenSegment = openSegments.length > 0;
-    const closedSegmentsCount = closedSegments.length;
 
-    // Calculate totals strictly from closed segments
-    const totalConsumption = closedSegments.reduce(
+    // Calculate totals strictly from closed segments belonging to the requested billing month
+    const monthClosedSegments = closedSegments.filter(s => s.billing_month === validated.billing_month);
+    const totalConsumption = monthClosedSegments.reduce(
       (sum, seg) => sum + (seg.consumption_units || 0),
       0
     );
 
-    const totalCostPaise = closedSegments.reduce(
+    const totalCostPaise = monthClosedSegments.reduce(
       (sum, seg) => sum + (seg.total_cost_paise || 0),
       0
     );
@@ -406,9 +417,14 @@ export async function GET(req: NextRequest) {
       .limit(1)
       .maybeSingle();
 
-    const tariffRateRupees = tariffData?.rate_per_unit != null ? Number(tariffData.rate_per_unit) : (segmentsWithReadings[0]?.rate_per_unit || 10);
+    const tariffRateRupees =
+      tariffData?.rate_per_unit != null
+        ? Number(tariffData.rate_per_unit)
+        : (segmentsWithReadings[0]?.rate_per_unit ?? null);
 
-    // Determine status & explanation
+    const monthClosedSegmentsCount = monthClosedSegments.length;
+
+    // Determine status & explanation accurately for selected billing_month
     let status = 'billed';
     let statusLabel = 'Billed';
     let statusExplanation = 'Billing cycle finalized with all segments closed.';
@@ -421,7 +437,17 @@ export async function GET(req: NextRequest) {
       status = 'awaiting_initial_reading';
       statusLabel = 'Initial Reading Required';
       statusExplanation = 'This meter requires an initial baseline reading to begin tracking electricity consumption.';
-    } else if (segmentsWithReadings.length === 0) {
+    } else if (hasOpenSegment && monthClosedSegmentsCount === 0) {
+      // Room has an open segment in progress and no closed segments yet for this month
+      status = 'awaiting_month_end_reading';
+      statusLabel = 'Awaiting Month-End Reading';
+      const openStart = openSegments[0]?.start_reading_value ?? latestReadingObj?.value ?? 0;
+      statusExplanation = `An active billing cycle is in progress starting at ${openStart} kWh. A month-end reading is required to close this cycle, compute consumption, and divide electricity charges among occupants.`;
+    } else if (hasOpenSegment && monthClosedSegmentsCount > 0) {
+      status = 'recorded_unbilled';
+      statusLabel = 'Cycle in Progress';
+      statusExplanation = `${monthClosedSegmentsCount} segment(s) closed with ${totalConsumption.toFixed(2)} kWh. The current cycle is active awaiting the next closing reading.`;
+    } else if (monthClosedSegmentsCount === 0) {
       const latestReadingTime = meterReadings.length > 0 ? new Date(meterReadings[0].reading_timestamp).getTime() : 0;
       const hasPendingAllocation = currentOccupants.some(a => new Date(a.start_date).getTime() > latestReadingTime);
 
@@ -432,19 +458,9 @@ export async function GET(req: NextRequest) {
       } else {
         status = 'awaiting_month_end_reading';
         statusLabel = 'Awaiting Month-End Reading';
-        statusExplanation = `The baseline or benchmark reading has been recorded, but the month-end reading for ${validated.billing_month} has not yet been submitted. Once recorded, consumption and student fee charges will be calculated.`;
+        statusExplanation = `The baseline or benchmark reading has been recorded, but no closing segment has been finalized for ${validated.billing_month} yet. Once recorded, consumption and student fee charges will be calculated.`;
       }
-    } else if (hasOpenSegment && closedSegmentsCount === 0) {
-      // Room has an open segment in progress and no closed segments yet
-      status = 'awaiting_month_end_reading';
-      statusLabel = 'Awaiting Month-End Reading';
-      const openStart = openSegments[0]?.start_reading_value ?? latestReadingObj?.value ?? 0;
-      statusExplanation = `An active billing cycle is in progress starting at ${openStart} kWh. A month-end reading is required to close this cycle, compute consumption, and divide electricity charges among occupants.`;
-    } else if (hasOpenSegment && closedSegmentsCount > 0) {
-      status = 'recorded_unbilled';
-      statusLabel = 'Cycle in Progress';
-      statusExplanation = `${closedSegmentsCount} segment(s) closed with ${totalConsumption.toFixed(2)} kWh. The current cycle is active awaiting the next closing reading.`;
-    } else if (closedSegmentsCount > 0 && totalConsumption === 0) {
+    } else if (monthClosedSegmentsCount > 0 && totalConsumption === 0) {
       status = 'zero_consumption';
       statusLabel = 'Zero Measured Consumption';
       statusExplanation = 'All closed segments in this period recorded 0.00 kWh delta (meter reading unchanged between start and close).';
@@ -474,9 +490,9 @@ export async function GET(req: NextRequest) {
       tariff_rate_rupees: tariffRateRupees,
       segments: segmentsWithReadings,
       student_charges: studentCharges,
-      total_consumption: totalConsumption,
+      total_consumption: Number(totalConsumption.toFixed(2)),
       total_cost_paise: totalCostPaise,
-      closed_segments_count: closedSegmentsCount,
+      closed_segments_count: monthClosedSegmentsCount,
       open_segments_count: openSegments.length,
       is_cycle_in_progress: hasOpenSegment
     };

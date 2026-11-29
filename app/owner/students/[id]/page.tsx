@@ -124,10 +124,22 @@ export default function StudentProfilePage({ params }: { params: { id: string } 
           .select('*')
           .eq('allocation_id', allocationId)
           .order('due_date', { ascending: false }),
-        // Electricity Charges
+        // Electricity Charges scoped to this exact allocation via segment_occupants
         supabase
           .from('student_electricity_charges')
-          .select('charge_amount_paise')
+          .select(`
+            charge_amount_paise,
+            room_id,
+            billing_segments!inner (
+              room_id,
+              start_date,
+              end_date,
+              segment_occupants (
+                student_id,
+                allocation_id
+              )
+            )
+          `)
           .eq('student_id', allocData.student_id)
           .eq('hostel_id', allocData.hostel_id),
       ]);
@@ -140,10 +152,29 @@ export default function StudentProfilePage({ params }: { params: { id: string } 
       }
       setFees(feesRes.data || []);
 
-      const totalElectricityRupees = (electricityRes.data || []).reduce(
-        (sum: number, c: any) => sum + (Number(c.charge_amount_paise || 0) / 100),
-        0
-      );
+      const totalElectricityRupees = (electricityRes.data || [])
+        .filter((c: any) => {
+          const rawSeg = c.billing_segments;
+          const seg = Array.isArray(rawSeg) ? rawSeg[0] : rawSeg;
+          const occs = seg?.segment_occupants || [];
+          if (occs.some((o: any) => o.allocation_id === allocationId)) {
+            return true;
+          }
+          if (occs.some((o: any) => o.student_id === allocData.student_id && Boolean(o.allocation_id) && o.allocation_id !== allocationId)) {
+            return false;
+          }
+          const segRoomId = seg?.room_id || c.room_id;
+          if (segRoomId !== allocData.room_id) return false;
+          const allocStart = allocData.start_date || '';
+          const allocEnd = allocData.end_date || '9999-12-31';
+          const segStart = String(seg?.start_date || '').split('T')[0];
+          const segEnd = String(seg?.end_date || new Date().toISOString()).split('T')[0];
+          return !segStart || (allocStart <= segEnd && allocEnd >= segStart);
+        })
+        .reduce(
+          (sum: number, c: any) => sum + (Number(c.charge_amount_paise || 0) / 100),
+          0
+        );
       setElectricityCharges(totalElectricityRupees);
 
       // 3. Fetch Complaints if student profile has user_id

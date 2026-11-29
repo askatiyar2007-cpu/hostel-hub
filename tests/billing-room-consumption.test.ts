@@ -137,6 +137,20 @@ describe('Billing Room Consumption & Calculation State Tests', () => {
           }),
         };
       }
+      if (table === 'segment_occupants') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: [{ segment_id: 'seg-1', student_id: 'student-gotiya', allocation_id: 'alloc-1' }], error: null }),
+          }),
+        };
+      }
+      if (table === 'payments') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: [], error: null }),
+          }),
+        };
+      }
       if (table === 'room_allocations') {
         return {
           select: () => ({
@@ -238,12 +252,14 @@ describe('Billing Room Consumption & Calculation State Tests', () => {
     const mockFees = [
       {
         id: 'fee-1',
+        allocation_id: 'alloc-1',
         student_id: 'student-gotiya',
         room_id: 'room-101',
+        amount_due: 2000,
         amount: 2000,
         status: 'pending',
         due_date: '2026-11-05',
-        billing_period: '2026-10',
+        month_year: '2026-10',
       },
     ];
     const mockAllocations = [
@@ -330,6 +346,20 @@ describe('Billing Room Consumption & Calculation State Tests', () => {
             eq: () => ({
               eq: () => Promise.resolve({ data: mockFees, error: null }),
             }),
+          }),
+        };
+      }
+      if (table === 'segment_occupants') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: [{ segment_id: 'seg-1', student_id: 'student-gotiya', allocation_id: 'alloc-1' }], error: null }),
+          }),
+        };
+      }
+      if (table === 'payments') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: [], error: null }),
           }),
         };
       }
@@ -484,9 +514,7 @@ describe('Billing Room Consumption & Calculation State Tests', () => {
         return {
           select: () => ({
             eq: () => ({
-              lte: () => ({
-                or: () => Promise.resolve({ data: [{ student_id: 's1', student_name: 'Gotiya', start_date: '2026-10-01' }], error: null }),
-              }),
+              eq: () => Promise.resolve({ data: [{ id: 'alloc-1', student_id: 'student-gotiya', student_name: 'Gotiya', active: true, start_date: '2026-10-01' }], error: null }),
             }),
           }),
         };

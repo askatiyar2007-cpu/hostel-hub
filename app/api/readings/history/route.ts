@@ -59,7 +59,7 @@ export async function GET(request: NextRequest) {
     // Check authorization - owner must own the hostel OR student must have allocation in the room
     const { data: profile } = await supabaseServer
       .from('profiles')
-      .select('role, user_id')
+      .select('id, role, user_id')
       .eq('user_id', user.id)
       .single();
       
@@ -85,14 +85,23 @@ export async function GET(request: NextRequest) {
         );
       }
     } else if (profile.role === 'student') {
-      // Students can only view readings for rooms they currently occupy
+      // Resolve students.id from profile.id before querying room_allocations
+      const { data: studentRec } = await supabaseServer
+        .from('students')
+        .select('id')
+        .eq('profile_id', profile.id)
+        .maybeSingle();
+
+      const candidateStudentIds = [studentRec?.id, user.id].filter(Boolean) as string[];
+
       const { data: allocation } = await supabaseServer
         .from('room_allocations')
         .select('id')
-        .eq('student_id', user.id)
+        .in('student_id', candidateStudentIds)
         .eq('room_id', meter.room_id)
         .eq('active', true)
-        .single();
+        .limit(1)
+        .maybeSingle();
         
       if (!allocation) {
         return NextResponse.json(
@@ -173,8 +182,8 @@ export async function GET(request: NextRequest) {
       const sortedReadings = [...rawReadings].reverse();
       const readingsWithConsumption = sortedReadings.map((reading, index) => {
         const previousReading = index > 0 ? sortedReadings[index - 1] : null;
-        const consumptionSincePrevious = previousReading 
-          ? reading.reading_value - previousReading.reading_value 
+        const consumptionSincePrevious = previousReading
+          ? Number((Number(reading.reading_value) - Number(previousReading.reading_value)).toFixed(2))
           : null;
           
         const recordedByName = recorderMap.get(reading.recorded_by) || 'Unknown';

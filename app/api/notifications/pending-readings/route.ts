@@ -123,26 +123,21 @@ export async function GET(req: NextRequest) {
     }
 
     // 5. Query occupancy change pending readings (REQ-25.1: high priority)
+    // Use valid FK joins and separate lookups (no invalid profiles!inner / electricity_meters!inner embeds)
     const { data: occupancyChangeData, error: occupancyError } = await supabaseServer
       .from('occupancy_change_events')
       .select(`
+        id,
         room_id,
+        student_id,
+        allocation_id,
         reading_deadline,
         change_type,
-        rooms!inner (
-          room_number
-        ),
-        electricity_meters!inner (
-          id,
-          meter_number
-        ),
-        profiles!inner (
-          full_name
-        )
+        change_timestamp
       `)
       .eq('hostel_id', validated.hostel_id)
       .eq('status', 'pending_reading')
-      .eq('electricity_meters.status', 'active');
+      .order('reading_deadline', { ascending: true });
 
     if (occupancyError) {
       console.error('[Pending Readings API] Failed to fetch occupancy changes:', occupancyError);
@@ -150,6 +145,56 @@ export async function GET(req: NextRequest) {
         { error: 'Failed to fetch occupancy change events', details: occupancyError.message },
         { status: 500 }
       );
+    }
+
+    const pendingEvents = occupancyChangeData || [];
+    const roomIds = Array.from(new Set(pendingEvents.map((e: any) => e.room_id).filter(Boolean)));
+    const studentIds = Array.from(new Set(pendingEvents.map((e: any) => e.student_id).filter(Boolean)));
+    const allocationIds = Array.from(new Set(pendingEvents.map((e: any) => e.allocation_id).filter(Boolean)));
+
+    const roomMap = new Map<string, string>();
+    const activeMeterMap = new Map<string, { id: string; meter_number: string }>();
+    const studentNameMap = new Map<string, string>();
+    const allocNameMap = new Map<string, string>();
+
+    if (roomIds.length > 0) {
+      const [{ data: roomsData }, { data: metersData }] = await Promise.all([
+        supabaseServer.from('rooms').select('id, room_number').in('id', roomIds),
+        supabaseServer
+          .from('electricity_meters')
+          .select('id, room_id, meter_number, status')
+          .in('room_id', roomIds)
+          .eq('status', 'active')
+      ]);
+
+      for (const r of (roomsData || [])) {
+        roomMap.set(r.id, r.room_number);
+      }
+      for (const m of (metersData || [])) {
+        activeMeterMap.set(m.room_id, { id: m.id, meter_number: m.meter_number });
+      }
+    }
+
+    if (allocationIds.length > 0) {
+      const { data: allocsData } = await supabaseServer
+        .from('room_allocations')
+        .select('id, student_name')
+        .in('id', allocationIds);
+      for (const a of (allocsData || [])) {
+        if (a.student_name) allocNameMap.set(a.id, a.student_name);
+      }
+    }
+
+    if (studentIds.length > 0) {
+      const { data: studentsData } = await supabaseServer
+        .from('students')
+        .select('id, student_name, profiles(full_name)')
+        .in('id', studentIds);
+      for (const s of (studentsData || [])) {
+        const prof = Array.isArray((s as any).profiles) ? (s as any).profiles[0] : (s as any).profiles;
+        const resolvedName = prof?.full_name || s.student_name;
+        if (resolvedName) studentNameMap.set(s.id, resolvedName);
+      }
     }
 
     // 6. Query month-end pending readings (medium priority)
@@ -167,19 +212,30 @@ export async function GET(req: NextRequest) {
     }
 
     // 7. Transform occupancy change events to PendingReadingItem format
-    const occupancyReadings: PendingReadingItem[] = (occupancyChangeData || []).map((event: any) => ({
-      room_id: event.room_id,
-      room_number: event.rooms.room_number,
-      meter_id: event.electricity_meters.id,
-      meter_number: event.electricity_meters.meter_number,
-      reason: 'occupancy_change' as const,
-      deadline: event.reading_deadline,
-      priority: 'high' as const,
-      event_details: {
-        change_type: event.change_type,
-        student_name: event.profiles.full_name
-      }
-    }));
+    const occupancyReadings: PendingReadingItem[] = pendingEvents
+      .filter((event: any) => activeMeterMap.has(event.room_id))
+      .map((event: any) => {
+        const meter = activeMeterMap.get(event.room_id)!;
+        const roomNumber = roomMap.get(event.room_id) || 'Unknown';
+        const studentName =
+          allocNameMap.get(event.allocation_id) ||
+          studentNameMap.get(event.student_id) ||
+          'Resident';
+
+        return {
+          room_id: event.room_id,
+          room_number: roomNumber,
+          meter_id: meter.id,
+          meter_number: meter.meter_number,
+          reason: 'occupancy_change' as const,
+          deadline: event.reading_deadline,
+          priority: 'high' as const,
+          event_details: {
+            change_type: event.change_type,
+            student_name: studentName
+          }
+        };
+      });
 
     // 8. Transform month-end data to PendingReadingItem format
     const monthEndReadings: PendingReadingItem[] = (monthEndData || []).map((item: any) => ({

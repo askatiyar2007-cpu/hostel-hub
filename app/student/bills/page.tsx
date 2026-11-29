@@ -155,17 +155,52 @@ export default function StudentBillsPage() {
           }
         }
 
-        // Fetch electricity charges for student to integrate into final bill
+        // Fetch electricity charges strictly scoped to the active/authoritative allocation
         const primaryStudentId = student?.id || alloc.student_id;
         const { data: electricityChargesData } = primaryStudentId
           ? await supabase
               .from('student_electricity_charges')
-              .select('id, segment_id, charge_amount_paise, billing_month')
+              .select(`
+                id,
+                segment_id,
+                room_id,
+                charge_amount_paise,
+                billing_month,
+                billing_segments (
+                  room_id,
+                  start_date,
+                  end_date,
+                  segment_occupants (
+                    student_id,
+                    allocation_id
+                  )
+                )
+              `)
               .eq('student_id', primaryStudentId)
           : { data: [] };
 
         const electricityByMonth = new Map<string, number>();
         (electricityChargesData || []).forEach((c: any) => {
+          const rawSeg = c.billing_segments;
+          const seg = Array.isArray(rawSeg) ? rawSeg[0] : rawSeg;
+          const occs = seg?.segment_occupants || [];
+
+          const matchesAllocation = occs.some((o: any) => o.allocation_id === alloc.id);
+          const hasDifferentAllocForStudent = occs.some(
+            (o: any) => o.student_id === primaryStudentId && Boolean(o.allocation_id) && o.allocation_id !== alloc.id
+          );
+
+          if (!matchesAllocation) {
+            if (hasDifferentAllocForStudent) return;
+            const segRoomId = seg?.room_id || c.room_id;
+            if (segRoomId !== alloc.room_id) return;
+            const allocStart = alloc.start_date || '';
+            const allocEnd = alloc.end_date || '9999-12-31';
+            const segStart = String(seg?.start_date || '').split('T')[0];
+            const segEnd = String(seg?.end_date || new Date().toISOString()).split('T')[0];
+            if (segStart && !(allocStart <= segEnd && allocEnd >= segStart)) return;
+          }
+
           const key = c.billing_month;
           if (key) {
             const current = electricityByMonth.get(key) || 0;

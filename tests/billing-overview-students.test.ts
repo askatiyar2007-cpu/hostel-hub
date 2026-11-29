@@ -79,13 +79,22 @@ describe('Billing Overview API — Allocated Students & Rooms (Issue A)', () => 
     const mockFees = [
       {
         id: 'fee-1',
+        allocation_id: 'alloc-1',
         student_id: 'student-1',
         room_id: 'room-1',
+        amount_due: 500,
         amount: 500,
         status: 'paid',
         due_date: '2026-11-05',
-        billing_period: '2026-10',
+        month_year: '2026-10',
       },
+    ];
+    const mockSegmentOccupants = [
+      { segment_id: 'seg-1', student_id: 'student-1', allocation_id: 'alloc-1' },
+      { segment_id: 'seg-1', student_id: 'student-2', allocation_id: 'alloc-2' },
+    ];
+    const mockPayments = [
+      { id: 'pay-1', fee_id: 'fee-1', amount: 1000, status: 'completed' },
     ];
     const mockAllocations = [
       {
@@ -182,6 +191,20 @@ describe('Billing Overview API — Allocated Students & Rooms (Issue A)', () => 
             eq: () => ({
               eq: () => Promise.resolve({ data: mockFees, error: null }),
             }),
+          }),
+        };
+      }
+      if (table === 'segment_occupants') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: mockSegmentOccupants, error: null }),
+          }),
+        };
+      }
+      if (table === 'payments') {
+        return {
+          select: () => ({
+            in: () => Promise.resolve({ data: mockPayments, error: null }),
           }),
         };
       }
