@@ -1,36 +1,84 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-export interface ResolvedStudentAllocationResult {
-  studentRecord: any | null;
-  candidateStudentIds: string[];
-  allocation: any | null;
+export interface ResolvedStudentRecord {
+  id: string;
+  profile_id?: string | null;
+  status?: string | null;
+  created_at?: string | null;
+  [key: string]: unknown;
 }
 
-/**
- * Resolves the authoritative student record and active room allocation
- * consistently across non-electricity student portal pages (Dashboard, Bills, Settings).
- * Never mutates database records or fabricates fallback rooms.
- */
-export async function resolveAuthoritativeStudentAllocation({
+export interface ResolvedHostelSummary {
+  id?: string;
+  name?: string | null;
+  city?: string | null;
+  address?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ResolvedRoomSummary {
+  id?: string;
+  room_number?: string | null;
+  rent?: number | null;
+  hostel_id?: string | null;
+  capacity?: number | null;
+  floor?: number | null;
+  hostels?: ResolvedHostelSummary | ResolvedHostelSummary[] | null;
+  [key: string]: unknown;
+}
+
+export interface ResolvedAllocationRecord {
+  id: string;
+  student_id?: string | null;
+  room_id: string;
+  hostel_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  active?: boolean | null;
+  status?: string | null;
+  booking_type?: string | null;
+  student_name?: string | null;
+  student_email?: string | null;
+  created_at?: string | null;
+  rooms?: ResolvedRoomSummary | null;
+  hostels?: ResolvedHostelSummary | null;
+  [key: string]: unknown;
+}
+
+export interface ResolvedStudentAllocationResult {
+  studentRecord: ResolvedStudentRecord | null;
+  candidateStudentIds: string[];
+  allocation: ResolvedAllocationRecord | null;
+}
+
+export interface ResolvedStudentAllocationsHistoryResult {
+  studentRecord: ResolvedStudentRecord | null;
+  candidateStudentIds: string[];
+  activeAllocation: ResolvedAllocationRecord | null;
+  allocations: ResolvedAllocationRecord[];
+}
+
+async function resolveCandidateStudentRecords({
   supabase,
   profileId,
   userId,
   email,
 }: {
-  supabase: SupabaseClient<any>;
+  supabase: SupabaseClient;
   profileId?: string | null;
   userId?: string | null;
   email?: string | null;
-}): Promise<ResolvedStudentAllocationResult> {
-  if (!profileId && !userId && !email) {
-    return { studentRecord: null, candidateStudentIds: [], allocation: null };
-  }
-
-  let primaryStudent: any | null = null;
-  const studentRows: any[] = [];
+}): Promise<{
+  primaryStudent: ResolvedStudentRecord | null;
+  studentRows: ResolvedStudentRecord[];
+  candidateIds: string[];
+  normalizedEmail?: string;
+}> {
+  let primaryStudent: ResolvedStudentRecord | null = null;
+  const studentRows: ResolvedStudentRecord[] = [];
   const seenStudentRowIds = new Set<string>();
 
-  const pushStudentRow = (row: any) => {
+  const pushStudentRow = (row: ResolvedStudentRecord) => {
     if (row?.id && !seenStudentRowIds.has(row.id)) {
       seenStudentRowIds.add(row.id);
       studentRows.push(row);
@@ -79,7 +127,33 @@ export async function resolveAuthoritativeStudentAllocation({
   addCandidateId(profileId);
   addCandidateId(userId);
 
-  let allocation: any | null = null;
+  return { primaryStudent, studentRows, candidateIds, normalizedEmail };
+}
+
+/**
+ * Resolves the authoritative student record and active room allocation
+ * consistently across non-electricity student portal pages (Dashboard, Bills, Settings).
+ * Never mutates database records or fabricates fallback rooms.
+ */
+export async function resolveAuthoritativeStudentAllocation({
+  supabase,
+  profileId,
+  userId,
+  email,
+}: {
+  supabase: SupabaseClient;
+  profileId?: string | null;
+  userId?: string | null;
+  email?: string | null;
+}): Promise<ResolvedStudentAllocationResult> {
+  if (!profileId && !userId && !email) {
+    return { studentRecord: null, candidateStudentIds: [], allocation: null };
+  }
+
+  const { primaryStudent, studentRows, candidateIds, normalizedEmail } =
+    await resolveCandidateStudentRecords({ supabase, profileId, userId, email });
+
+  let allocation: ResolvedAllocationRecord | null = null;
 
   if (candidateIds.length > 0) {
     const { data: allocList, error: allocErr } = await supabase
@@ -95,7 +169,7 @@ export async function resolveAuthoritativeStudentAllocation({
     }
 
     if (allocList && allocList.length > 0) {
-      allocation = allocList[0];
+      allocation = allocList[0] as ResolvedAllocationRecord;
     }
   }
 
@@ -126,10 +200,15 @@ export async function resolveAuthoritativeStudentAllocation({
   }
 
   // Ensure nested hostels and rooms are populated consistently
-  if (allocation.rooms && !allocation.hostels) {
-    const roomObj = Array.isArray(allocation.rooms) ? allocation.rooms[0] : allocation.rooms;
-    if (roomObj?.hostels) {
-      allocation.hostels = Array.isArray(roomObj.hostels) ? roomObj.hostels[0] : roomObj.hostels;
+  const rawAlloc = allocation as unknown as {
+    rooms?: ResolvedRoomSummary | ResolvedRoomSummary[] | null;
+    hostels?: ResolvedHostelSummary | ResolvedHostelSummary[] | null;
+  };
+  if (rawAlloc.rooms) {
+    const roomObj = Array.isArray(rawAlloc.rooms) ? (rawAlloc.rooms[0] ?? null) : rawAlloc.rooms;
+    allocation.rooms = roomObj;
+    if (roomObj?.hostels && !allocation.hostels) {
+      allocation.hostels = Array.isArray(roomObj.hostels) ? (roomObj.hostels[0] ?? null) : roomObj.hostels;
     }
   }
 
@@ -141,16 +220,19 @@ export async function resolveAuthoritativeStudentAllocation({
       .maybeSingle();
 
     if (!roomError && roomData) {
+      const typedRoom = roomData as ResolvedRoomSummary;
       allocation = {
         ...allocation,
-        rooms: roomData,
-        hostels: Array.isArray(roomData.hostels) ? roomData.hostels[0] : roomData.hostels,
+        rooms: typedRoom,
+        hostels: Array.isArray(typedRoom.hostels) ? (typedRoom.hostels[0] ?? null) : (typedRoom.hostels ?? null),
       };
     }
   }
 
   // If allocation links to a specific student record, prefer that as authoritative studentRecord
-  addCandidateId(allocation.student_id);
+  if (allocation.student_id && !candidateIds.includes(allocation.student_id)) {
+    candidateIds.push(allocation.student_id);
+  }
   const matchedStudent =
     studentRows.find((s) => s.id === allocation.student_id) ||
     primaryStudent ||
@@ -160,6 +242,96 @@ export async function resolveAuthoritativeStudentAllocation({
     studentRecord: matchedStudent,
     candidateStudentIds: candidateIds,
     allocation,
+  };
+}
+
+/**
+ * Resolves all non-ghost room allocations (both active and historical checked-out stays)
+ * for allocation-isolated electricity billing history across stays.
+ */
+export async function resolveStudentAllocationsHistory({
+  supabase,
+  profileId,
+  userId,
+  email,
+}: {
+  supabase: SupabaseClient;
+  profileId?: string | null;
+  userId?: string | null;
+  email?: string | null;
+}): Promise<ResolvedStudentAllocationsHistoryResult> {
+  if (!profileId && !userId && !email) {
+    return { studentRecord: null, candidateStudentIds: [], activeAllocation: null, allocations: [] };
+  }
+
+  const { primaryStudent, studentRows, candidateIds, normalizedEmail } =
+    await resolveCandidateStudentRecords({ supabase, profileId, userId, email });
+
+  const allocMap = new Map<string, ResolvedAllocationRecord>();
+  const addAllocRows = (rows: ResolvedAllocationRecord[] | null | undefined) => {
+    for (const row of rows || []) {
+      if (!row?.id) continue;
+      // Exclude legacy ghost allocations (active=false with end_date IS NULL)
+      if (row.active !== true && !row.end_date) continue;
+      if (!allocMap.has(row.id)) {
+        const rawRooms = (row as { rooms?: ResolvedRoomSummary | ResolvedRoomSummary[] | null }).rooms;
+        const normalizedRow: ResolvedAllocationRecord = Array.isArray(rawRooms)
+          ? { ...row, rooms: rawRooms[0] ?? null }
+          : row;
+        allocMap.set(row.id, normalizedRow);
+      }
+    }
+  };
+
+  if (candidateIds.length > 0) {
+    const { data: allocList, error: allocErr } = await supabase
+      .from('room_allocations')
+      .select('*, rooms(*, hostels(*))')
+      .in('student_id', candidateIds)
+      .order('start_date', { ascending: false });
+
+    if (allocErr) {
+      throw allocErr;
+    }
+    addAllocRows(allocList as ResolvedAllocationRecord[] | null);
+  }
+
+  if (allocMap.size === 0 && normalizedEmail) {
+    const { data: emailAllocs, error: emailAllocErr } = await supabase
+      .from('room_allocations')
+      .select('*, rooms(*, hostels(*))')
+      .ilike('student_email', normalizedEmail)
+      .order('start_date', { ascending: false });
+
+    if (emailAllocErr) {
+      throw emailAllocErr;
+    }
+    addAllocRows(emailAllocs as ResolvedAllocationRecord[] | null);
+  }
+
+  const allocations = Array.from(allocMap.values()).sort((a, b) => {
+    if (Boolean(a.active) !== Boolean(b.active)) return a.active ? -1 : 1;
+    const startCmp = String(b.start_date || '').localeCompare(String(a.start_date || ''));
+    if (startCmp !== 0) return startCmp;
+    return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+  });
+
+  const activeAllocation = allocations.find((a) => a.active === true) || null;
+  const authoritative = activeAllocation || allocations[0] || null;
+  if (authoritative?.student_id && !candidateIds.includes(authoritative.student_id)) {
+    candidateIds.push(authoritative.student_id);
+  }
+
+  const matchedStudent =
+    (authoritative?.student_id ? studentRows.find((s) => s.id === authoritative.student_id) : null) ||
+    primaryStudent ||
+    (authoritative?.student_id ? { id: authoritative.student_id, profile_id: profileId ?? null } : null);
+
+  return {
+    studentRecord: matchedStudent,
+    candidateStudentIds: candidateIds,
+    activeAllocation,
+    allocations,
   };
 }
 
@@ -199,11 +371,17 @@ export interface FeeDisplayMeta {
   badgeClass: string;
 }
 
+export interface FeeDisplayInput {
+  payment_status?: string | null;
+  status?: string | null;
+  due_date?: string | null;
+}
+
 /**
  * Computes consistent, accurate fee status labels and badge styles across Student
  * Dashboard and Student Bills without conflating Overdue and Upcoming with Pending.
  */
-export function getFeeDisplayMeta(fee: any, referenceDate: Date = new Date()): FeeDisplayMeta {
+export function getFeeDisplayMeta(fee: FeeDisplayInput | null | undefined, referenceDate: Date = new Date()): FeeDisplayMeta {
   const rawStatus = String(fee?.payment_status || fee?.status || 'pending').toLowerCase();
 
   if (rawStatus === 'cancelled') {

@@ -102,6 +102,100 @@ export interface BillingOverviewResponse {
   };
 }
 
+interface OverviewSegmentRow {
+  id: string;
+  room_id: string;
+  meter_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  consumption_units?: string | number | null;
+  total_cost_paise?: number | null;
+  segment_type?: string | null;
+  occupant_count?: number | null;
+  rate_per_unit?: string | number | null;
+  billing_month?: string | null;
+}
+
+interface OverviewSegmentOccupantRow {
+  segment_id: string;
+  student_id: string;
+  allocation_id?: string | null;
+}
+
+interface OverviewChargeRow {
+  id: string;
+  segment_id: string;
+  student_id: string;
+  room_id: string;
+  charge_amount_paise: number;
+  billing_month?: string | null;
+}
+
+interface OverviewFeeRow {
+  id: string;
+  allocation_id?: string | null;
+  student_id: string;
+  room_id?: string | null;
+  amount_due?: number | null;
+  amount?: number | null;
+  status: string;
+  due_date?: string | null;
+  month_year?: string | null;
+}
+
+interface OverviewPaymentRow {
+  id: string;
+  fee_id: string;
+  amount?: number | string | null;
+  status: string;
+}
+
+interface OverviewProfileRow {
+  full_name?: string | null;
+  email?: string | null;
+  phone_number?: string | null;
+}
+
+interface OverviewStudentRef {
+  id?: string;
+  profile_id?: string | null;
+  profiles?: OverviewProfileRow | OverviewProfileRow[] | null;
+}
+
+interface OverviewAllocationRow {
+  id: string;
+  room_id: string;
+  student_id: string;
+  student_name?: string | null;
+  student_email?: string | null;
+  student_phone?: string | null;
+  start_date: string;
+  end_date: string | null;
+  active: boolean | null;
+  status?: string | null;
+  booking_type?: string | null;
+  students?: OverviewStudentRef | OverviewStudentRef[] | null;
+}
+
+interface OptionalOverviewQuery<T> {
+  eq?: (col: string, val: string) => { is?: (col: string, val: null) => Promise<{ data: T[] | null }> };
+  in?: (col: string, vals: string[]) => Promise<{ data: T[] | null }>;
+}
+
+function extractOverviewStudentRef(
+  students: OverviewStudentRef | OverviewStudentRef[] | null | undefined
+): OverviewStudentRef | null {
+  return Array.isArray(students) ? (students[0] ?? null) : (students ?? null);
+}
+
+function extractOverviewProfile(
+  students: OverviewStudentRef | OverviewStudentRef[] | null | undefined
+): OverviewProfileRow | null {
+  const s = extractOverviewStudentRef(students);
+  if (!s?.profiles) return null;
+  return Array.isArray(s.profiles) ? (s.profiles[0] ?? null) : s.profiles;
+}
+
 /**
  * GET /api/billing/overview?hostel_id={hostelId}&billing_month={YYYY-MM}
  * 
@@ -258,17 +352,43 @@ export async function GET(req: NextRequest) {
       readingsByMeterId.set(rd.meter_id, arr);
     }
 
-    // 8. Fetch billing segments for this hostel and month
+    // 8. Fetch billing segments for this hostel and month, plus prior-month open cycles across month rollover
     const { data: segmentsData } = await supabaseServer
       .from('billing_segments')
       .select('id, room_id, meter_id, start_date, end_date, consumption_units, total_cost_paise, segment_type, occupant_count, rate_per_unit')
       .eq('hostel_id', validated.hostel_id)
       .eq('billing_month', validated.billing_month);
 
-    const segmentsByRoomId = new Map<string, typeof segmentsData>();
-    const segmentById = new Map<string, any>();
-    for (const s of (segmentsData || [])) {
+    const [reqYear, reqMonthNum] = validated.billing_month.split('-').map(Number);
+    const reqEndOfMonth = `${validated.billing_month}-${String(new Date(reqYear, reqMonthNum, 0).getDate()).padStart(2, '0')}`;
+    let rolloverOpenSegments: OverviewSegmentRow[] = [];
+    try {
+      const segTable = supabaseServer.from('billing_segments');
+      if (segTable && typeof segTable.select === 'function') {
+        const baseQ = segTable.select(
+          'id, room_id, meter_id, start_date, end_date, consumption_units, total_cost_paise, segment_type, occupant_count, rate_per_unit, billing_month'
+        ) as unknown as OptionalOverviewQuery<OverviewSegmentRow>;
+        const hostelQ = baseQ && typeof baseQ.eq === 'function' ? baseQ.eq('hostel_id', validated.hostel_id) : null;
+        if (hostelQ && typeof hostelQ.is === 'function') {
+          const { data: openSegsData } = await hostelQ.is('end_date', null);
+          rolloverOpenSegments = (openSegsData || []).filter((s) => {
+            const segStartDay = String(s.start_date || '').split('T')[0];
+            const segMonth = s.billing_month || segStartDay.substring(0, 7);
+            return (!segStartDay || segStartDay <= reqEndOfMonth) && (!segMonth || segMonth <= validated.billing_month);
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[Billing Overview API] Open segment rollover lookup fallback:', err);
+    }
+
+    const segmentsByRoomId = new Map<string, OverviewSegmentRow[]>();
+    const segmentById = new Map<string, OverviewSegmentRow>();
+    const mergedSegments: OverviewSegmentRow[] = [];
+    for (const s of [...((segmentsData || []) as OverviewSegmentRow[]), ...rolloverOpenSegments]) {
+      if (!s?.id || segmentById.has(s.id)) continue;
       segmentById.set(s.id, s);
+      mergedSegments.push(s);
       const arr = segmentsByRoomId.get(s.room_id) || [];
       arr.push(s);
       segmentsByRoomId.set(s.room_id, arr);
@@ -281,22 +401,23 @@ export async function GET(req: NextRequest) {
       .eq('hostel_id', validated.hostel_id)
       .eq('billing_month', validated.billing_month);
 
+    const typedCharges = (chargesData || []) as OverviewChargeRow[];
     const allRelevantSegmentIds = Array.from(
       new Set([
-        ...(segmentsData || []).map((s: any) => s.id),
-        ...(chargesData || []).map((c: any) => c.segment_id)
+        ...mergedSegments.map((s) => s.id),
+        ...typedCharges.map((c) => c.segment_id)
       ].filter(Boolean))
     );
 
-    // Fetch missing segment metadata if charges reference segments not already in segmentsData
+    // Fetch missing segment metadata if charges reference segments not already in mergedSegments
     const missingChargeSegIds = allRelevantSegmentIds.filter(id => !segmentById.has(id));
     if (missingChargeSegIds.length > 0) {
       try {
         const segTable = supabaseServer.from('billing_segments');
         if (segTable && typeof segTable.select === 'function') {
-          const segQ = segTable.select('id, room_id, meter_id, start_date, end_date, consumption_units, total_cost_paise, segment_type, occupant_count, rate_per_unit');
-          if (segQ && typeof (segQ as any).in === 'function') {
-            const { data: extraSegs } = await (segQ as any).in('id', missingChargeSegIds);
+          const segQ = segTable.select('id, room_id, meter_id, start_date, end_date, consumption_units, total_cost_paise, segment_type, occupant_count, rate_per_unit') as unknown as OptionalOverviewQuery<OverviewSegmentRow>;
+          if (segQ && typeof segQ.in === 'function') {
+            const { data: extraSegs } = await segQ.in('id', missingChargeSegIds);
             for (const s of (extraSegs || [])) {
               segmentById.set(s.id, s);
             }
@@ -307,19 +428,27 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Map (segment_id:student_id) -> allocation_id via segment_occupants
+    // Map (segment_id:student_id) -> allocation_id and allocation_id -> Set<segment_id> via segment_occupants
     const occupantAllocBySegAndStudent = new Map<string, string>();
+    const segmentIdsByAllocationId = new Map<string, Set<string>>();
+    const segmentHasOccupantRecords = new Set<string>();
     let hasSegmentOccupantLinks = false;
     if (allRelevantSegmentIds.length > 0) {
       try {
         const occTable = supabaseServer.from('segment_occupants');
         if (occTable && typeof occTable.select === 'function') {
-          const occQ = occTable.select('segment_id, student_id, allocation_id');
-          if (occQ && typeof (occQ as any).in === 'function') {
-            const { data: segOccData } = await (occQ as any).in('segment_id', allRelevantSegmentIds);
+          const occQ = occTable.select('segment_id, student_id, allocation_id') as unknown as OptionalOverviewQuery<OverviewSegmentOccupantRow>;
+          if (occQ && typeof occQ.in === 'function') {
+            const { data: segOccData } = await occQ.in('segment_id', allRelevantSegmentIds);
             for (const occ of (segOccData || [])) {
+              if (occ.segment_id) {
+                segmentHasOccupantRecords.add(occ.segment_id);
+              }
               if (occ.allocation_id) {
                 occupantAllocBySegAndStudent.set(`${occ.segment_id}:${occ.student_id}`, occ.allocation_id);
+                const segSet = segmentIdsByAllocationId.get(occ.allocation_id) || new Set<string>();
+                segSet.add(occ.segment_id);
+                segmentIdsByAllocationId.set(occ.allocation_id, segSet);
                 hasSegmentOccupantLinks = true;
               }
             }
@@ -330,15 +459,15 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const chargesByAllocationId = new Map<string, any[]>();
-    const unassignedChargesByStudentId = new Map<string, any[]>();
-    for (const c of (chargesData || [])) {
+    const chargesByAllocationId = new Map<string, OverviewChargeRow[]>();
+    const unassignedChargesByStudentId = new Map<string, OverviewChargeRow[]>();
+    for (const c of typedCharges) {
       const allocId = occupantAllocBySegAndStudent.get(`${c.segment_id}:${c.student_id}`);
       if (allocId) {
         const arr = chargesByAllocationId.get(allocId) || [];
         arr.push(c);
         chargesByAllocationId.set(allocId, arr);
-      } else {
+      } else if (!segmentHasOccupantRecords.has(c.segment_id)) {
         const arr = unassignedChargesByStudentId.get(c.student_id) || [];
         arr.push(c);
         unassignedChargesByStudentId.set(c.student_id, arr);
@@ -352,9 +481,9 @@ export async function GET(req: NextRequest) {
       .eq('hostel_id', validated.hostel_id)
       .eq('month_year', validated.billing_month);
 
-    const fees = feesData || [];
-    const feesByAllocationId = new Map<string, any>();
-    const legacyFeesByStudentId = new Map<string, any>();
+    const fees = (feesData || []) as OverviewFeeRow[];
+    const feesByAllocationId = new Map<string, OverviewFeeRow>();
+    const legacyFeesByStudentId = new Map<string, OverviewFeeRow>();
     for (const f of fees) {
       if (f.allocation_id) {
         feesByAllocationId.set(f.allocation_id, f);
@@ -364,15 +493,15 @@ export async function GET(req: NextRequest) {
     }
 
     // 10b. Fetch payments recorded against these fees to verify true payment coverage
-    const feeIds = fees.map((f: any) => f.id).filter(Boolean);
-    const paymentsByFeeId = new Map<string, any[]>();
+    const feeIds = fees.map((f) => f.id).filter(Boolean);
+    const paymentsByFeeId = new Map<string, OverviewPaymentRow[]>();
     if (feeIds.length > 0) {
       try {
         const paymentsTable = supabaseServer.from('payments');
         if (paymentsTable && typeof paymentsTable.select === 'function') {
-          const paymentsQ = paymentsTable.select('id, fee_id, amount, status');
-          if (paymentsQ && typeof (paymentsQ as any).in === 'function') {
-            const { data: paymentsData } = await (paymentsQ as any).in('fee_id', feeIds);
+          const paymentsQ = paymentsTable.select('id, fee_id, amount, status') as unknown as OptionalOverviewQuery<OverviewPaymentRow>;
+          if (paymentsQ && typeof paymentsQ.in === 'function') {
+            const { data: paymentsData } = await paymentsQ.in('fee_id', feeIds);
             for (const p of (paymentsData || [])) {
               if (!p.fee_id) continue;
               const arr = paymentsByFeeId.get(p.fee_id) || [];
@@ -421,10 +550,10 @@ export async function GET(req: NextRequest) {
       .or(`end_date.is.null,end_date.gte.${startOfMonth}`);
 
     // Exclude legacy invalid allocations where active=false AND end_date IS NULL
-    const allocations = (allocationsData || []).filter(
-      (a: any) => a.active === true || Boolean(a.end_date)
+    const allocations = ((allocationsData || []) as OverviewAllocationRow[]).filter(
+      (a) => a.active === true || Boolean(a.end_date)
     );
-    const activeAllocations = allocations.filter((a: any) => a.active === true);
+    const activeAllocations = allocations.filter((a) => a.active === true);
 
     // 12. Build authoritative student billing entries
     const studentsList: BillingOverviewStudent[] = [];
@@ -435,26 +564,41 @@ export async function GET(req: NextRequest) {
       const meter = meterByRoomId.get(alloc.room_id);
 
       // Resolve student display details
-      const studentProfile = (alloc.students as any)?.profiles;
+      const studentRef = extractOverviewStudentRef(alloc.students);
+      const studentProfile = extractOverviewProfile(alloc.students);
       const studentName = alloc.student_name || studentProfile?.full_name || 'Allocated Student';
       const studentEmail = alloc.student_email || studentProfile?.email || '';
 
-      // Match charges strictly by allocation_id first (via segment_occupants), then room+interval fallback ONLY if unlinked
-      const studentKeys = [alloc.student_id, (alloc.students as any)?.id].filter(Boolean);
-      let matchedCharges: any[] = chargesByAllocationId.get(alloc.id) || [];
+      // Match charges strictly by allocation_id first (via segment_occupants), never guessing across unambiguous stays
+      const studentKeys = [alloc.student_id, studentRef?.id].filter((k): k is string => Boolean(k));
+      let matchedCharges: OverviewChargeRow[] = chargesByAllocationId.get(alloc.id) || [];
 
       if (matchedCharges.length === 0 && !hasSegmentOccupantLinks) {
         const allocStart = alloc.start_date || '';
         const allocEnd = alloc.end_date || '9999-12-31';
+        const sameStudentSameRoomAllocs = allocations.filter(
+          (other) =>
+            other.id !== alloc.id &&
+            other.room_id === alloc.room_id &&
+            studentKeys.includes(other.student_id)
+        );
+
         for (const k of studentKeys) {
           const candidates = unassignedChargesByStudentId.get(k) || [];
-          const intervalMatched = candidates.filter((c: any) => {
-            if (c.room_id !== alloc.room_id) return false;
+          const intervalMatched = candidates.filter((c) => {
+            if (c.room_id !== alloc.room_id || segmentHasOccupantRecords.has(c.segment_id)) return false;
             const seg = segmentById.get(c.segment_id);
-            if (!seg) return true;
+            if (!seg) return sameStudentSameRoomAllocs.length === 0;
             const segStart = String(seg.start_date || '').split('T')[0];
             const segEnd = String(seg.end_date || new Date().toISOString()).split('T')[0];
-            return allocStart <= segEnd && allocEnd >= segStart;
+            const matchesThisAlloc = allocStart <= segEnd && allocEnd >= segStart;
+            if (!matchesThisAlloc) return false;
+            const alsoOverlapsOtherStay = sameStudentSameRoomAllocs.some((other) => {
+              const otherStart = other.start_date || '';
+              const otherEnd = other.end_date || '9999-12-31';
+              return otherStart <= segEnd && otherEnd >= segStart;
+            });
+            return !alsoOverlapsOtherStay;
           });
           if (intervalMatched.length > 0) {
             matchedCharges = intervalMatched;
@@ -463,17 +607,36 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      let matchedFee: any = feesByAllocationId.get(alloc.id) || null;
+      let matchedFee: OverviewFeeRow | null = feesByAllocationId.get(alloc.id) || null;
       if (!matchedFee) {
         for (const k of studentKeys) {
           if (legacyFeesByStudentId.has(k)) {
-            matchedFee = legacyFeesByStudentId.get(k);
+            matchedFee = legacyFeesByStudentId.get(k) ?? null;
             break;
           }
         }
       }
 
       const roomSegments = segmentsByRoomId.get(alloc.room_id) || [];
+      const allocExplicitSegIds = segmentIdsByAllocationId.get(alloc.id);
+      const allocRoomSegments = roomSegments.filter((seg) => {
+        // Checked-out allocations must NEVER inherit currently active open cycles
+        if (seg.end_date === null && !alloc.active) {
+          return false;
+        }
+        if (allocExplicitSegIds?.has(seg.id)) {
+          return true;
+        }
+        // Strictly exclude segments whose occupants are known and do not include alloc.id
+        if (segmentHasOccupantRecords.has(seg.id) || hasSegmentOccupantLinks) {
+          return false;
+        }
+        const allocStart = alloc.start_date || '';
+        const allocEnd = alloc.end_date || '9999-12-31';
+        const segStart = String(seg.start_date || '').split('T')[0];
+        const segEnd = String(seg.end_date || new Date().toISOString()).split('T')[0];
+        return !segStart || (allocStart <= segEnd && allocEnd >= segStart);
+      });
       const meterReadings = meter ? (readingsByMeterId.get(meter.id) || []) : [];
 
       let status: ElectricityBillingStatus;
@@ -495,7 +658,7 @@ export async function GET(req: NextRequest) {
           charge_amount_paise += c.charge_amount_paise || 0;
           const seg = segmentById.get(c.segment_id);
           if (seg) {
-            const segUnits = parseFloat(seg.consumption_units || 0);
+            const segUnits = parseFloat(String(seg.consumption_units || 0));
             const occupants = Math.max(1, seg.occupant_count || 1);
             consumption_units += segUnits / occupants;
           }
@@ -528,20 +691,20 @@ export async function GET(req: NextRequest) {
           status = 'payment_due';
           status_label = 'Billed (Payment Due)';
         }
-      } else if (roomSegments.length > 0) {
-        // Room segments exist for this month but no charges generated for student yet
-        const closedSegs = roomSegments.filter(s => s.end_date !== null);
-        const openSegs = roomSegments.filter(s => s.end_date === null);
-        segments_count = roomSegments.length;
+      } else if (allocRoomSegments.length > 0) {
+        // Segments strictly belonging to THIS allocation exist (closed unbilled or open active cycle)
+        const closedSegs = allocRoomSegments.filter(s => s.end_date !== null);
+        const openSegs = allocRoomSegments.filter(s => s.end_date === null);
+        segments_count = allocRoomSegments.length;
 
         if (closedSegs.length === 0 && openSegs.length > 0) {
-          // All segments for this month are open - active cycle in progress!
+          // Active cycle in progress for this allocation
           status = 'awaiting_month_end_reading';
           status_label = 'Awaiting Month-End Reading';
         } else {
           let totalRoomUnits = 0;
           for (const seg of closedSegs) {
-            const segUnits = parseFloat(seg.consumption_units || 0);
+            const segUnits = parseFloat(String(seg.consumption_units || 0));
             totalRoomUnits += segUnits;
             const occupants = Math.max(1, seg.occupant_count || 1);
             consumption_units += segUnits / occupants;
@@ -558,13 +721,19 @@ export async function GET(req: NextRequest) {
             status_label = 'Recorded (Unbilled)';
           }
         }
+      } else if (!alloc.active) {
+        // Checked-out allocation with no segments or charges for this period
+        status = 'zero_consumption';
+        status_label = 'No Charges (Checked Out)';
       } else {
-        // No closed segments for this month yet
-        // Check if allocation requires an allocation reading
+        // Active allocation with no segments for this allocation yet
+        const hasOtherOpenSegment = roomSegments.some(
+          (s) => s.end_date === null && !allocExplicitSegIds?.has(s.id)
+        );
         const allocStart = new Date(alloc.start_date).getTime();
         const latestReadingTime = meterReadings.length > 0 ? new Date(meterReadings[0].reading_timestamp).getTime() : 0;
 
-        if (allocStart > latestReadingTime) {
+        if (hasOtherOpenSegment || allocStart > latestReadingTime) {
           status = 'awaiting_allocation_reading';
           status_label = 'Awaiting Allocation Reading';
         } else {
@@ -607,7 +776,7 @@ export async function GET(req: NextRequest) {
 
     const occupantsByRoomId = new Map<string, Array<{ student_id: string; student_name: string; student_email?: string | null }>>();
     for (const alloc of activeAllocations) {
-      const studentProfile = (alloc.students as any)?.profiles;
+      const studentProfile = extractOverviewProfile(alloc.students);
       const studentName = alloc.student_name || studentProfile?.full_name || 'Allocated Student';
       const studentEmail = alloc.student_email || studentProfile?.email || null;
       const arr = occupantsByRoomId.get(alloc.room_id) || [];
@@ -627,7 +796,7 @@ export async function GET(req: NextRequest) {
       const roomSegments = segmentsByRoomId.get(room.id) || [];
       const meterReadings = meter ? (readingsByMeterId.get(meter.id) || []) : [];
       const roomOccupants = occupantsByRoomId.get(room.id) || [];
-      const roomAllocations = activeAllocations.filter((a: any) => a.room_id === room.id);
+      const roomAllocations = activeAllocations.filter((a) => a.room_id === room.id);
 
       const closedRoomSegments = roomSegments.filter(s => s.end_date !== null);
       const openRoomSegments = roomSegments.filter(s => s.end_date === null);
@@ -638,7 +807,7 @@ export async function GET(req: NextRequest) {
       let empty_room_consumption = 0;
 
       for (const seg of closedRoomSegments) {
-        const consumption = parseFloat(seg.consumption_units || 0);
+        const consumption = parseFloat(String(seg.consumption_units || 0));
         total_consumption += consumption;
 
         if (seg.segment_type === 'occupied') {
@@ -736,7 +905,7 @@ export async function GET(req: NextRequest) {
       }
 
       const studentChargesPaise = chargesByRoomId.get(room.id) || 0;
-      const hasEntireRoom = roomAllocations.some((a: any) => a.booking_type === 'entire_room');
+      const hasEntireRoom = roomAllocations.some((a) => a.booking_type === 'entire_room');
       const effectiveOccupancy = hasEntireRoom
         ? Math.max(roomAllocations.length, room.capacity || room.occupancy || 1)
         : (allocationsData !== null ? roomAllocations.length : (room.occupancy ?? 0));
@@ -809,7 +978,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(response, { status: 200 });
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     if (error instanceof z.ZodError) {
       console.log('[Billing Overview API] Validation error:', error.errors);
       return NextResponse.json(
@@ -826,7 +995,7 @@ export async function GET(req: NextRequest) {
 
     console.error('[Billing Overview API] Unexpected error:', error);
     return NextResponse.json(
-      { error: error.message || 'Internal server error' },
+      { error: error instanceof Error ? error.message : 'Internal server error' },
       { status: 500 }
     );
   }

@@ -11,6 +11,8 @@ const StudentChargesQuerySchema = z.object({
 
 interface StudentChargeDetail {
   segment_id: string;
+  allocation_id: string;
+  billing_month: string;
   room_number: string;
   start_date: string;
   end_date: string;
@@ -23,6 +25,17 @@ interface StudentChargeDetail {
   occupant_count: number;
   charge_amount_paise: number;
   charge_amount_rupees: number;
+}
+
+export interface StudentAllocationSummary {
+  allocation_id: string;
+  room_id: string;
+  room_number: string;
+  hostel_id: string;
+  start_date: string;
+  end_date: string | null;
+  active: boolean;
+  status: string;
 }
 
 export interface ActiveCycleDetail {
@@ -40,6 +53,12 @@ export interface ActiveCycleDetail {
 interface StudentChargesResponse {
   student_id: string;
   allocation_id?: string | null;
+  allocation_active?: boolean | null;
+  allocation_start?: string | null;
+  allocation_end?: string | null;
+  allocations?: StudentAllocationSummary[];
+  multiple_allocations_in_month?: boolean;
+  attribution_warning?: string | null;
   student_name: string;
   billing_month: string;
   charges: StudentChargeDetail[];
@@ -52,6 +71,115 @@ interface StudentChargesResponse {
   fee_due_date?: string | null;
   cycle_status?: string;
   active_cycle?: ActiveCycleDetail | null;
+}
+
+interface RawHostelOwnerRow {
+  owner_id?: string | null;
+}
+
+interface RawOwnerCheckRow {
+  id?: string;
+  hostel_id?: string | null;
+  hostels?: RawHostelOwnerRow | RawHostelOwnerRow[] | null;
+}
+
+interface RawStudentProfileRow {
+  profiles?: { full_name?: string | null } | { full_name?: string | null }[] | null;
+}
+
+interface RawRoomSummaryRow {
+  id?: string;
+  room_number?: string | null;
+  hostel_id?: string | null;
+}
+
+interface RawStudentAllocationRow {
+  id: string;
+  room_id: string;
+  hostel_id: string;
+  start_date: string;
+  end_date: string | null;
+  active: boolean | null;
+  status?: string | null;
+  created_at?: string | null;
+  rooms?: RawRoomSummaryRow | RawRoomSummaryRow[] | null;
+}
+
+interface OptionalAllocationOrderQuery {
+  order?: (col: string, opts: { ascending: boolean }) => Promise<{ data: RawStudentAllocationRow[] | null }>;
+}
+
+interface RawSegmentOccupantRef {
+  student_id: string;
+  allocation_id?: string | null;
+  student_name?: string | null;
+}
+
+interface RawChargeSegmentRow {
+  id: string;
+  start_date: string;
+  end_date: string | null;
+  consumption_units: string | number;
+  rate_per_unit: string | number;
+  occupant_count: number;
+  room_id: string;
+  hostel_id?: string;
+  billing_month?: string | null;
+  start_reading_id?: string | null;
+  end_reading_id?: string | null;
+  rooms: { room_number: string } | { room_number: string }[] | null;
+  segment_occupants?: RawSegmentOccupantRef[] | null;
+}
+
+interface RawStudentChargeRow {
+  segment_id: string;
+  charge_amount_paise: number;
+  billing_month?: string | null;
+  billing_segments: RawChargeSegmentRow | RawChargeSegmentRow[] | null;
+}
+
+interface RawStudentFeeRecord {
+  id: string;
+  status: string | null;
+  amount_due?: number | null;
+  amount?: number | null;
+  due_date?: string | null;
+  allocation_id?: string | null;
+  month_year?: string | null;
+}
+
+interface RawFeePaymentRow {
+  id: string;
+  amount?: number | string | null;
+  status: string | null;
+}
+
+interface RawOpenSegmentRow {
+  id: string;
+  start_date: string;
+  rate_per_unit?: string | number | null;
+  occupant_count?: number | null;
+  start_reading_id?: string | null;
+  billing_month?: string | null;
+  start_reading?: { reading_value?: string | number | null } | { reading_value?: string | number | null }[] | null;
+  segment_occupants?: RawSegmentOccupantRef[] | null;
+}
+
+interface RawActiveRoomAllocRow {
+  id: string;
+  student_id: string;
+  student_name?: string | null;
+  start_date?: string | null;
+}
+
+function extractOwnerId(hostels: RawHostelOwnerRow | RawHostelOwnerRow[] | null | undefined): string | null {
+  const h = Array.isArray(hostels) ? hostels[0] : hostels;
+  return h?.owner_id ?? null;
+}
+
+function extractStudentFullName(profileRow: RawStudentProfileRow | null | undefined): string {
+  const p = Array.isArray(profileRow?.profiles) ? profileRow?.profiles[0] : profileRow?.profiles;
+  return p?.full_name || 'Unknown';
 }
 
 /**
@@ -165,7 +293,11 @@ export async function GET(req: NextRequest) {
     }
 
     // 5. If owner, verify they own the hostel via room_allocations AND student_electricity_charges (REQ-19.1)
-    if (profile.role === 'owner' || profile.role === 'hostel_owner') {
+    const isOwnerCaller = profile.role === 'owner' || profile.role === 'hostel_owner';
+    const allocOwnerByAllocId = new Map<string, string>();
+    const hostelOwnerByHostelId = new Map<string, string>();
+
+    if (isOwnerCaller) {
       const { data: ownerAllocs, error: allocOwnerError } = await supabaseServer
         .from('room_allocations')
         .select('id, hostel_id, hostels!inner(owner_id)')
@@ -186,13 +318,14 @@ export async function GET(req: NextRequest) {
         );
       }
 
+      const typedOwnerAllocs = (ownerAllocs || []) as RawOwnerCheckRow[];
+      const typedOwnershipCheck = (ownershipCheck || []) as RawOwnerCheckRow[];
+
       if (validated.allocation_id && ownerAllocs) {
-        const requestedAlloc = ownerAllocs.find((a: any) => a.id === validated.allocation_id);
+        const requestedAlloc = typedOwnerAllocs.find((a) => a.id === validated.allocation_id);
         if (requestedAlloc) {
-          const reqHostelOwner = Array.isArray((requestedAlloc as any).hostels)
-            ? (requestedAlloc as any).hostels[0]?.owner_id
-            : (requestedAlloc as any).hostels?.owner_id;
-          if (reqHostelOwner !== user.id) {
+          const reqHostelOwner = extractOwnerId(requestedAlloc.hostels);
+          if (!reqHostelOwner || reqHostelOwner !== user.id) {
             return NextResponse.json(
               { error: 'Forbidden: You can only view charges for allocations in your hostels' },
               { status: 403 }
@@ -202,17 +335,24 @@ export async function GET(req: NextRequest) {
       }
 
       const allOwnerIds = new Set<string>();
-      for (const a of (ownerAllocs || [])) {
-        const h = Array.isArray((a as any).hostels) ? (a as any).hostels[0] : (a as any).hostels;
-        if (h?.owner_id) allOwnerIds.add(h.owner_id);
+      for (const a of typedOwnerAllocs) {
+        const ownerId = extractOwnerId(a.hostels);
+        if (ownerId) {
+          allOwnerIds.add(ownerId);
+          if (a.id) allocOwnerByAllocId.set(a.id, ownerId);
+          if (a.hostel_id) hostelOwnerByHostelId.set(a.hostel_id, ownerId);
+        }
       }
-      for (const c of (ownershipCheck || [])) {
-        const h = Array.isArray((c as any).hostels) ? (c as any).hostels[0] : (c as any).hostels;
-        if (h?.owner_id) allOwnerIds.add(h.owner_id);
+      for (const c of typedOwnershipCheck) {
+        const ownerId = extractOwnerId(c.hostels);
+        if (ownerId) {
+          allOwnerIds.add(ownerId);
+          if (c.hostel_id) hostelOwnerByHostelId.set(c.hostel_id, ownerId);
+        }
       }
 
-      if (allOwnerIds.size > 0 && !allOwnerIds.has(user.id)) {
-        console.log('[Student Charges API] Authorization failed - owner viewing charges from different hostel');
+      if (!allOwnerIds.has(user.id)) {
+        console.log('[Student Charges API] Authorization failed - owner viewing charges for non-owned student/hostel');
         return NextResponse.json(
           { error: 'Forbidden: You can only view charges for students in your hostels' },
           { status: 403 }
@@ -237,12 +377,18 @@ export async function GET(req: NextRequest) {
     }
 
     // Extract full_name from the nested profiles object
-    const studentName = (studentProfile as any)?.profiles?.full_name || 'Unknown';
+    const studentName = extractStudentFullName(studentProfile as RawStudentProfileRow | null);
 
-    // 6.1 Resolve target allocation for the student (Allocation Isolation - REQ-17)
-    let targetAllocation: any = null;
-    if (validated.allocation_id) {
-      const { data: alloc } = await supabaseServer
+    // 6.1 Fetch student's non-ghost allocations and resolve exact target allocation (REQ-17)
+    const [bYear, bMonthNum] = (validated.billing_month || currentMonth).split('-').map(Number);
+    const startOfMonthStr = `${validated.billing_month || currentMonth}-01`;
+    const lastDayOfMonthVal = new Date(bYear, bMonthNum, 0).getDate();
+    const endOfMonthStr = `${validated.billing_month || currentMonth}-${String(lastDayOfMonthVal).padStart(2, '0')}`;
+
+    let studentAllocationsRaw: RawStudentAllocationRow[] = [];
+    let fullAllocListSupported = false;
+    try {
+      const allocListQ = supabaseServer
         .from('room_allocations')
         .select(`
           id,
@@ -251,55 +397,72 @@ export async function GET(req: NextRequest) {
           start_date,
           end_date,
           active,
+          status,
+          created_at,
           rooms (
             id,
             room_number,
             hostel_id
           )
         `)
-        .eq('id', validated.allocation_id)
-        .eq('student_id', validated.student_id)
-        .maybeSingle();
-
-      if (!alloc) {
-        return NextResponse.json(
-          { error: 'Allocation not found for student' },
-          { status: 404 }
-        );
+        .eq('student_id', validated.student_id) as unknown as OptionalAllocationOrderQuery | null;
+      if (allocListQ && typeof allocListQ.order === 'function') {
+        fullAllocListSupported = true;
+        const { data: allAllocs } = await allocListQ.order('start_date', { ascending: false });
+        studentAllocationsRaw = (allAllocs || []).filter((a) => a.active === true || Boolean(a.end_date));
       }
-      targetAllocation = alloc;
+    } catch (err) {
+      console.warn('[Student Charges API] Full allocations lookup fallback:', err);
     }
 
-    if (!targetAllocation) {
-      const { data: activeAlloc } = await supabaseServer
-        .from('room_allocations')
-        .select(`
-          id,
-          room_id,
-          hostel_id,
-          start_date,
-          end_date,
-          active,
-          rooms (
+    const overlappingMonthAllocs = studentAllocationsRaw.filter((a) => {
+      const start = a.start_date || '';
+      const end = a.end_date || '9999-12-31';
+      return (!start || start <= endOfMonthStr) && end >= startOfMonthStr;
+    });
+
+    let targetAllocation: RawStudentAllocationRow | null = null;
+    if (validated.allocation_id) {
+      const matchedFromList = studentAllocationsRaw.find((a) => a.id === validated.allocation_id);
+      if (matchedFromList) {
+        targetAllocation = matchedFromList;
+      } else {
+        const { data: alloc } = await supabaseServer
+          .from('room_allocations')
+          .select(`
             id,
-            room_number,
-            hostel_id
-          )
-        `)
-        .eq('student_id', validated.student_id)
-        .eq('active', true)
-        .order('start_date', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      targetAllocation = activeAlloc;
-    }
+            room_id,
+            hostel_id,
+            start_date,
+            end_date,
+            active,
+            status,
+            rooms (
+              id,
+              room_number,
+              hostel_id
+            )
+          `)
+          .eq('id', validated.allocation_id)
+          .eq('student_id', validated.student_id)
+          .maybeSingle();
 
-    if (!targetAllocation) {
-      const [bYear, bMonthNum] = (validated.billing_month || currentMonth).split('-').map(Number);
-      const startOfMonthStr = `${validated.billing_month || currentMonth}-01`;
-      const lastDayOfMonthVal = new Date(bYear, bMonthNum, 0).getDate();
-      const endOfMonthStr = `${validated.billing_month || currentMonth}-${String(lastDayOfMonthVal).padStart(2, '0')}`;
-
+        if (!alloc) {
+          return NextResponse.json(
+            { error: 'Allocation not found for student' },
+            { status: 404 }
+          );
+        }
+        targetAllocation = alloc as RawStudentAllocationRow;
+      }
+    } else if (fullAllocListSupported) {
+      // Strictly resolve by requested billing_month overlap FIRST (never override an older month with a newer active stay)
+      targetAllocation =
+        overlappingMonthAllocs.find((a) => a.active === true) ||
+        overlappingMonthAllocs[0] ||
+        null;
+    } else {
+      // Fallback for mocked Supabase test chains: query month-overlapping allocations before active-only
       const { data: monthAllocs } = await supabaseServer
         .from('room_allocations')
         .select(`
@@ -320,9 +483,121 @@ export async function GET(req: NextRequest) {
         .or(`end_date.is.null,end_date.gte.${startOfMonthStr}`)
         .order('start_date', { ascending: false });
 
-      // Exclude legacy ghost allocations (active=false AND end_date IS NULL)
-      targetAllocation = (monthAllocs || []).find((a: any) => a.active === true || Boolean(a.end_date)) || null;
+      const validMonthAllocs = ((monthAllocs || []) as RawStudentAllocationRow[]).filter(
+        (a) => a.active === true || Boolean(a.end_date)
+      );
+      targetAllocation =
+        validMonthAllocs.find((a) => a.active === true) ||
+        validMonthAllocs[0] ||
+        null;
+
+      if (!targetAllocation) {
+        const { data: activeAlloc } = await supabaseServer
+          .from('room_allocations')
+          .select(`
+            id,
+            room_id,
+            hostel_id,
+            start_date,
+            end_date,
+            active,
+            rooms (
+              id,
+              room_number,
+              hostel_id
+            )
+          `)
+          .eq('student_id', validated.student_id)
+          .eq('active', true)
+          .order('start_date', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (activeAlloc) {
+          const typedActive = activeAlloc as RawStudentAllocationRow;
+          const activeStart = typedActive.start_date || '';
+          const activeEnd = typedActive.end_date || '9999-12-31';
+          if ((!activeStart || activeStart <= endOfMonthStr) && activeEnd >= startOfMonthStr) {
+            targetAllocation = typedActive;
+          }
+        }
+      }
     }
+
+    // 6.2 Independently verify resolved targetAllocation's hostel ownership for owner callers (supplied OR inferred)
+    if (isOwnerCaller && targetAllocation) {
+      const knownAllocOwner = allocOwnerByAllocId.get(targetAllocation.id);
+      if (knownAllocOwner && knownAllocOwner !== user.id) {
+        return NextResponse.json(
+          { error: 'Forbidden: You can only view charges for allocations in your hostels' },
+          { status: 403 }
+        );
+      }
+
+      let targetHostelOwner = targetAllocation.hostel_id
+        ? hostelOwnerByHostelId.get(targetAllocation.hostel_id)
+        : undefined;
+
+      if (!targetHostelOwner && targetAllocation.hostel_id) {
+        const { data: targetHostel, error: targetHostelError } = await supabaseServer
+          .from('hostels')
+          .select('id, owner_id')
+          .eq('id', targetAllocation.hostel_id)
+          .maybeSingle();
+
+        if (targetHostelError) {
+          console.error('[Student Charges API] Target hostel ownership check failed:', targetHostelError);
+          return NextResponse.json(
+            { error: 'Failed to verify hostel ownership' },
+            { status: 500 }
+          );
+        }
+
+        const fetchedOwnerId = (targetHostel as { owner_id?: string | null } | null)?.owner_id ?? null;
+        if (fetchedOwnerId) {
+          hostelOwnerByHostelId.set(targetAllocation.hostel_id, fetchedOwnerId);
+          targetHostelOwner = fetchedOwnerId;
+        }
+      }
+
+      if (!targetHostelOwner || targetHostelOwner !== user.id) {
+        console.log('[Student Charges API] Authorization failed - resolved allocation belongs to another owner or lacks ownership');
+        return NextResponse.json(
+          { error: 'Forbidden: You can only view charges for allocations in your hostels' },
+          { status: 403 }
+        );
+      }
+    }
+
+    // Scope returned allocation metadata and disambiguation counts to owner-owned hostels (prevent cross-hostel leak)
+    const ownerVisibleAllocations = isOwnerCaller
+      ? studentAllocationsRaw.filter((a) => {
+          const allocOwner = allocOwnerByAllocId.get(a.id);
+          if (allocOwner) return allocOwner === user.id;
+          return a.hostel_id ? hostelOwnerByHostelId.get(a.hostel_id) === user.id : false;
+        })
+      : studentAllocationsRaw;
+
+    const ownerVisibleOverlapping = ownerVisibleAllocations.filter((a) => {
+      const start = a.start_date || '';
+      const end = a.end_date || '9999-12-31';
+      return (!start || start <= endOfMonthStr) && end >= startOfMonthStr;
+    });
+    const scopedMultipleAllocationsInMonth = !validated.allocation_id && ownerVisibleOverlapping.length > 1;
+
+    const allocationsSummary: StudentAllocationSummary[] = ownerVisibleAllocations.map((a) => {
+      const roomObj = Array.isArray(a.rooms) ? a.rooms[0] : a.rooms;
+      return {
+        allocation_id: a.id,
+        room_id: a.room_id,
+        room_number: roomObj?.room_number || 'Unknown',
+        hostel_id: a.hostel_id,
+        start_date: a.start_date,
+        end_date: a.end_date || null,
+        active: Boolean(a.active),
+        status: a.status || (a.active ? 'active' : 'checked_out')
+      };
+    });
 
     // 7. Query student charges with segment details (Design Section 6.4.1)
     const { data: chargesData, error: chargesError } = await supabaseServer
@@ -330,6 +605,7 @@ export async function GET(req: NextRequest) {
       .select(`
         segment_id,
         charge_amount_paise,
+        billing_month,
         billing_segments!inner(
           id,
           start_date,
@@ -339,6 +615,7 @@ export async function GET(req: NextRequest) {
           occupant_count,
           room_id,
           hostel_id,
+          billing_month,
           start_reading_id,
           end_reading_id,
           rooms!inner(room_number),
@@ -360,27 +637,29 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // Filter charges strictly to target allocation to prevent historical breakdown leakage
-    const filteredChargesData = (chargesData || []).filter((chargeRaw: any) => {
+    // Filter charges strictly to target allocation to prevent cross-allocation leakage
+    let attributionWarning: string | null = null;
+    const filteredChargesData = ((chargesData || []) as RawStudentChargeRow[]).filter((chargeRaw) => {
       if (!targetAllocation) return false;
       const rawSegment = chargeRaw.billing_segments;
       const segment = Array.isArray(rawSegment) ? rawSegment[0] : rawSegment;
       if (!segment) return false;
 
       const occupants = segment.segment_occupants || [];
-      if (occupants.some((o: any) => o.allocation_id === targetAllocation.id)) {
+      if (occupants.some((o) => o.allocation_id === targetAllocation.id)) {
         return true;
       }
 
-      // If segment_occupants explicitly carries another allocation_id for this student, exclude strictly
-      const hasOtherAllocForStudent = occupants.some(
-        (o: any) => o.student_id === validated.student_id && Boolean(o.allocation_id) && o.allocation_id !== targetAllocation.id
-      );
-      if (hasOtherAllocForStudent) {
+      // If segment_occupants carries allocation_id entries, reject unless targetAllocation.id matched above
+      const hasAnyAllocationLinks = occupants.some((o) => Boolean(o.allocation_id));
+      if (hasAnyAllocationLinks) {
         return false;
       }
 
-      // Legacy fallback only when allocation_id is absent on segment_occupants
+      // Legacy path only when allocation_id is absent on segment_occupants AND room+date overlap is unambiguous
+      if (segment.hostel_id && targetAllocation.hostel_id && segment.hostel_id !== targetAllocation.hostel_id) {
+        return false;
+      }
       const segRoomId = segment.room_id;
       if (segRoomId !== targetAllocation.room_id) {
         return false;
@@ -390,14 +669,31 @@ export async function GET(req: NextRequest) {
       const allocEnd = targetAllocation.end_date || '9999-12-31';
       const segStart = (segment.start_date || '').split('T')[0];
       const segEnd = (segment.end_date || new Date().toISOString()).split('T')[0];
+      const overlapsTarget = allocStart <= segEnd && allocEnd >= segStart;
+      if (!overlapsTarget) {
+        return false;
+      }
 
-      return allocStart <= segEnd && allocEnd >= segStart;
+      // Fail safely on ambiguous same-day stays without segment_occupants.allocation_id
+      const ambiguousOtherStay = studentAllocationsRaw.some((other) => {
+        if (other.id === targetAllocation.id || other.room_id !== targetAllocation.room_id) return false;
+        const otherStart = other.start_date || '';
+        const otherEnd = other.end_date || '9999-12-31';
+        return otherStart <= segEnd && otherEnd >= segStart;
+      });
+      if (ambiguousOtherStay) {
+        attributionWarning =
+          'Segment occupant attribution missing for overlapping same-room stays; omitted unattributed charge instead of guessing.';
+        return false;
+      }
+
+      return true;
     });
 
     // 8. Fetch meter readings for previous and current reading values
     const readingIds = new Set<string>();
     for (const item of filteredChargesData) {
-      const seg = (item as any)?.billing_segments;
+      const seg = item.billing_segments;
       const segment = Array.isArray(seg) ? seg[0] : seg;
       if (segment?.start_reading_id) readingIds.add(segment.start_reading_id);
       if (segment?.end_reading_id) readingIds.add(segment.end_reading_id);
@@ -418,7 +714,7 @@ export async function GET(req: NextRequest) {
     }
 
     // 9. Fetch monthly fee record if billed using verified schema columns (allocation_id, month_year, amount_due)
-    let feeRecord: any = null;
+    let feeRecord: RawStudentFeeRecord | null = null;
     if (targetAllocation) {
       const { data: fee } = await supabaseServer
         .from('student_fees')
@@ -426,47 +722,13 @@ export async function GET(req: NextRequest) {
         .eq('allocation_id', targetAllocation.id)
         .eq('month_year', validated.billing_month)
         .maybeSingle();
-      feeRecord = fee;
+      feeRecord = (fee as RawStudentFeeRecord | null) ?? null;
     }
 
     // 10. Transform database response to API response format
     const charges: StudentChargeDetail[] = [];
     
-    for (const chargeRaw of filteredChargesData) {
-      const charge = chargeRaw as unknown as {
-        segment_id: string;
-        charge_amount_paise: number;
-        billing_segments: {
-          start_date: string;
-          end_date: string | null;
-          consumption_units: string | number;
-          rate_per_unit: string | number;
-          occupant_count: number;
-          room_id: string;
-          start_reading_id?: string | null;
-          end_reading_id?: string | null;
-          rooms: {
-            room_number: string;
-          } | {
-            room_number: string;
-          }[] | null;
-        } | {
-          start_date: string;
-          end_date: string | null;
-          consumption_units: string | number;
-          rate_per_unit: string | number;
-          occupant_count: number;
-          room_id: string;
-          start_reading_id?: string | null;
-          end_reading_id?: string | null;
-          rooms: {
-            room_number: string;
-          } | {
-            room_number: string;
-          }[] | null;
-        }[] | null;
-      };
-      
+    for (const charge of filteredChargesData) {
       const rawSegment = charge.billing_segments;
       const segment = Array.isArray(rawSegment) ? rawSegment[0] : rawSegment;
       if (!segment) continue;
@@ -483,6 +745,8 @@ export async function GET(req: NextRequest) {
       
       charges.push({
         segment_id: charge.segment_id,
+        allocation_id: targetAllocation?.id || '',
+        billing_month: segment.billing_month || charge.billing_month || validated.billing_month,
         room_number: room.room_number,
         start_date: segment.start_date,
         end_date: segment.end_date || '',
@@ -514,12 +778,13 @@ export async function GET(req: NextRequest) {
             .select('id, amount, status')
             .eq('fee_id', feeRecord.id);
 
-          const completedPaid = (feePayments || [])
-            .filter((p: any) => p.status === 'completed')
-            .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
-          const pendingPaid = (feePayments || [])
-            .filter((p: any) => p.status === 'pending_verification')
-            .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+          const typedFeePayments = (feePayments || []) as RawFeePaymentRow[];
+          const completedPaid = typedFeePayments
+            .filter((p) => p.status === 'completed')
+            .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+          const pendingPaid = typedFeePayments
+            .filter((p) => p.status === 'pending_verification')
+            .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
           const rentAmount = Number(feeRecord.amount_due ?? feeRecord.amount ?? 0);
           const totalDueRupees = rentAmount + totalRupees;
@@ -539,132 +804,175 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // 12. Check room allocation, meter, and active open billing cycle for this student
+    // 12. Check room allocation, meter, and active open billing cycle strictly scoped to target allocation
     const allocationData = targetAllocation;
 
     let activeCycleInfo: ActiveCycleDetail | null = null;
     let cycleStatus: string = charges.length > 0 ? (resolvedFeeStatus || 'payment_due') : (allocationData ? 'awaiting_reading' : 'no_allocation');
 
     if (allocationData) {
-      const room = allocationData.rooms as any;
+      const room = Array.isArray(allocationData.rooms) ? allocationData.rooms[0] : allocationData.rooms;
       const roomId = allocationData.room_id;
 
-      const { data: meterData } = await supabaseServer
-        .from('electricity_meters')
-        .select('id, meter_number, status')
-        .eq('room_id', roomId)
-        .eq('status', 'active')
-        .maybeSingle();
-
-      if (!meterData) {
-        if (charges.length === 0) {
-          cycleStatus = 'unmetered';
-          activeCycleInfo = {
-            status: 'unmetered',
-            room_number: room?.room_number || 'Unknown',
-            message: 'Room has no active sub-meter configured.'
-          };
-        }
+      // Checked-out allocations must NEVER inherit the room's ongoing active cycle
+      if (!allocationData.active) {
+        cycleStatus = charges.length > 0 ? (resolvedFeeStatus || 'payment_due') : 'checked_out';
+        activeCycleInfo = null;
       } else {
-        // Check for open segment for this room
-        const { data: openSegmentData } = await supabaseServer
-          .from('billing_segments')
-          .select(`
-            id,
-            start_date,
-            rate_per_unit,
-            occupant_count,
-            start_reading_id,
-            billing_month,
-            start_reading:meter_readings!billing_segments_start_reading_id_fkey (
-              reading_value
-            ),
-            segment_occupants (
-              student_id,
-              allocation_id,
-              student_name
-            )
-          `)
+        const { data: meterData } = await supabaseServer
+          .from('electricity_meters')
+          .select('id, meter_number, status')
           .eq('room_id', roomId)
-          .is('end_date', null)
-          .order('start_date', { ascending: false })
-          .limit(1)
+          .eq('status', 'active')
           .maybeSingle();
 
-        const { data: latestRateData } = await supabaseServer
-          .from('electricity_rate_history')
-          .select('rate_per_unit')
-          .eq('hostel_id', allocationData.hostel_id)
-          .order('effective_from', { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-        const configuredRate = latestRateData?.rate_per_unit != null ? Number(latestRateData.rate_per_unit) : null;
-
-        if (openSegmentData) {
+        if (!meterData) {
           if (charges.length === 0) {
-            cycleStatus = 'awaiting_month_end_reading';
+            cycleStatus = 'unmetered';
+            activeCycleInfo = {
+              status: 'unmetered',
+              room_number: room?.room_number || 'Unknown',
+              message: 'Room has no active sub-meter configured.'
+            };
           }
-          const startReadingRaw = Array.isArray((openSegmentData as any).start_reading) 
-            ? (openSegmentData as any).start_reading[0] 
-            : (openSegmentData as any).start_reading;
-          const startReadingVal = startReadingRaw?.reading_value;
-          activeCycleInfo = {
-            status: 'awaiting_month_end_reading',
-            room_number: room?.room_number || 'Unknown',
-            meter_number: meterData.meter_number,
-            start_date: openSegmentData.start_date,
-            start_reading_value: startReadingVal !== undefined ? Number(startReadingVal) : null,
-            rate_per_unit: openSegmentData.rate_per_unit != null ? Number(openSegmentData.rate_per_unit) : configuredRate,
-            occupant_count: openSegmentData.occupant_count ?? (openSegmentData.segment_occupants?.length || 0),
-            occupants: (openSegmentData.segment_occupants || []).map((o: any) => ({
-              student_id: o.student_id,
-              allocation_id: o.allocation_id,
-              student_name: o.student_name
-            }))
-          };
-        } else if (charges.length === 0) {
-          // Check if meter has any readings
-          const { data: latestReading } = await supabaseServer
-            .from('meter_readings')
-            .select('id, reading_value, reading_timestamp, reason')
-            .eq('meter_id', meterData.id)
-            .order('reading_timestamp', { ascending: false })
+        } else {
+          // Check for open segment for this room
+          const { data: openSegmentData } = await supabaseServer
+            .from('billing_segments')
+            .select(`
+              id,
+              start_date,
+              rate_per_unit,
+              occupant_count,
+              start_reading_id,
+              billing_month,
+              start_reading:meter_readings!billing_segments_start_reading_id_fkey (
+                reading_value
+              ),
+              segment_occupants (
+                student_id,
+                allocation_id,
+                student_name
+              )
+            `)
+            .eq('room_id', roomId)
+            .is('end_date', null)
+            .order('start_date', { ascending: false })
             .limit(1)
             .maybeSingle();
 
-          if (!latestReading) {
-            cycleStatus = 'awaiting_initial_reading';
-            activeCycleInfo = {
-              status: 'awaiting_initial_reading',
-              room_number: room?.room_number || 'Unknown',
-              meter_number: meterData.meter_number,
-              message: 'Room sub-meter requires an initial baseline reading.'
-            };
-          } else {
-            const { data: activeRoomAllocs } = await supabaseServer
-              .from('room_allocations')
-              .select('id, student_id, student_name, start_date')
-              .eq('room_id', roomId)
-              .eq('active', true);
+          const { data: latestRateData } = await supabaseServer
+            .from('electricity_rate_history')
+            .select('rate_per_unit')
+            .eq('hostel_id', allocationData.hostel_id)
+            .order('effective_from', { ascending: false })
+            .limit(1)
+            .maybeSingle();
 
-            const activeOccList = (activeRoomAllocs || []).map((a: any) => ({
-              student_id: a.student_id,
-              allocation_id: a.id,
-              student_name: a.student_name || 'Resident'
-            }));
+          const configuredRate = latestRateData?.rate_per_unit != null ? Number(latestRateData.rate_per_unit) : null;
 
-            cycleStatus = 'awaiting_month_end_reading';
-            activeCycleInfo = {
-              status: 'awaiting_month_end_reading',
-              room_number: room?.room_number || 'Unknown',
-              meter_number: meterData.meter_number,
-              start_date: latestReading.reading_timestamp,
-              start_reading_value: Number(latestReading.reading_value),
-              rate_per_unit: configuredRate,
-              occupant_count: activeOccList.length,
-              occupants: activeOccList
-            };
+          if (openSegmentData) {
+            const typedOpenSeg = openSegmentData as RawOpenSegmentRow;
+            const openSegStartDay = String(typedOpenSeg.start_date || '').split('T')[0];
+            const openSegMonth = typedOpenSeg.billing_month || openSegStartDay.substring(0, 7);
+            const openOccs = typedOpenSeg.segment_occupants || [];
+            const openHasAllocLinks = openOccs.some((o) => Boolean(o.allocation_id));
+            const isTargetInOpenSeg = openHasAllocLinks
+              ? openOccs.some((o) => o.allocation_id === allocationData.id)
+              : (!allocationData.start_date || !openSegStartDay || allocationData.start_date <= openSegStartDay);
+
+            if (!openSegMonth || openSegMonth <= validated.billing_month) {
+              if (!isTargetInOpenSeg) {
+                // Open segment belongs to previous occupants; never expose their reading/occupants to this allocation
+                if (charges.length === 0) {
+                  cycleStatus = 'awaiting_allocation_reading';
+                  activeCycleInfo = {
+                    status: 'awaiting_allocation_reading',
+                    room_number: room?.room_number || 'Unknown',
+                    meter_number: meterData.meter_number,
+                    rate_per_unit: configuredRate,
+                    message: 'Awaiting occupancy-change reading before billing starts for your current stay.'
+                  };
+                }
+              } else {
+                if (charges.length === 0) {
+                  cycleStatus = 'awaiting_month_end_reading';
+                }
+                const startReadingRaw = Array.isArray(typedOpenSeg.start_reading)
+                  ? typedOpenSeg.start_reading[0]
+                  : typedOpenSeg.start_reading;
+                const startReadingVal = startReadingRaw?.reading_value;
+                activeCycleInfo = {
+                  status: 'awaiting_month_end_reading',
+                  room_number: room?.room_number || 'Unknown',
+                  meter_number: meterData.meter_number,
+                  start_date: typedOpenSeg.start_date,
+                  start_reading_value: startReadingVal !== undefined && startReadingVal !== null ? Number(startReadingVal) : null,
+                  rate_per_unit: typedOpenSeg.rate_per_unit != null ? Number(typedOpenSeg.rate_per_unit) : configuredRate,
+                  occupant_count: typedOpenSeg.occupant_count ?? openOccs.length,
+                  occupants: openOccs.map((o) => ({
+                    student_id: o.student_id,
+                    allocation_id: o.allocation_id ?? undefined,
+                    student_name: o.student_name || 'Resident'
+                  }))
+                };
+              }
+            }
+          } else if (charges.length === 0) {
+            // Check if meter has any readings
+            const { data: latestReading } = await supabaseServer
+              .from('meter_readings')
+              .select('id, reading_value, reading_timestamp, reason')
+              .eq('meter_id', meterData.id)
+              .order('reading_timestamp', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+
+            if (!latestReading) {
+              cycleStatus = 'awaiting_initial_reading';
+              activeCycleInfo = {
+                status: 'awaiting_initial_reading',
+                room_number: room?.room_number || 'Unknown',
+                meter_number: meterData.meter_number,
+                message: 'Room sub-meter requires an initial baseline reading.'
+              };
+            } else {
+              const latestReadingDay = String(latestReading.reading_timestamp || '').split('T')[0];
+              if (allocationData.start_date && latestReadingDay && latestReadingDay < allocationData.start_date) {
+                cycleStatus = 'awaiting_allocation_reading';
+                activeCycleInfo = {
+                  status: 'awaiting_allocation_reading',
+                  room_number: room?.room_number || 'Unknown',
+                  meter_number: meterData.meter_number,
+                  rate_per_unit: configuredRate,
+                  message: 'Awaiting allocation baseline reading before electricity tracking starts.'
+                };
+              } else {
+                const { data: activeRoomAllocs } = await supabaseServer
+                  .from('room_allocations')
+                  .select('id, student_id, student_name, start_date')
+                  .eq('room_id', roomId)
+                  .eq('active', true);
+
+                const activeOccList = ((activeRoomAllocs || []) as RawActiveRoomAllocRow[]).map((a) => ({
+                  student_id: a.student_id,
+                  allocation_id: a.id,
+                  student_name: a.student_name || 'Resident'
+                }));
+
+                cycleStatus = 'awaiting_month_end_reading';
+                activeCycleInfo = {
+                  status: 'awaiting_month_end_reading',
+                  room_number: room?.room_number || 'Unknown',
+                  meter_number: meterData.meter_number,
+                  start_date: latestReading.reading_timestamp,
+                  start_reading_value: Number(latestReading.reading_value),
+                  rate_per_unit: configuredRate,
+                  occupant_count: activeOccList.length,
+                  occupants: activeOccList
+                };
+              }
+            }
           }
         }
       }
@@ -680,6 +988,12 @@ export async function GET(req: NextRequest) {
     const response: StudentChargesResponse = {
       student_id: validated.student_id,
       allocation_id: targetAllocation?.id || null,
+      allocation_active: targetAllocation ? Boolean(targetAllocation.active) : null,
+      allocation_start: targetAllocation?.start_date || null,
+      allocation_end: targetAllocation?.end_date || null,
+      allocations: allocationsSummary,
+      multiple_allocations_in_month: scopedMultipleAllocationsInMonth,
+      attribution_warning: attributionWarning,
       student_name: studentName,
       billing_month: validated.billing_month || currentMonth,
       charges,

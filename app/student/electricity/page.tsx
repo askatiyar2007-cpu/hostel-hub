@@ -13,10 +13,12 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import Link from 'next/link';
-import { resolveAuthoritativeStudentAllocation } from '@/lib/utils/student-allocation';
+import { resolveStudentAllocationsHistory } from '@/lib/utils/student-allocation';
 
 interface ChargeData {
   segment_id: string;
+  allocation_id?: string;
+  billing_month?: string;
   room_number: string;
   start_date: string;
   end_date: string;
@@ -29,6 +31,16 @@ interface ChargeData {
   occupant_count: number;
   charge_amount_paise: number;
   charge_amount_rupees: number;
+}
+
+interface AllocationOption {
+  allocation_id: string;
+  room_id: string;
+  room_number: string;
+  start_date: string;
+  end_date: string | null;
+  active: boolean;
+  status: string;
 }
 
 interface ActiveCycleData {
@@ -46,6 +58,12 @@ interface ActiveCycleData {
 interface ApiResponse {
   student_id: string;
   allocation_id?: string | null;
+  allocation_active?: boolean | null;
+  allocation_start?: string | null;
+  allocation_end?: string | null;
+  allocations?: AllocationOption[];
+  multiple_allocations_in_month?: boolean;
+  attribution_warning?: string | null;
   student_name: string;
   billing_month: string;
   charges: ChargeData[];
@@ -68,18 +86,20 @@ export default function StudentElectricityPage() {
   const [feeDueDate, setFeeDueDate] = useState<string | null>(null);
   const [cycleStatus, setCycleStatus] = useState<string | null>(null);
   const [activeCycle, setActiveCycle] = useState<ActiveCycleData | null>(null);
+  const [attributionWarning, setAttributionWarning] = useState<string | null>(null);
   const [month, setMonth] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [studentId, setStudentId] = useState<string | null>(null);
   const [allocationId, setAllocationId] = useState<string | null>(null);
+  const [allocations, setAllocations] = useState<AllocationOption[]>([]);
   const [resolvedRoomNumber, setResolvedRoomNumber] = useState<string | null>(null);
 
-  // Available last 6 months list
+  // Rolling 12-month display window (UI display filter only)
   const availableMonths = useMemo(() => {
     const list: string[] = [];
     const now = new Date();
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 12; i++) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
       list.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
     }
@@ -93,7 +113,7 @@ export default function StudentElectricityPage() {
     }
   }, [availableMonths, month]);
   
-  // Resolve authoritative student id and allocation id from profile/user
+  // Resolve authoritative student id and non-ghost allocations (preferring active stay)
   const fetchStudentIdentity = useCallback(async () => {
     if (!profile?.id && !user?.id && !profile?.email && !user?.email) {
       setLoading(false);
@@ -101,17 +121,40 @@ export default function StudentElectricityPage() {
     }
 
     try {
-      const resolved = await resolveAuthoritativeStudentAllocation({
+      const resolved = await resolveStudentAllocationsHistory({
         supabase,
         profileId: profile?.id,
         userId: user?.id,
         email: profile?.email || user?.email,
       });
 
-      const resolvedStudentId = resolved.studentRecord?.id || resolved.allocation?.student_id || null;
+      const mappedAllocs: AllocationOption[] = (resolved.allocations || []).map((a) => ({
+        allocation_id: a.id,
+        room_id: a.room_id,
+        room_number: (Array.isArray(a.rooms) ? a.rooms[0]?.room_number : a.rooms?.room_number) || 'Unknown',
+        start_date: a.start_date || '',
+        end_date: a.end_date || null,
+        active: Boolean(a.active),
+        status: a.status || (a.active ? 'active' : 'checked_out'),
+      }));
+
+      const defaultAlloc = resolved.activeAllocation || resolved.allocations[0] || null;
+      const resolvedStudentId = resolved.studentRecord?.id || defaultAlloc?.student_id || null;
+      setAllocations(mappedAllocs);
       setStudentId(resolvedStudentId);
-      setAllocationId(resolved.allocation?.id || null);
-      setResolvedRoomNumber((resolved.allocation?.rooms as any)?.room_number || null);
+      setAllocationId(defaultAlloc?.id || null);
+      setResolvedRoomNumber(
+        (Array.isArray(defaultAlloc?.rooms) ? defaultAlloc?.rooms[0]?.room_number : defaultAlloc?.rooms?.room_number) || null
+      );
+
+      // For checked-out students with no active stay, jump initial period to their stay's end month if within 12-month window
+      if (!resolved.activeAllocation && defaultAlloc?.end_date && availableMonths.length > 0) {
+        const endMonth = String(defaultAlloc.end_date).substring(0, 7);
+        if (availableMonths.includes(endMonth)) {
+          setMonth(endMonth);
+        }
+      }
+
       if (!resolvedStudentId) {
         setCycleStatus('no_allocation');
         setLoading(false);
@@ -120,13 +163,13 @@ export default function StudentElectricityPage() {
       console.error('Error fetching student record:', err);
       setLoading(false);
     }
-  }, [profile?.id, user?.id, profile?.email, user?.email]);
+  }, [profile?.id, user?.id, profile?.email, user?.email, availableMonths]);
 
   useEffect(() => {
     fetchStudentIdentity();
   }, [fetchStudentIdentity]);
 
-  // Fetch electricity charges scoped to exact allocation when available
+  // Fetch electricity charges scoped strictly to exact allocation_id when available
   const fetchCharges = useCallback(async (sId: string, bMonth: string, allocId?: string | null) => {
     setLoading(true);
     setError(null);
@@ -148,6 +191,22 @@ export default function StudentElectricityPage() {
       setFeeDueDate(data.fee_due_date ?? null);
       setCycleStatus(data.cycle_status ?? null);
       setActiveCycle(data.active_cycle ?? null);
+      setAttributionWarning(data.attribution_warning ?? null);
+
+      if (Array.isArray(data.allocations) && data.allocations.length > 0) {
+        setAllocations((prev) => {
+          const byId = new Map<string, AllocationOption>();
+          for (const item of data.allocations || []) {
+            byId.set(item.allocation_id, item);
+          }
+          for (const item of prev) {
+            if (!byId.has(item.allocation_id)) {
+              byId.set(item.allocation_id, item);
+            }
+          }
+          return Array.from(byId.values());
+        });
+      }
     } catch (err: unknown) {
       console.error('Error fetching charges:', err);
       setError('Unable to load electricity data for the selected month.');
@@ -178,7 +237,33 @@ export default function StudentElectricityPage() {
     return new Date(dateStr).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
   };
 
-  const isOpenCycle = cycleStatus === 'awaiting_month_end_reading' || (!charges.length && activeCycle?.status === 'awaiting_month_end_reading');
+  const selectedAllocation = useMemo(
+    () => allocations.find((a) => a.allocation_id === allocationId) || null,
+    [allocations, allocationId]
+  );
+
+  const handleAllocationChange = (nextAllocId: string) => {
+    setAllocationId(nextAllocId);
+    const chosen = allocations.find((a) => a.allocation_id === nextAllocId);
+    if (chosen) {
+      setResolvedRoomNumber(chosen.room_number !== 'Unknown' ? chosen.room_number : null);
+      if (!chosen.active && chosen.end_date) {
+        const endMonth = String(chosen.end_date).substring(0, 7);
+        if (availableMonths.includes(endMonth)) {
+          setMonth(endMonth);
+        }
+      } else if (chosen.active && availableMonths.length > 0) {
+        setMonth(availableMonths[0]);
+      }
+    }
+  };
+
+  const isSelectedStayCheckedOut = selectedAllocation ? !selectedAllocation.active : cycleStatus === 'checked_out';
+  const isAwaitingAllocationReading = cycleStatus === 'awaiting_allocation_reading';
+  const isOpenCycle =
+    !isSelectedStayCheckedOut &&
+    !isAwaitingAllocationReading &&
+    (cycleStatus === 'awaiting_month_end_reading' || (!charges.length && activeCycle?.status === 'awaiting_month_end_reading'));
   const isZeroMeasured = cycleStatus === 'zero_consumption';
   const isUnmetered = cycleStatus === 'unmetered';
   const isUnallocated = cycleStatus === 'no_allocation';
@@ -187,13 +272,14 @@ export default function StudentElectricityPage() {
     (activeCycle?.room_number && activeCycle.room_number !== 'Unknown' && activeCycle.room_number !== 'Unassigned'
       ? activeCycle.room_number
       : null) ||
+    (selectedAllocation?.room_number && selectedAllocation.room_number !== 'Unknown' ? selectedAllocation.room_number : null) ||
     resolvedRoomNumber;
   const meterNumber = activeCycle?.meter_number || null;
   const tariffRate = activeCycle?.rate_per_unit ?? charges[0]?.rate_per_unit ?? null;
 
   return (
     <div className="max-w-4xl mx-auto space-y-4">
-      {/* Header & Month Selector */}
+      {/* Header & Allocation / Month Selectors */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1 border-b border-slate-100 dark:border-[#1a3d52]">
         <div>
           <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -201,28 +287,56 @@ export default function StudentElectricityPage() {
             Electricity &amp; Sub-Meter
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-            Personal electricity consumption and billing records
+            Personal electricity consumption and allocation-isolated billing records
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <label htmlFor="month-select" className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider">
-            Period:
-          </label>
-          <select
-            id="month-select"
-            value={month}
-            onChange={(e) => setMonth(e.target.value)}
-            className="px-2.5 py-1 text-xs font-semibold bg-white dark:bg-[#122b3b] border border-slate-200 dark:border-[#1a3d52] rounded-lg shadow-2xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500"
-          >
-            {availableMonths.map((m) => (
-              <option key={m} value={m}>
-                {formatMonth(m)}
-              </option>
-            ))}
-          </select>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {allocations.length > 1 && (
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="allocation-select" className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider">
+                Stay:
+              </label>
+              <select
+                id="allocation-select"
+                value={allocationId || ''}
+                onChange={(e) => handleAllocationChange(e.target.value)}
+                className="px-2.5 py-1 text-xs font-semibold bg-white dark:bg-[#122b3b] border border-slate-200 dark:border-[#1a3d52] rounded-lg shadow-2xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500 max-w-[230px]"
+              >
+                {allocations.map((alloc) => (
+                  <option key={alloc.allocation_id} value={alloc.allocation_id}>
+                    Room {alloc.room_number} • {alloc.active ? 'Current Stay' : `Ended ${formatDate(alloc.end_date || alloc.start_date)}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="month-select" className="text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider">
+              Period:
+            </label>
+            <select
+              id="month-select"
+              value={month}
+              onChange={(e) => setMonth(e.target.value)}
+              className="px-2.5 py-1 text-xs font-semibold bg-white dark:bg-[#122b3b] border border-slate-200 dark:border-[#1a3d52] rounded-lg shadow-2xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500"
+            >
+              {availableMonths.map((m) => (
+                <option key={m} value={m}>
+                  {formatMonth(m)}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
+
+      {attributionWarning && (
+        <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 text-xs text-amber-900">
+          {attributionWarning}
+        </div>
+      )}
 
       {error ? (
         <Card className="border-rose-200 bg-rose-50/40">
@@ -234,7 +348,7 @@ export default function StudentElectricityPage() {
               <Button 
                 variant="outline" 
                 size="sm"
-                onClick={() => studentId && month && fetchCharges(studentId, month)}
+                onClick={() => studentId && month && fetchCharges(studentId, month, allocationId)}
                 className="mt-3 text-xs border-rose-200 text-rose-800"
               >
                 Retry
@@ -277,6 +391,10 @@ export default function StudentElectricityPage() {
                   <Badge className="bg-amber-50 text-amber-800 border-amber-300 text-[11px] font-semibold py-0 px-2 h-5">
                     Cycle in Progress
                   </Badge>
+                ) : isAwaitingAllocationReading ? (
+                  <Badge className="bg-amber-50 text-amber-800 border-amber-300 text-[11px] font-semibold py-0 px-2 h-5">
+                    Allocation Reading Required
+                  </Badge>
                 ) : isZeroMeasured ? (
                   <Badge variant="outline" className="bg-slate-50 text-slate-700 border-slate-300 text-[11px] font-semibold py-0 px-2 h-5">
                     Zero Consumption
@@ -292,6 +410,10 @@ export default function StudentElectricityPage() {
                 ) : charges.length > 0 ? (
                   <Badge className="bg-amber-50 text-amber-700 border-amber-200 text-[11px] font-semibold py-0 px-2 h-5">
                     Payment Due
+                  </Badge>
+                ) : isSelectedStayCheckedOut ? (
+                  <Badge variant="outline" className="text-slate-600 border-slate-300 text-[11px] font-medium py-0 px-2 h-5">
+                    Past Stay
                   </Badge>
                 ) : isUnmetered ? (
                   <Badge variant="outline" className="text-slate-500 border-slate-200 text-[11px] font-normal py-0 px-2 h-5">
@@ -309,6 +431,7 @@ export default function StudentElectricityPage() {
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
                 {formatMonth(month)}
+                {selectedAllocation && !selectedAllocation.active ? ' • Checked Out Stay' : ''}
               </p>
             </div>
 
@@ -429,6 +552,10 @@ export default function StudentElectricityPage() {
                     <p className="text-slate-500 dark:text-slate-400">
                       No finalized closed intervals for {formatMonth(month)} yet. Final charges will appear here once the closing reading is verified.
                     </p>
+                  ) : isAwaitingAllocationReading ? (
+                    <p className="text-slate-500 dark:text-slate-400">
+                      Awaiting allocation baseline reading before electricity usage is tracked for your current stay. Prior room charges are kept separate.
+                    </p>
                   ) : isZeroMeasured ? (
                     <div className="space-y-1">
                       <p className="font-semibold text-slate-800 dark:text-slate-200">Zero Measured Consumption</p>
@@ -474,6 +601,10 @@ export default function StudentElectricityPage() {
                             {feeStatus === 'paid' ? (
                               <Badge className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-semibold py-0 px-2 h-5">
                                 Paid
+                              </Badge>
+                            ) : feeStatus === 'pending_verification' ? (
+                              <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-[10px] font-semibold py-0 px-2 h-5">
+                                Pending Verification
                               </Badge>
                             ) : (
                               <Badge className="bg-amber-50 text-amber-700 border-amber-200 text-[10px] font-semibold py-0 px-2 h-5">

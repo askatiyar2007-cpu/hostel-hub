@@ -566,15 +566,20 @@ export function ActiveResidentDashboard({
     },
   });
 
-  // 5. Fetch current month electricity charges
+  // 5. Fetch current month electricity charges strictly scoped to active allocation_id
   const { data: electricitySnapshot } = useQuery({
-    queryKey: ["student-electricity-snapshot", studentId],
-    enabled: !!studentId,
+    queryKey: ["student-electricity-snapshot", studentId, allocation?.id ?? null],
+    enabled: !!studentId && !!allocation?.id,
     queryFn: async () => {
       const now = new Date();
       const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
       try {
-        const res = await fetch(`/api/billing/student-charges?student_id=${studentId}&billing_month=${monthStr}`);
+        const params = new URLSearchParams({
+          student_id: studentId,
+          billing_month: monthStr,
+          allocation_id: allocation.id,
+        });
+        const res = await fetch(`/api/billing/student-charges?${params.toString()}`);
         if (!res.ok) return { total_rupees: 0, consumption_units: 0, charges: [] };
         const data = await res.json();
         const charges = data.charges || [];
