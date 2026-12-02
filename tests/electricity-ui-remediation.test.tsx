@@ -579,7 +579,7 @@ describe('StayKosh Electricity UI & Responsive Remediation Tests', () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('allocation_id=alloc-2'));
-    expect(screen.getByText('No Finalized Charges for This Allocation')).toBeInTheDocument();
+    expect(screen.getByText('No finalized charges for this allocation yet.')).toBeInTheDocument();
     unmount();
 
     // Now address prior Allocation 1 directly
@@ -735,5 +735,421 @@ describe('StayKosh Electricity UI & Responsive Remediation Tests', () => {
     );
     await new Promise(r => setTimeout(r, 50));
     expect(fetchCalls.some(u => u.includes('/api/billing/student-charges'))).toBe(false);
+  });
+
+  it('separates Gotiyaa allocation 0d1c814c breakdown from Room 101 8 Sept/Oct segments, 12 readings, and other occupants while preserving full owner Room 101 history', async () => {
+    const allocGotiya = '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33';
+    const allocAbhi = '3959b91c-dfa8-4dd8-ad29-70c029308bbe';
+    const allocSeptMate = '4e2a6caf-493e-4df2-8dd6-523283e14e05';
+
+    const makeRoom101Reading = (idx: number, value: number, timestamp: string, reason: string, notes: string | null = null) => ({
+      id: `r-101-${idx}`,
+      meter_id: 'm-101',
+      value,
+      timestamp,
+      reason,
+      notes,
+    });
+
+    const room101Readings12 = [
+      makeRoom101Reading(12, 2927.96, '2026-11-16T18:51:14.731Z', 'occupancy_change', null),
+      makeRoom101Reading(11, 2500.67, '2026-10-16T09:54:57.436Z', 'month_end', null),
+      makeRoom101Reading(10, 2400.11, '2026-10-15T20:34:44.101Z', 'month_end', null),
+      makeRoom101Reading(9, 2347.89, '2026-10-15T18:34:57.387Z', 'month_end', 'Unlinked October check'),
+      makeRoom101Reading(8, 1250.89, '2026-09-05T13:50:39.922Z', 'month_end', null),
+      makeRoom101Reading(7, 1129.67, '2026-09-05T13:41:09.337Z', 'occupancy_change', null),
+      makeRoom101Reading(6, 1098.89, '2026-09-04T19:12:01.039Z', 'occupancy_change', null),
+      makeRoom101Reading(5, 1058.0, '2026-09-03T18:20:15.802Z', 'month_end', null),
+      makeRoom101Reading(4, 1000.75, '2026-09-03T18:17:55.080Z', 'occupancy_change', null),
+      makeRoom101Reading(3, 978.67, '2026-09-03T18:14:12.342Z', 'manual_check', null),
+      makeRoom101Reading(2, 848.2, '2026-09-02T19:09:44.734Z', 'manual_check', 'second reading'),
+      makeRoom101Reading(1, 398.69, '2026-09-02T19:08:33.754Z', 'initial', 'first reading'),
+    ];
+
+    const room101Segments9 = [
+      {
+        id: '65f90926-7853-4818-96a3-242885091ed6',
+        start_date: '2026-11-16T18:51:14.731Z',
+        end_date: null,
+        billing_month: '2026-11',
+        start_reading_id: 'r-101-12',
+        end_reading_id: null,
+        meter_id: 'm-101',
+        start_reading_value: 2927.96,
+        start_reading_timestamp: '2026-11-16T18:51:14.731Z',
+        start_reading_reason: 'occupancy_change',
+        end_reading_value: null,
+        end_reading_timestamp: null,
+        end_reading_reason: null,
+        consumption_units: null,
+        rate_per_unit: 9.5,
+        total_cost_paise: null,
+        occupant_count: 2,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Abhimanyu Singh', student_email: 'abhimanyu.singh3430@gmail.com' },
+          { student_id: 'stu-gotiya', allocation_id: allocGotiya, student_name: 'gotiya', student_email: 'gotiyaa2510@gmail.com' },
+        ],
+      },
+      {
+        id: '53ccdb71-3705-42c7-95fd-99942fa814b2',
+        start_date: '2026-10-16T09:54:57.436Z',
+        end_date: '2026-11-16T18:51:14.731Z',
+        billing_month: '2026-10',
+        start_reading_id: 'r-101-11',
+        end_reading_id: 'r-101-12',
+        meter_id: 'm-101',
+        start_reading_value: 2500.67,
+        start_reading_timestamp: '2026-10-16T09:54:57.436Z',
+        start_reading_reason: 'month_end',
+        end_reading_value: 2927.96,
+        end_reading_timestamp: '2026-11-16T18:51:14.731Z',
+        end_reading_reason: 'occupancy_change',
+        consumption_units: 427.29,
+        rate_per_unit: 9.5,
+        total_cost_paise: 405926,
+        occupant_count: 1,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 405926, fee_status: 'paid' },
+        ],
+      },
+      {
+        id: '24bb4de6-f112-4ea6-9d7b-b1d644db4249',
+        start_date: '2026-10-15T20:34:44.101Z',
+        end_date: '2026-10-16T09:54:57.436Z',
+        billing_month: '2026-10',
+        start_reading_id: 'r-101-10',
+        end_reading_id: 'r-101-11',
+        meter_id: 'm-101',
+        start_reading_value: 2400.11,
+        start_reading_timestamp: '2026-10-15T20:34:44.101Z',
+        start_reading_reason: 'month_end',
+        end_reading_value: 2500.67,
+        end_reading_timestamp: '2026-10-16T09:54:57.436Z',
+        end_reading_reason: 'month_end',
+        consumption_units: 100.56,
+        rate_per_unit: 9.5,
+        total_cost_paise: 95532,
+        occupant_count: 1,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 95532, fee_status: 'paid' },
+        ],
+      },
+      {
+        id: '6b0fdf8f-090a-4c8a-a722-5136db496bee',
+        start_date: '2026-09-05T13:50:39.922Z',
+        end_date: '2026-10-15T20:34:44.101Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-8',
+        end_reading_id: 'r-101-10',
+        meter_id: 'm-101',
+        start_reading_value: 1250.89,
+        start_reading_timestamp: '2026-09-05T13:50:39.922Z',
+        start_reading_reason: 'month_end',
+        end_reading_value: 2400.11,
+        end_reading_timestamp: '2026-10-15T20:34:44.101Z',
+        end_reading_reason: 'month_end',
+        consumption_units: 1149.22,
+        rate_per_unit: 10.4,
+        total_cost_paise: 1195189,
+        occupant_count: 2,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 597595, fee_status: 'paid' },
+          { student_id: 'stu-shubham', allocation_id: 'f1e47ea3-00b2-444e-b108-1910111adb0a', student_name: 'shubham singh', student_email: 'shubham.katiyar0378@gmail.com', charge_amount_paise: 597594, fee_status: 'billed' },
+        ],
+      },
+      {
+        id: '5186cf87-90e5-4144-93a9-51f90e6347c3',
+        start_date: '2026-09-05T13:41:09.337Z',
+        end_date: '2026-09-05T13:50:39.922Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-7',
+        end_reading_id: 'r-101-8',
+        meter_id: 'm-101',
+        start_reading_value: 1129.67,
+        start_reading_timestamp: '2026-09-05T13:41:09.337Z',
+        start_reading_reason: 'occupancy_change',
+        end_reading_value: 1250.89,
+        end_reading_timestamp: '2026-09-05T13:50:39.922Z',
+        end_reading_reason: 'month_end',
+        consumption_units: 121.22,
+        rate_per_unit: 10.4,
+        total_cost_paise: 126069,
+        occupant_count: 2,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 63035, fee_status: 'paid' },
+          { student_id: 'stu-shubham', allocation_id: 'f1e47ea3-00b2-444e-b108-1910111adb0a', student_name: 'shubham singh', student_email: 'shubham.katiyar0378@gmail.com', charge_amount_paise: 63034, fee_status: 'billed' },
+        ],
+      },
+      {
+        id: '8473e9d4-99b0-489e-bdfa-e78858731389',
+        start_date: '2026-09-04T19:12:01.039Z',
+        end_date: '2026-09-05T13:41:09.337Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-6',
+        end_reading_id: 'r-101-7',
+        meter_id: 'm-101',
+        start_reading_value: 1098.89,
+        start_reading_timestamp: '2026-09-04T19:12:01.039Z',
+        start_reading_reason: 'occupancy_change',
+        end_reading_value: 1129.67,
+        end_reading_timestamp: '2026-09-05T13:41:09.337Z',
+        end_reading_reason: 'occupancy_change',
+        consumption_units: 30.78,
+        rate_per_unit: 10.4,
+        total_cost_paise: 32011,
+        occupant_count: 1,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 32011, fee_status: 'paid' },
+        ],
+      },
+      {
+        id: 'be4cab05-5f87-47f7-89c4-c5a5ba8895a3',
+        start_date: '2026-09-03T18:20:15.802Z',
+        end_date: '2026-09-04T19:12:01.039Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-5',
+        end_reading_id: 'r-101-6',
+        meter_id: 'm-101',
+        start_reading_value: 1058.0,
+        start_reading_timestamp: '2026-09-03T18:20:15.802Z',
+        start_reading_reason: 'month_end',
+        end_reading_value: 1098.89,
+        end_reading_timestamp: '2026-09-04T19:12:01.039Z',
+        end_reading_reason: 'occupancy_change',
+        consumption_units: 40.89,
+        rate_per_unit: 10.4,
+        total_cost_paise: 42526,
+        occupant_count: 2,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 21263, fee_status: 'paid' },
+          { student_id: 'stu-shubham', allocation_id: allocSeptMate, student_name: 'Abhimanyu Singh katiyar', student_email: 'shubham.katiyar0378@gmail.com', charge_amount_paise: 21263, fee_status: 'billed' },
+        ],
+      },
+      {
+        id: '236903c1-54ed-44cf-bc41-8424b5dc2188',
+        start_date: '2026-09-03T18:17:55.080Z',
+        end_date: '2026-09-03T18:20:15.802Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-4',
+        end_reading_id: 'r-101-5',
+        meter_id: 'm-101',
+        start_reading_value: 1000.75,
+        start_reading_timestamp: '2026-09-03T18:17:55.080Z',
+        start_reading_reason: 'occupancy_change',
+        end_reading_value: 1058.0,
+        end_reading_timestamp: '2026-09-03T18:20:15.802Z',
+        end_reading_reason: 'month_end',
+        consumption_units: 57.25,
+        rate_per_unit: 10.4,
+        total_cost_paise: 59540,
+        occupant_count: 2,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 29770, fee_status: 'paid' },
+          { student_id: 'stu-shubham', allocation_id: allocSeptMate, student_name: 'Abhimanyu Singh katiyar', student_email: 'shubham.katiyar0378@gmail.com', charge_amount_paise: 29770, fee_status: 'billed' },
+        ],
+      },
+      {
+        id: '7d9ba67c-60e4-414e-9092-93a000fd0a11',
+        start_date: '2026-09-03T18:14:12.342Z',
+        end_date: '2026-09-03T18:17:55.080Z',
+        billing_month: '2026-09',
+        start_reading_id: 'r-101-3',
+        end_reading_id: 'r-101-4',
+        meter_id: 'm-101',
+        start_reading_value: 978.67,
+        start_reading_timestamp: '2026-09-03T18:14:12.342Z',
+        start_reading_reason: 'manual_check',
+        end_reading_value: 1000.75,
+        end_reading_timestamp: '2026-09-03T18:17:55.080Z',
+        end_reading_reason: 'occupancy_change',
+        consumption_units: 22.08,
+        rate_per_unit: 10.4,
+        total_cost_paise: 22962,
+        occupant_count: 1,
+        segment_type: 'occupied',
+        occupants: [
+          { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', charge_amount_paise: 22962, fee_status: 'paid' },
+        ],
+      },
+    ];
+
+    const allocMap = new Map([
+      [allocGotiya, { allocation_id: allocGotiya, student_id: 'stu-gotiya', student_name: 'gotiya', student_email: 'gotiyaa2510@gmail.com', room_id: 'room-101', start_date: '2026-11-16', end_date: null, active: true, status: 'active' }],
+      [allocSeptMate, { allocation_id: allocSeptMate, student_id: 'stu-shubham', student_name: 'Abhimanyu Singh katiyar', student_email: 'shubham.katiyar0378@gmail.com', room_id: 'room-101', start_date: '2026-09-03', end_date: '2026-09-04', active: false, status: 'checked_out' }],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const parsed = new URL(url, 'http://localhost:3000');
+        const reqAlloc = parsed.searchParams.get('allocation_id');
+        return {
+          ok: true,
+          json: async () => ({
+            room_id: 'room-101',
+            room_number: '101',
+            hostel_name: 'blue sky',
+            billing_month: '2026-12',
+            requested_allocation_id: reqAlloc,
+            selected_allocation: reqAlloc ? (allocMap.get(reqAlloc) ?? null) : null,
+            allocations_history: Array.from(allocMap.values()),
+            meter_id: 'm-101',
+            meter_number: '101',
+            status: 'awaiting_month_end_reading',
+            status_label: 'Awaiting Month-End Reading',
+            tariff_rate_rupees: 9.5,
+            current_occupants: [
+              { student_id: 'stu-abhi', allocation_id: allocAbhi, student_name: 'Gotiya', student_email: 'abhimanyu.singh3430@gmail.com', start_date: '2026-08-11' },
+              { student_id: 'stu-gotiya', allocation_id: allocGotiya, student_name: 'gotiya', student_email: 'gotiyaa2510@gmail.com', start_date: '2026-11-16' },
+            ],
+            segments: room101Segments9,
+            all_readings: room101Readings12,
+            student_charges: [],
+            total_consumption: 0,
+            total_cost_paise: 0,
+            closed_segments_count: 0,
+            open_segments_count: 1,
+            is_cycle_in_progress: true,
+          }),
+        } as unknown as Response;
+      })
+    );
+
+    const { default: RoomBillingDetailsPage } = await import('@/app/owner/electricity/billing/room-details/page');
+
+    // 1. Gotiya's student allocation breakdown shows ONLY allocation 0d1c814c + 2927.96 kWh active baseline + empty finalized message
+    mockSearchParams = new URLSearchParams(`room_id=room-101&month=2026-12&allocation_id=${allocGotiya}`);
+    const { unmount } = render(<RoomBillingDetailsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Student Allocation Breakdown — gotiya/i)).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('No finalized charges for this allocation yet.')).toBeInTheDocument();
+    expect(screen.getByText('2927.96 kWh')).toBeInTheDocument();
+    expect(screen.getByText(/16 Nov 2026 to Present/i)).toBeInTheDocument();
+    expect(screen.getAllByText('₹0.00').length).toBeGreaterThanOrEqual(2);
+
+    // Room-level 8 Sept/Oct segments, 12 meter readings log, and other occupants MUST NOT be shown in student breakdown
+    expect(screen.queryByText('Rolling 12-Month Room History (Prior Months)')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Room Meter Readings Log/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Abhimanyu Singh katiyar')).not.toBeInTheDocument();
+    expect(screen.queryByText('shubham singh')).not.toBeInTheDocument();
+    expect(screen.queryByText('abhimanyu.singh3430@gmail.com')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹4059.26')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹5975.95')).not.toBeInTheDocument();
+    expect(screen.queryByText('398.69 kWh')).not.toBeInTheDocument();
+
+    // 2. Owner clicking "View Full Room History" sees all 8 Sept/Oct segments, all 12 readings, and previous occupants
+    fireEvent.click(screen.getByRole('button', { name: 'View Full Room History' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Rolling 12-Month Room History (Prior Months)')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('Room Meter Readings Log (12)')).toBeInTheDocument();
+    expect(screen.getByText('2 Segments')).toBeInTheDocument();
+    expect(screen.getByText('6 Segments')).toBeInTheDocument();
+    expect(screen.getAllByText('₹4059.26').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('₹5975.95').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('2927.96 kWh').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('398.69 kWh')).toBeInTheDocument();
+    expect(screen.getAllByText('Abhimanyu Singh katiyar').length).toBeGreaterThanOrEqual(1);
+    unmount();
+
+    // 3. Direct Owner Room 101 view (without allocation_id) preserves full 8 Sept/Oct segments & 12 meter readings
+    mockSearchParams = new URLSearchParams('room_id=room-101&month=2026-12');
+    const ownerRoomView = render(<RoomBillingDetailsPage />);
+    await waitFor(() => {
+      expect(screen.getByText('Room 101 Breakdown')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Room Meter Readings Log (12)')).toBeInTheDocument();
+    expect(screen.getByText('2 Segments')).toBeInTheDocument();
+    expect(screen.getByText('6 Segments')).toBeInTheDocument();
+    ownerRoomView.unmount();
+
+    // 4. Shared-segment allocation (allocSeptMate) shows ONLY that allocation's own shares (₹297.70 / ₹212.63) without roommate names/charges
+    mockSearchParams = new URLSearchParams(`room_id=room-101&month=2026-12&allocation_id=${allocSeptMate}`);
+    render(<RoomBillingDetailsPage />);
+    await waitFor(() => {
+      expect(screen.getByText(/Student Allocation Breakdown — Abhimanyu Singh katiyar/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText('₹510.33')).toBeInTheDocument();
+    expect(screen.getByText('₹297.70')).toBeInTheDocument();
+    expect(screen.getByText('₹212.63')).toBeInTheDocument();
+    expect(screen.queryByText('abhimanyu.singh3430@gmail.com')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹5975.95')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Room Meter Readings Log/i)).not.toBeInTheDocument();
+  });
+
+  it('Student Electricity Page displays selected allocation identity, stay dates, 2927.96 kWh baseline, and empty allocation message without roommate names', async () => {
+    mockAuthState = {
+      user: { id: 'stu-user-gotiya', email: 'gotiyaa2510@gmail.com' },
+      profile: { id: 'prof-gotiya', user_id: 'stu-user-gotiya', role: 'student', full_name: 'gotiya' },
+      loading: false,
+    };
+
+    mockSupabaseClientHandler = (table: string) => {
+      const allocRows = [
+        { id: '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33', student_id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7', room_id: 'room-101', start_date: '2026-11-16', end_date: null, active: true, rooms: { room_number: '101' } },
+        { id: '1fa0c2e3-3da2-4d94-ae94-395c5b943dc2', student_id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7', room_id: 'room-102', start_date: '2026-10-12', end_date: '2026-11-16', active: false, rooms: { room_number: '102' } },
+      ];
+      return makeChain(
+        table === 'students' ? [{ id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7', profile_id: 'prof-gotiya' }] : allocRows,
+        table === 'students' ? { id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7', profile_id: 'prof-gotiya' } : allocRows[0]
+      );
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          student_id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7',
+          allocation_id: '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33',
+          allocation_active: true,
+          allocation_start: '2026-11-16',
+          allocation_end: null,
+          student_name: 'gotiya',
+          billing_month: '2026-12',
+          charges: [],
+          total_room_consumption_units: 0,
+          total_student_consumption_units: 0,
+          total_paise: 0,
+          total_rupees: 0,
+          cycle_status: 'awaiting_month_end_reading',
+          active_cycle: {
+            status: 'awaiting_month_end_reading',
+            room_number: '101',
+            meter_number: '101',
+            start_date: '2026-11-16T18:51:14.731Z',
+            start_reading_value: 2927.96,
+            rate_per_unit: 9.5,
+            occupant_count: 2,
+            occupants: [{ student_id: '23f85321-cfe5-4f52-a508-8afb0f2f28b7', allocation_id: '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33', student_name: 'gotiya' }],
+          },
+        }),
+      })) as unknown as typeof fetch
+    );
+
+    const { default: StudentElectricityPage } = await import('@/app/student/electricity/page');
+    render(<StudentElectricityPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('No finalized charges for this allocation yet.')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('2927.96 kWh')).toBeInTheDocument();
+    expect(screen.getByText(/Allocation: 0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33/i)).toBeInTheDocument();
+    expect(screen.getByText(/Stay: 16 Nov 2026/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Abhimanyu/i)).not.toBeInTheDocument();
   });
 });

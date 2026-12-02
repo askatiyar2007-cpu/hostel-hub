@@ -1256,6 +1256,19 @@ describe('StayKosh Electricity P0 Data Integrity & Lifecycle Suite', () => {
       const bodyStudentSelf = await resStudentSelf.json();
       expect(bodyStudentSelf.allocations).toHaveLength(4);
       expect(bodyStudentSelf.charges[0].segment_id).toBe('seg-a-oct-2');
+
+      // Student caller on active open segment receives allocation-scoped active_cycle without other roommates' names/allocation_ids
+      mockAuthUser = { id: 'student-user-1', email: 'student@staykosh.test' };
+      setupCrossHostelMock({ role: 'student' });
+      const resStudentNov = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${studentId}&billing_month=2026-11&allocation_id=${allocBCurrent}`)
+      );
+      expect(resStudentNov.status).toBe(200);
+      const bodyStudentNov = await resStudentNov.json();
+      expect(bodyStudentNov.active_cycle?.start_reading_value).toBe(570);
+      expect(bodyStudentNov.active_cycle?.occupants).toEqual([
+        { student_id: studentId, allocation_id: allocBCurrent, student_name: 'Transfer Student' },
+      ]);
     });
 
     it('room-details API honors allocation_id, fails closed on unknown/invalid allocation_id, and returns attribution fields and reading notes', async () => {
@@ -1369,6 +1382,376 @@ describe('StayKosh Electricity P0 Data Integrity & Lifecycle Suite', () => {
         new NextRequest(`http://localhost:3000/api/billing/room-details?room_id=${roomId}&billing_month=2026-11&allocation_id=99999999-9999-9999-9999-999999999999`)
       );
       expect(res404.status).toBe(404);
+    });
+
+    it('isolates Gotiyaa (0d1c814c) from roommate Abhimanyu ("Gotiya" 3959b91c) in student-charges API while keeping Nov 17 2927.96 kWh baseline intact', async () => {
+      const { GET } = await import('@/app/api/billing/student-charges/route');
+
+      const stuGotiya = '23f85321-cfe5-4f52-a508-8afb0f2f28b7';
+      const stuAbhi = '7deb3c74-2516-411b-928b-c25db7d89c8a';
+      const allocGotiya = '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33';
+      const allocPrevRoom102 = '1fa0c2e3-3da2-4d94-ae94-395c5b943dc2';
+      const allocAbhi = '3959b91c-dfa8-4dd8-ad29-70c029308bbe';
+
+      mockAuthUser = { id: 'stu-user-gotiya', email: 'gotiyaa2510@gmail.com' };
+      mockFromServer.mockImplementation((table: string) => {
+        if (table === 'profiles') {
+          return { select: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: { id: 'prof-gotiya', role: 'student', user_id: 'stu-user-gotiya' }, error: null }) }) }) };
+        }
+        if (table === 'students') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () => Promise.resolve({ data: { id: stuGotiya }, error: null }),
+                single: () => Promise.resolve({ data: { id: stuGotiya, profiles: { full_name: 'gotiya' } }, error: null }),
+              }),
+            }),
+          };
+        }
+        if (table === 'room_allocations') {
+          return {
+            select: () => ({
+              eq: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      { id: allocGotiya, room_id: 'room-101', hostel_id: 'h-bluesky', start_date: '2026-11-16', end_date: null, active: true, status: 'active', rooms: { id: 'room-101', room_number: '101', hostel_id: 'h-bluesky' } },
+                      { id: allocPrevRoom102, room_id: 'room-102', hostel_id: 'h-other', start_date: '2026-10-12', end_date: '2026-11-16', active: false, status: 'checked_out', rooms: { id: 'room-102', room_number: '102', hostel_id: 'h-other' } },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        if (table === 'student_electricity_charges') {
+          return { select: () => ({ eq: () => ({ eq: () => ({ order: () => Promise.resolve({ data: [], error: null }) }) }) }) };
+        }
+        if (table === 'student_fees') {
+          return { select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: null, error: null }) }) }) }) };
+        }
+        if (table === 'electricity_meters') {
+          return { select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: { id: 'm-101', meter_number: '101', status: 'active' }, error: null }) }) }) }) };
+        }
+        if (table === 'billing_segments') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: () =>
+                        Promise.resolve({
+                          data: {
+                            id: '65f90926-7853-4818-96a3-242885091ed6',
+                            start_date: '2026-11-16T18:51:14.731Z',
+                            rate_per_unit: 9.5,
+                            occupant_count: 2,
+                            start_reading_id: '02163649-8865-4cff-8347-b3b4900ac148',
+                            billing_month: '2026-11',
+                            start_reading: { reading_value: 2927.96 },
+                            segment_occupants: [
+                              { student_id: stuAbhi, allocation_id: allocAbhi, student_name: 'Abhimanyu Singh' },
+                              { student_id: stuGotiya, allocation_id: allocGotiya, student_name: 'gotiya' },
+                            ],
+                          },
+                          error: null,
+                        }),
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'electricity_rate_history') {
+          return { select: () => ({ eq: () => ({ order: () => ({ limit: () => ({ maybeSingle: () => Promise.resolve({ data: { rate_per_unit: 9.5 }, error: null }) }) }) }) }) };
+        }
+        return { select: () => Promise.resolve({ data: [], error: null }) };
+      });
+
+      const res = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12&allocation_id=${allocGotiya}`)
+      );
+      expect(res.status).toBe(200);
+      const body = await res.json();
+
+      expect(body.allocation_id).toBe(allocGotiya);
+      expect(body.charges).toEqual([]);
+      expect(body.total_paise).toBe(0);
+      expect(body.active_cycle?.start_reading_value).toBe(2927.96);
+      expect(body.active_cycle?.occupant_count).toBe(2);
+      expect(body.active_cycle?.occupants).toEqual([
+        { student_id: stuGotiya, allocation_id: allocGotiya, student_name: 'gotiya' },
+      ]);
+      expect(JSON.stringify(body)).not.toContain('Abhimanyu');
+      expect(JSON.stringify(body)).not.toContain(allocAbhi);
+    });
+
+    it('strictly filters student active_cycle.occupants by target allocation_id (excluding same-student prior/null allocations) in both open-segment and fallback paths while preserving owner view and occupant_count', async () => {
+      const { GET } = await import('@/app/api/billing/student-charges/route');
+
+      const stuGotiya = '23f85321-cfe5-4f52-a508-8afb0f2f28b7';
+      const stuAbhi = '7deb3c74-2516-411b-928b-c25db7d89c8a';
+      const allocTarget = '0d1c814c-7fc2-40a7-b3f0-18a44d9b0b33';
+      const allocSameStudentPrior = '1fa0c2e3-3da2-4d94-ae94-395c5b943dc2';
+      const allocAbhi = '3959b91c-dfa8-4dd8-ad29-70c029308bbe';
+
+      const setupStrictOccupantMock = (opts: {
+        role: 'student' | 'owner';
+        openSegment: Record<string, unknown> | null;
+        latestReading?: Record<string, unknown> | null;
+        activeRoomAllocs?: Array<Record<string, unknown>>;
+        overrideAllocId?: string;
+      }) => {
+        const effectiveAllocId = opts.overrideAllocId !== undefined ? opts.overrideAllocId : allocTarget;
+        mockAuthUser =
+          opts.role === 'owner'
+            ? { id: 'owner-user-1', email: 'shubhasingh3430@gmail.com' }
+            : { id: 'stu-user-gotiya', email: 'gotiyaa2510@gmail.com' };
+
+        const studentAllocRows = [
+          {
+            id: effectiveAllocId,
+            room_id: 'room-101',
+            hostel_id: 'h-bluesky',
+            start_date: '2026-11-16',
+            end_date: null,
+            active: true,
+            status: 'active',
+            rooms: { id: 'room-101', room_number: '101', hostel_id: 'h-bluesky' },
+          },
+          {
+            id: allocSameStudentPrior,
+            room_id: 'room-101',
+            hostel_id: 'h-bluesky',
+            start_date: '2026-10-12',
+            end_date: '2026-11-15',
+            active: false,
+            status: 'checked_out',
+            rooms: { id: 'room-101', room_number: '101', hostel_id: 'h-bluesky' },
+          },
+        ];
+
+        mockFromServer.mockImplementation((table: string) => {
+          if (table === 'profiles') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: () =>
+                    Promise.resolve({
+                      data:
+                        opts.role === 'owner'
+                          ? { id: 'prof-owner', role: 'owner', user_id: 'owner-user-1' }
+                          : { id: 'prof-gotiya', role: 'student', user_id: 'stu-user-gotiya' },
+                      error: null,
+                    }),
+                }),
+              }),
+            };
+          }
+          if (table === 'students') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: () => Promise.resolve({ data: { id: stuGotiya }, error: null }),
+                  single: () => Promise.resolve({ data: { id: stuGotiya, profiles: { full_name: 'gotiya' } }, error: null }),
+                }),
+              }),
+            };
+          }
+          if (table === 'hostels') {
+            return { select: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: { id: 'h-bluesky', owner_id: 'owner-user-1' }, error: null }) }) }) };
+          }
+          if (table === 'room_allocations') {
+            return {
+              select: (cols: string) => ({
+                eq: (col: string) => {
+                  if (cols.includes('hostels!inner')) {
+                    return Promise.resolve({
+                      data: [{ id: effectiveAllocId, hostel_id: 'h-bluesky', hostels: { owner_id: 'owner-user-1' } }],
+                      error: null,
+                    });
+                  }
+                  if (col === 'room_id') {
+                    return {
+                      eq: () => Promise.resolve({ data: opts.activeRoomAllocs ?? [], error: null }),
+                    };
+                  }
+                  return {
+                    order: () => Promise.resolve({ data: studentAllocRows, error: null }),
+                  };
+                },
+              }),
+            };
+          }
+          if (table === 'student_electricity_charges') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    limit: () => Promise.resolve({ data: [], error: null }),
+                    order: () => Promise.resolve({ data: [], error: null }),
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'student_fees') {
+            return { select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: null, error: null }) }) }) }) };
+          }
+          if (table === 'electricity_meters') {
+            return { select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: () => Promise.resolve({ data: { id: 'm-101', meter_number: '101', status: 'active' }, error: null }) }) }) }) };
+          }
+          if (table === 'billing_segments') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  is: () => ({
+                    order: () => ({
+                      limit: () => ({
+                        maybeSingle: () => Promise.resolve({ data: opts.openSegment, error: null }),
+                      }),
+                    }),
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'meter_readings') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  order: () => ({
+                    limit: () => ({
+                      maybeSingle: () => Promise.resolve({ data: opts.latestReading ?? null, error: null }),
+                    }),
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'electricity_rate_history') {
+            return { select: () => ({ eq: () => ({ order: () => ({ limit: () => ({ maybeSingle: () => Promise.resolve({ data: { rate_per_unit: 9.5 }, error: null }) }) }) }) }) };
+          }
+          return { select: () => Promise.resolve({ data: [], error: null }) };
+        });
+      };
+
+      const openSegWithSameStudentAndNull = {
+        id: '65f90926-7853-4818-96a3-242885091ed6',
+        start_date: '2026-11-16T18:51:14.731Z',
+        rate_per_unit: 9.5,
+        occupant_count: 2,
+        start_reading_id: '02163649-8865-4cff-8347-b3b4900ac148',
+        billing_month: '2026-11',
+        start_reading: { reading_value: 2927.96 },
+        segment_occupants: [
+          { student_id: stuGotiya, allocation_id: allocSameStudentPrior, student_name: 'gotiya (prior allocation)' },
+          { student_id: stuGotiya, allocation_id: null, student_name: 'gotiya (unlinked row)' },
+          { student_id: stuAbhi, allocation_id: allocAbhi, student_name: 'Abhimanyu Singh' },
+          { student_id: stuGotiya, allocation_id: allocTarget, student_name: 'gotiya' },
+        ],
+      };
+
+      // 1 & 2. Primary open-segment path (student caller): excludes same student_id under prior allocation AND null allocation_id, while keeping occupant_count = 2
+      setupStrictOccupantMock({ role: 'student', openSegment: openSegWithSameStudentAndNull });
+      const resOpenStudent = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12&allocation_id=${allocTarget}`)
+      );
+      expect(resOpenStudent.status).toBe(200);
+      const bodyOpenStudent = await resOpenStudent.json();
+      expect(bodyOpenStudent.allocation_id).toBe(allocTarget);
+      expect(bodyOpenStudent.active_cycle?.occupant_count).toBe(2);
+      expect(bodyOpenStudent.active_cycle?.occupants).toEqual([
+        { student_id: stuGotiya, allocation_id: allocTarget, student_name: 'gotiya' },
+      ]);
+      expect(JSON.stringify(bodyOpenStudent.active_cycle?.occupants)).not.toContain('prior allocation');
+      expect(JSON.stringify(bodyOpenStudent.active_cycle?.occupants)).not.toContain('unlinked row');
+      expect(JSON.stringify(bodyOpenStudent.active_cycle?.occupants)).not.toContain('Abhimanyu');
+
+      // Primary open-segment path (owner caller): preserves full occupant list
+      setupStrictOccupantMock({ role: 'owner', openSegment: openSegWithSameStudentAndNull });
+      const resOpenOwner = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12&allocation_id=${allocTarget}`)
+      );
+      expect(resOpenOwner.status).toBe(200);
+      const bodyOpenOwner = await resOpenOwner.json();
+      expect(bodyOpenOwner.active_cycle?.occupant_count).toBe(2);
+      expect(bodyOpenOwner.active_cycle?.occupants).toHaveLength(4);
+
+      // 3 & 4. Fallback active-cycle path (openSegmentData === null, valid latestReading): strict allocation_id filter on visibleFallbackOccupants + occupant_count preserved
+      const fallbackActiveRoomAllocs = [
+        { id: allocSameStudentPrior, student_id: stuGotiya, student_name: 'gotiya (prior allocation)', start_date: '2026-10-12' },
+        { id: null, student_id: stuGotiya, student_name: 'gotiya (null allocation)', start_date: '2026-11-16' },
+        { id: allocAbhi, student_id: stuAbhi, student_name: 'Abhimanyu Singh', start_date: '2026-08-11' },
+        { id: allocTarget, student_id: stuGotiya, student_name: 'gotiya', start_date: '2026-11-16' },
+      ];
+      const nov17Reading = {
+        id: '02163649-8865-4cff-8347-b3b4900ac148',
+        reading_value: 2927.96,
+        reading_timestamp: '2026-11-16T18:51:14.731Z',
+        reason: 'occupancy_change',
+      };
+
+      setupStrictOccupantMock({
+        role: 'student',
+        openSegment: null,
+        latestReading: nov17Reading,
+        activeRoomAllocs: fallbackActiveRoomAllocs,
+      });
+      const resFallbackStudent = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12&allocation_id=${allocTarget}`)
+      );
+      expect(resFallbackStudent.status).toBe(200);
+      const bodyFallbackStudent = await resFallbackStudent.json();
+      expect(bodyFallbackStudent.cycle_status).toBe('awaiting_month_end_reading');
+      expect(bodyFallbackStudent.active_cycle?.start_reading_value).toBe(2927.96);
+      expect(bodyFallbackStudent.active_cycle?.occupant_count).toBe(4);
+      expect(bodyFallbackStudent.active_cycle?.occupants).toEqual([
+        { student_id: stuGotiya, allocation_id: allocTarget, student_name: 'gotiya' },
+      ]);
+      expect(JSON.stringify(bodyFallbackStudent.active_cycle?.occupants)).not.toContain('prior allocation');
+      expect(JSON.stringify(bodyFallbackStudent.active_cycle?.occupants)).not.toContain('null allocation');
+      expect(JSON.stringify(bodyFallbackStudent.active_cycle?.occupants)).not.toContain('Abhimanyu');
+
+      // Fallback active-cycle path (owner caller): preserves all room active occupants
+      setupStrictOccupantMock({
+        role: 'owner',
+        openSegment: null,
+        latestReading: nov17Reading,
+        activeRoomAllocs: fallbackActiveRoomAllocs,
+      });
+      const resFallbackOwner = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12&allocation_id=${allocTarget}`)
+      );
+      expect(resFallbackOwner.status).toBe(200);
+      const bodyFallbackOwner = await resFallbackOwner.json();
+      expect(bodyFallbackOwner.active_cycle?.occupant_count).toBe(4);
+      expect(bodyFallbackOwner.active_cycle?.occupants).toHaveLength(4);
+
+      // Legacy path when no allocation ID is available on allocationData: retains student_id fallback cleanly
+      setupStrictOccupantMock({
+        role: 'student',
+        overrideAllocId: '',
+        openSegment: {
+          ...openSegWithSameStudentAndNull,
+          occupant_count: 2,
+          segment_occupants: [
+            { student_id: stuGotiya, allocation_id: null, student_name: 'gotiya (legacy)' },
+            { student_id: stuAbhi, allocation_id: null, student_name: 'Abhimanyu Singh' },
+          ],
+        },
+      });
+      const resLegacyNoAllocId = await GET(
+        new NextRequest(`http://localhost:3000/api/billing/student-charges?student_id=${stuGotiya}&billing_month=2026-12`)
+      );
+      expect(resLegacyNoAllocId.status).toBe(200);
+      const bodyLegacyNoAllocId = await resLegacyNoAllocId.json();
+      expect(bodyLegacyNoAllocId.active_cycle?.occupant_count).toBe(2);
+      expect(bodyLegacyNoAllocId.active_cycle?.occupants).toEqual([
+        { student_id: stuGotiya, allocation_id: undefined, student_name: 'gotiya (legacy)' },
+      ]);
     });
   });
 

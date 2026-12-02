@@ -397,7 +397,8 @@ export default function RoomBillingDetailsPage() {
   const isFocusInActiveCycle = Boolean(
     activeAllocationFocusId &&
     focusedAllocation?.active !== false &&
-    activeSegment?.occupants?.some(occ => occ.allocation_id === activeAllocationFocusId)
+    activeSegment?.occupants?.some(occ => occ.allocation_id === activeAllocationFocusId) &&
+    (!activeSegment?.billing_month || activeSegment.billing_month <= details.billing_month)
   );
   const sumAllocationSharePaise = (segs: BillingSegment[], allocId: string) =>
     segs.reduce((sum, seg) => {
@@ -408,12 +409,40 @@ export default function RoomBillingDetailsPage() {
       const share = occ.charge_amount_paise != null ? occ.charge_amount_paise : Math.round(costPaise / Math.max(1, occupantCount));
       return sum + share;
     }, 0);
+  const sumAllocationUnits = (segs: BillingSegment[], allocId: string) =>
+    Number(
+      segs
+        .reduce((sum, seg) => {
+          const hasAlloc = seg.occupants?.some(o => o.allocation_id === allocId);
+          if (!hasAlloc) return sum;
+          const occupantCount = Math.max(1, seg.occupants?.length || seg.occupant_count || 1);
+          return sum + (seg.consumption_units ?? 0) / occupantCount;
+        }, 0)
+        .toFixed(2)
+    );
   const allocationMonthSharePaise = activeAllocationFocusId
     ? sumAllocationSharePaise(allocationSelectedMonthSegments, activeAllocationFocusId)
+    : 0;
+  const allocationMonthUnits = activeAllocationFocusId
+    ? sumAllocationUnits(allocationSelectedMonthSegments, activeAllocationFocusId)
     : 0;
   const allocationLifetimeSharePaise = activeAllocationFocusId
     ? sumAllocationSharePaise(allocationIn12MonthSegments, activeAllocationFocusId)
     : 0;
+  const allocationLifetimeUnits = activeAllocationFocusId
+    ? sumAllocationUnits(allocationIn12MonthSegments, activeAllocationFocusId)
+    : 0;
+  const allocationSelectedOcc = activeAllocationFocusId
+    ? allocationSelectedMonthSegments[0]?.occupants?.find(o => o.allocation_id === activeAllocationFocusId) ??
+      allocationIn12MonthSegments[0]?.occupants?.find(o => o.allocation_id === activeAllocationFocusId) ??
+      null
+    : null;
+  const allocationPaymentStatus =
+    allocationIn12MonthSegments.length > 0
+      ? (allocationSelectedOcc?.fee_status || 'billed')
+      : isFocusInActiveCycle
+        ? 'cycle_in_progress'
+        : 'no_charges';
 
   // Comparison baseline values (scoped strictly to selected billing_month)
   const startReadingVal = activeSegment 
@@ -429,6 +458,139 @@ export default function RoomBillingDetailsPage() {
 
   const tariffRate = details.tariff_rate_rupees ?? null;
   const isZeroConsumption = details.status === 'zero_consumption' || (closedSegments.length > 0 && details.total_consumption === 0 && !hasOpenSegment);
+
+  const renderFeeStatusBadge = (feeStatus: string) => {
+    if (feeStatus === 'paid') {
+      return (
+        <Badge className="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 text-[10px] py-0">
+          Paid
+        </Badge>
+      );
+    }
+    if (feeStatus === 'pending_verification') {
+      return (
+        <Badge className="bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 text-[10px] py-0">
+          Payment Submitted
+        </Badge>
+      );
+    }
+    if (feeStatus === 'overdue') {
+      return (
+        <Badge className="bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800 text-[10px] py-0">
+          Overdue
+        </Badge>
+      );
+    }
+    if (feeStatus === 'pending') {
+      return (
+        <Badge className="bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800 text-[10px] py-0">
+          Payment Due
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant="outline" className="text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#1a3d52] text-[10px] py-0">
+        Billed
+      </Badge>
+    );
+  };
+
+  const renderAllocationSegmentCard = (segment: BillingSegment, segmentNum: number, allocId: string) => {
+    const occ = segment.occupants?.find(o => o.allocation_id === allocId);
+    const roomUnits = segment.consumption_units != null ? segment.consumption_units : 0;
+    const costPaise = segment.total_cost_paise != null ? segment.total_cost_paise : 0;
+    const occupantCount = Math.max(1, segment.occupants?.length || segment.occupant_count || 1);
+    const allocUnits = Number((roomUnits / occupantCount).toFixed(2));
+    const sharePaise = occ?.charge_amount_paise != null ? occ.charge_amount_paise : Math.round(costPaise / occupantCount);
+    const feeStatus = occ?.fee_status || 'billed';
+
+    return (
+      <div
+        key={`alloc-seg:${segment.id}`}
+        className="border border-slate-200/90 dark:border-[#1a3d52] rounded-xl p-4 bg-white dark:bg-[#0e222e] space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-[#1a3d52]">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="h-6 w-6 rounded-md bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 font-bold text-xs flex items-center justify-center font-mono">
+                #{segmentNum}
+              </span>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                {formatMonth(segment.billing_month)}
+              </h2>
+              <Badge className="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold py-0">
+                Finalized
+              </Badge>
+              {renderFeeStatusBadge(feeStatus)}
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Interval: <span className="font-medium text-slate-700 dark:text-slate-300">{formatDate(segment.start_date)}</span> to <span className="font-medium text-slate-700 dark:text-slate-300">{formatDate(segment.end_date)}</span>
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3 self-start sm:self-auto text-right">
+            <div>
+              <span className="text-[10px] uppercase font-bold text-slate-400 block">Your Consumption</span>
+              <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                {allocUnits.toFixed(2)} kWh
+              </span>
+            </div>
+            <div className="h-7 w-[1px] bg-slate-200 dark:bg-[#1a3d52]" />
+            <div>
+              <span className="text-[10px] uppercase font-bold text-slate-400 block">Allocation Share</span>
+              <span className="text-sm font-bold font-mono text-emerald-700 dark:text-emerald-400">
+                {formatCurrency(sharePaise)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+          <div className="bg-slate-50/70 dark:bg-[#122b3b] p-2.5 rounded-lg border border-slate-200 dark:border-[#1a3d52] space-y-0.5">
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide block">
+              Start Reading ({formatReason(segment.start_reading_reason)})
+            </span>
+            <div className="flex items-baseline gap-1">
+              <span className="text-sm font-bold font-mono text-slate-800 dark:text-slate-200">
+                {segment.start_reading_value != null ? segment.start_reading_value.toFixed(2) : '—'}
+              </span>
+              <span className="text-[11px] text-slate-500 font-medium">kWh</span>
+            </div>
+            <p className="text-[10px] text-slate-400">
+              {formatDateTime(segment.start_reading_timestamp || segment.start_date)}
+            </p>
+          </div>
+
+          <div className="bg-slate-50/70 dark:bg-[#122b3b] p-2.5 rounded-lg border border-slate-200 dark:border-[#1a3d52] space-y-0.5">
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide block">
+              Closing Reading ({formatReason(segment.end_reading_reason)})
+            </span>
+            <div className="flex items-baseline gap-1">
+              <span className="text-sm font-bold font-mono text-slate-800 dark:text-slate-200">
+                {segment.end_reading_value != null ? segment.end_reading_value.toFixed(2) : '—'}
+              </span>
+              <span className="text-[11px] text-slate-500 font-medium">kWh</span>
+            </div>
+            <p className="text-[10px] text-slate-400">
+              {formatDateTime(segment.end_reading_timestamp || segment.end_date)}
+            </p>
+          </div>
+
+          <div className="bg-slate-50/70 dark:bg-[#122b3b] p-2.5 rounded-lg border border-slate-200 dark:border-[#1a3d52] space-y-0.5 flex flex-col justify-between">
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide block">
+              Tariff &amp; Split
+            </span>
+            <div className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-200">
+              ₹{Number(segment.rate_per_unit || tariffRate).toFixed(2)}/kWh &bull; {occupantCount} resident{occupantCount > 1 ? 's' : ''}
+            </div>
+            <p className="text-[10px] text-slate-500 font-mono">
+              Room delta: {roomUnits.toFixed(2)} kWh
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const renderSegmentCard = (segment: BillingSegment, segmentNum: number, highlightAllocId: string | null = null) => {
     const isEmpty = segment.segment_type === 'empty' || segment.occupant_count === 0;
@@ -592,27 +754,7 @@ export default function RoomBillingDetailsPage() {
                           {formatCurrency(sharePaise)}
                         </div>
                         <div>
-                          {feeStatus === 'paid' ? (
-                            <Badge className="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 text-[10px] py-0">
-                              Paid
-                            </Badge>
-                          ) : feeStatus === 'pending_verification' ? (
-                            <Badge className="bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 text-[10px] py-0">
-                              Payment Submitted
-                            </Badge>
-                          ) : feeStatus === 'overdue' ? (
-                            <Badge className="bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800 text-[10px] py-0">
-                              Overdue
-                            </Badge>
-                          ) : feeStatus === 'pending' ? (
-                            <Badge className="bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800 text-[10px] py-0">
-                              Payment Due
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#1a3d52] text-[10px] py-0">
-                              Billed
-                            </Badge>
-                          )}
+                          {renderFeeStatusBadge(feeStatus)}
                         </div>
                       </div>
                     </div>
@@ -649,23 +791,25 @@ export default function RoomBillingDetailsPage() {
                 <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white font-display flex items-center gap-1.5">
                     <FileText className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-                    Room {details.room_number} Breakdown
+                    {activeAllocationFocusId
+                      ? `Allocation Breakdown — Room ${details.room_number}`
+                      : `Room ${details.room_number} Breakdown`}
                   </h1>
                   <Badge 
                     variant="outline" 
                     className={
-                      hasOpenSegment
+                      (activeAllocationFocusId ? isFocusInActiveCycle : hasOpenSegment)
                         ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 text-[11px] font-semibold py-0 px-2 h-5'
-                        : isZeroConsumption
+                        : isZeroConsumption && !activeAllocationFocusId
                           ? 'bg-slate-100 dark:bg-[#122b3b] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-[#1a3d52] text-[11px] font-semibold py-0 px-2 h-5'
-                          : details.status === 'billed'
+                          : details.status === 'billed' || (activeAllocationFocusId && allocationIn12MonthSegments.length > 0)
                             ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 text-[11px] font-semibold py-0 px-2 h-5'
                             : 'bg-slate-50 dark:bg-[#122b3b] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-[#1a3d52] text-[11px] font-medium py-0 px-2 h-5'
                     }
                   >
-                    {hasOpenSegment
-                      ? 'Cycle in Progress' 
-                      : (details.status_label || 'Billed')}
+                    {activeAllocationFocusId
+                      ? (isFocusInActiveCycle ? 'Cycle in Progress' : allocationIn12MonthSegments.length > 0 ? 'Billed' : (focusedAllocation?.active === false ? 'Checked Out' : 'Allocation Isolated'))
+                      : (hasOpenSegment ? 'Cycle in Progress' : (details.status_label || 'Billed'))}
                   </Badge>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -705,7 +849,7 @@ export default function RoomBillingDetailsPage() {
                 </select>
               )}
 
-              {details.meter_id && hasOpenSegment && (
+              {!activeAllocationFocusId && details.meter_id && hasOpenSegment && (
                 <Button
                   size="sm"
                   asChild
@@ -735,7 +879,7 @@ export default function RoomBillingDetailsPage() {
                 </span>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
                   Scoped strictly to Allocation ID <span className="font-mono">{activeAllocationFocusId}</span>
-                  {focusedAllocation?.start_date ? ` • Stay: ${formatDate(focusedAllocation.start_date)} to ${focusedAllocation.end_date ? formatDate(focusedAllocation.end_date) : 'Present'}` : ''}
+                  {focusedAllocation?.start_date ? ` • Room ${details.room_number} • Stay: ${formatDate(focusedAllocation.start_date)} to ${focusedAllocation.end_date ? formatDate(focusedAllocation.end_date) : 'Present'}` : ''}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -769,6 +913,11 @@ export default function RoomBillingDetailsPage() {
                 <span className="text-base font-bold font-mono text-emerald-700 dark:text-emerald-400 mt-0.5 block">
                   {formatCurrency(allocationMonthSharePaise)}
                 </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">
+                  {isFocusInActiveCycle && allocationSelectedMonthSegments.length === 0
+                    ? 'Pending Calculation'
+                    : `${allocationMonthUnits.toFixed(2)} kWh`}
+                </span>
               </div>
               <div className="bg-white dark:bg-[#0e222e] p-3 rounded-lg border border-slate-200 dark:border-[#1a3d52]">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
@@ -776,6 +925,9 @@ export default function RoomBillingDetailsPage() {
                 </span>
                 <span className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5 block">
                   {formatCurrency(allocationLifetimeSharePaise)}
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block">
+                  {allocationLifetimeUnits.toFixed(2)} kWh billed
                 </span>
               </div>
               <div className="bg-white dark:bg-[#0e222e] p-3 rounded-lg border border-slate-200 dark:border-[#1a3d52]">
@@ -791,13 +943,73 @@ export default function RoomBillingDetailsPage() {
                         ? 'Awaiting allocation reading'
                         : 'No open cycle'}
                 </span>
+                <div className="mt-1.5">
+                  {allocationPaymentStatus === 'cycle_in_progress' ? (
+                    <Badge className="bg-amber-50 text-amber-800 border-amber-200 text-[10px] py-0">
+                      Cycle in Progress
+                    </Badge>
+                  ) : allocationPaymentStatus === 'no_charges' ? (
+                    <Badge variant="outline" className="text-slate-500 border-slate-200 text-[10px] py-0">
+                      Unbilled
+                    </Badge>
+                  ) : (
+                    renderFeeStatusBadge(allocationPaymentStatus)
+                  )}
+                </div>
               </div>
             </div>
+
+            {isFocusInActiveCycle && activeSegment && (
+              <div className="border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/40 dark:bg-amber-950/20 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300">
+                    Allocation Active Billing Cycle &bull; Room {details.room_number}
+                  </span>
+                  <Badge className="bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 text-[10px] font-semibold">
+                    In Progress
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="bg-white dark:bg-[#0e222e] p-2.5 rounded-lg border border-amber-200/70 dark:border-[#1a3d52]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800/80 dark:text-amber-400 block">
+                      Meter Reading Baseline
+                    </span>
+                    <span className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5 block">
+                      {activeSegment.start_reading_value != null
+                        ? `${activeSegment.start_reading_value.toFixed(2)} kWh`
+                        : (startReadingVal != null ? `${startReadingVal.toFixed(2)} kWh` : 'Recorded')}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                      {formatDateTime(activeSegment.start_reading_timestamp || activeSegment.start_date)}
+                    </span>
+                  </div>
+                  <div className="bg-white dark:bg-[#0e222e] p-2.5 rounded-lg border border-amber-200/70 dark:border-[#1a3d52]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800/80 dark:text-amber-400 block">
+                      Cycle Tariff Rate
+                    </span>
+                    <span className="text-base font-bold font-mono text-slate-900 dark:text-white mt-0.5 block">
+                      {tariffRate !== null ? `₹${tariffRate.toFixed(2)}/kWh` : 'Not Configured'}
+                    </span>
+                  </div>
+                  <div className="bg-white dark:bg-[#0e222e] p-2.5 rounded-lg border border-amber-200/70 dark:border-[#1a3d52]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800/80 dark:text-amber-400 block">
+                      Closing Reading Status
+                    </span>
+                    <span className="text-xs font-semibold text-amber-800 dark:text-amber-300 mt-1 block">
+                      Pending Closing Reading
+                    </span>
+                  </div>
+                </div>
+                <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                  Your allocation&apos;s active electricity charge will be calculated once the closing meter reading is recorded.
+                </p>
+              </div>
+            )}
 
             {allocationIn12MonthSegments.length === 0 ? (
               <div className="py-6 text-center bg-white/70 dark:bg-[#0e222e] rounded-lg border border-slate-200 dark:border-[#1a3d52]">
                 <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  No Finalized Charges for This Allocation
+                  No finalized charges for this allocation yet.
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                   Prior occupants&apos; or previous stays&apos; segments in Room {details.room_number} are strictly isolated from this allocation.
@@ -806,7 +1018,7 @@ export default function RoomBillingDetailsPage() {
             ) : (
               <div className="space-y-3">
                 {allocationIn12MonthSegments.map((seg, idx) =>
-                  renderSegmentCard(seg, allocationIn12MonthSegments.length - idx, activeAllocationFocusId)
+                  renderAllocationSegmentCard(seg, allocationIn12MonthSegments.length - idx, activeAllocationFocusId)
                 )}
               </div>
             )}
@@ -831,6 +1043,8 @@ export default function RoomBillingDetailsPage() {
         </div>
       )}
 
+      {!activeAllocationFocusId && (
+        <>
       {/* =========================================================================
           SECTION B: ACTIVE CYCLE PANEL (Rendered separately when an active cycle exists)
           Shows baseline reading, baseline date, current occupants, tariff, and pending state
@@ -1222,6 +1436,8 @@ export default function RoomBillingDetailsPage() {
             </div>
           </CardContent>
         </Card>
+      )}
+        </>
       )}
     </div>
   );

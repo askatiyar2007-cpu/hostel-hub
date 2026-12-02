@@ -93,6 +93,12 @@ export default function StudentElectricityPage() {
   const [studentId, setStudentId] = useState<string | null>(null);
   const [allocationId, setAllocationId] = useState<string | null>(null);
   const [allocations, setAllocations] = useState<AllocationOption[]>([]);
+  const [allocationMeta, setAllocationMeta] = useState<{
+    allocation_id: string | null;
+    start_date: string | null;
+    end_date: string | null;
+    active: boolean | null;
+  } | null>(null);
   const [resolvedRoomNumber, setResolvedRoomNumber] = useState<string | null>(null);
 
   // Rolling 12-month display window (UI display filter only)
@@ -192,6 +198,12 @@ export default function StudentElectricityPage() {
       setCycleStatus(data.cycle_status ?? null);
       setActiveCycle(data.active_cycle ?? null);
       setAttributionWarning(data.attribution_warning ?? null);
+      setAllocationMeta({
+        allocation_id: data.allocation_id ?? null,
+        start_date: data.allocation_start ?? null,
+        end_date: data.allocation_end ?? null,
+        active: data.allocation_active ?? null,
+      });
 
       if (Array.isArray(data.allocations) && data.allocations.length > 0) {
         setAllocations((prev) => {
@@ -258,7 +270,12 @@ export default function StudentElectricityPage() {
     }
   };
 
-  const isSelectedStayCheckedOut = selectedAllocation ? !selectedAllocation.active : cycleStatus === 'checked_out';
+  const effectiveAllocId = selectedAllocation?.allocation_id || allocationMeta?.allocation_id || allocationId;
+  const effectiveAllocStart = selectedAllocation?.start_date || allocationMeta?.start_date || null;
+  const effectiveAllocEnd = selectedAllocation?.end_date || allocationMeta?.end_date || null;
+  const effectiveAllocActive = selectedAllocation ? selectedAllocation.active : allocationMeta?.active ?? null;
+  const isSelectedStayCheckedOut =
+    effectiveAllocActive === false ? true : effectiveAllocActive === true ? false : cycleStatus === 'checked_out';
   const isAwaitingAllocationReading = cycleStatus === 'awaiting_allocation_reading';
   const isOpenCycle =
     !isSelectedStayCheckedOut &&
@@ -368,7 +385,7 @@ export default function StudentElectricityPage() {
               Billing Month, Room Number, Billing Status, Consumption, Charge Amount
               ========================================================================= */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {/* 1. Room & Sub-Meter */}
+            {/* 1. Room & Sub-Meter + Selected Allocation */}
             <div className="bg-white dark:bg-[#0e222e] border border-slate-200/90 dark:border-[#1a3d52] rounded-xl p-3 shadow-2xs">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 block">
                 Room &amp; Meter
@@ -379,6 +396,17 @@ export default function StudentElectricityPage() {
               <p className="text-[11px] text-slate-600 dark:text-slate-400 font-mono mt-0.5 truncate uppercase">
                 Meter: {meterNumber ? meterNumber.replace(/^meter:\s*/i, '').toUpperCase() : (isUnmetered ? 'Unmetered' : 'No Active Meter')}
               </p>
+              {effectiveAllocId && (
+                <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-[#1a3d52] space-y-0.5">
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                    Stay: {effectiveAllocStart ? formatDate(effectiveAllocStart) : 'Active'} &ndash;{' '}
+                    {effectiveAllocActive === false && effectiveAllocEnd ? formatDate(effectiveAllocEnd) : 'Present'}
+                  </p>
+                  <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate" title={effectiveAllocId}>
+                    Allocation: {effectiveAllocId}
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* 2. Billing Status */}
@@ -547,26 +575,26 @@ export default function StudentElectricityPage() {
 
             <CardContent className="p-0">
               {charges.length === 0 ? (
-                <div className="text-center py-8 px-4 text-xs">
+                <div className="text-center py-8 px-4 text-xs space-y-1">
+                  <p className="font-semibold text-slate-700 dark:text-slate-200">
+                    No finalized charges for this allocation yet.
+                  </p>
                   {isOpenCycle ? (
                     <p className="text-slate-500 dark:text-slate-400">
-                      No finalized closed intervals for {formatMonth(month)} yet. Final charges will appear here once the closing reading is verified.
+                      Final charges for {formatMonth(month)} will appear here once the closing meter reading is verified.
                     </p>
                   ) : isAwaitingAllocationReading ? (
                     <p className="text-slate-500 dark:text-slate-400">
                       Awaiting allocation baseline reading before electricity usage is tracked for your current stay. Prior room charges are kept separate.
                     </p>
                   ) : isZeroMeasured ? (
-                    <div className="space-y-1">
-                      <p className="font-semibold text-slate-800 dark:text-slate-200">Zero Measured Consumption</p>
-                      <p className="text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                        The room sub-meter was read with no change in cumulative units (0.00 kWh consumed). No charges were billed for this cycle.
-                      </p>
-                    </div>
+                    <p className="text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                      The room sub-meter was read with no change in cumulative units (0.00 kWh consumed). No charges were billed for this cycle.
+                    </p>
                   ) : isUnmetered ? (
                     <p className="text-slate-500 dark:text-slate-400">This room does not have an active sub-meter configured.</p>
                   ) : (
-                    <p className="text-slate-500 dark:text-slate-400">No electricity charges recorded for {formatMonth(month)}.</p>
+                    <p className="text-slate-500 dark:text-slate-400">No finalized charges recorded for {formatMonth(month)}.</p>
                   )}
                 </div>
               ) : (

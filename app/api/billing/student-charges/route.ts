@@ -182,6 +182,18 @@ function extractStudentFullName(profileRow: RawStudentProfileRow | null | undefi
   return p?.full_name || 'Unknown';
 }
 
+function filterActiveCycleOccupantsForCaller(
+  occupants: { student_id: string; allocation_id?: string; student_name: string }[],
+  isOwnerCaller: boolean,
+  targetAllocationId: string | null | undefined,
+  studentId: string
+) {
+  if (isOwnerCaller) return occupants;
+  return occupants.filter((o) =>
+    targetAllocationId ? o.allocation_id === targetAllocationId : o.student_id === studentId
+  );
+}
+
 /**
  * GET /api/billing/student-charges?student_id={studentId}&billing_month={YYYY-MM}
  * 
@@ -902,6 +914,17 @@ export async function GET(req: NextRequest) {
                   ? typedOpenSeg.start_reading[0]
                   : typedOpenSeg.start_reading;
                 const startReadingVal = startReadingRaw?.reading_value;
+                const activeCycleOccupants = openOccs.map((o) => ({
+                  student_id: o.student_id,
+                  allocation_id: o.allocation_id ?? undefined,
+                  student_name: o.student_name || 'Resident'
+                }));
+                const visibleOccupants = filterActiveCycleOccupantsForCaller(
+                  activeCycleOccupants,
+                  isOwnerCaller,
+                  allocationData.id,
+                  validated.student_id
+                );
                 activeCycleInfo = {
                   status: 'awaiting_month_end_reading',
                   room_number: room?.room_number || 'Unknown',
@@ -910,11 +933,7 @@ export async function GET(req: NextRequest) {
                   start_reading_value: startReadingVal !== undefined && startReadingVal !== null ? Number(startReadingVal) : null,
                   rate_per_unit: typedOpenSeg.rate_per_unit != null ? Number(typedOpenSeg.rate_per_unit) : configuredRate,
                   occupant_count: typedOpenSeg.occupant_count ?? openOccs.length,
-                  occupants: openOccs.map((o) => ({
-                    student_id: o.student_id,
-                    allocation_id: o.allocation_id ?? undefined,
-                    student_name: o.student_name || 'Resident'
-                  }))
+                  occupants: visibleOccupants
                 };
               }
             }
@@ -954,11 +973,17 @@ export async function GET(req: NextRequest) {
                   .eq('room_id', roomId)
                   .eq('active', true);
 
-                const activeOccList = ((activeRoomAllocs || []) as RawActiveRoomAllocRow[]).map((a) => ({
+                const fallbackOccupants = ((activeRoomAllocs || []) as RawActiveRoomAllocRow[]).map((a) => ({
                   student_id: a.student_id,
-                  allocation_id: a.id,
+                  allocation_id: a.id ?? undefined,
                   student_name: a.student_name || 'Resident'
                 }));
+                const visibleFallbackOccupants = filterActiveCycleOccupantsForCaller(
+                  fallbackOccupants,
+                  isOwnerCaller,
+                  allocationData.id,
+                  validated.student_id
+                );
 
                 cycleStatus = 'awaiting_month_end_reading';
                 activeCycleInfo = {
@@ -968,8 +993,8 @@ export async function GET(req: NextRequest) {
                   start_date: latestReading.reading_timestamp,
                   start_reading_value: Number(latestReading.reading_value),
                   rate_per_unit: configuredRate,
-                  occupant_count: activeOccList.length,
-                  occupants: activeOccList
+                  occupant_count: fallbackOccupants.length,
+                  occupants: visibleFallbackOccupants
                 };
               }
             }
