@@ -11,6 +11,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { hasActiveGatewayOrderReference } from '@/lib/payments/order-state';
 
 /* -------------------------------------------------------------
    1. Mark Deposit Paid Modal
@@ -146,6 +147,28 @@ export function MarkDepositPaidModal({
   );
 }
 
+interface ModalPaymentItem {
+  id?: string;
+  student_fees_id?: string | null;
+  fee_id?: string | null;
+  amount?: number | null;
+  amount_paid?: number | null;
+  status?: string | null;
+  payment_status?: string | null;
+  payment_mode?: string | null;
+  gateway_order_id?: string | null;
+  created_at?: string | null;
+}
+
+interface ModalFeeItem {
+  id: string;
+  amount?: number | null;
+  amount_due?: number | null;
+  due_date: string;
+  month_year?: string | null;
+  status: string;
+}
+
 /* -------------------------------------------------------------
    2. Mark Monthly Fee Paid Modal
 ------------------------------------------------------------- */
@@ -169,24 +192,60 @@ export function MarkFeePaidModal({
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Filter fees to show pending or overdue ones
-  const pendingFees = alloc.student_fees?.filter((fee: any) => fee.status === 'pending' || fee.status === 'overdue' || fee.status === 'pending_verification') || [];
+  // Compute collected and remaining balance per fee from allocation payments
+  const allocPayments = ((alloc?.payments ?? []) as ModalPaymentItem[]);
+  const computeFeeLedger = (fee: ModalFeeItem) => {
+    const invoiceTotal = Number(fee.amount_due ?? fee.amount ?? 0);
+    const feePayments = allocPayments.filter(
+      (p: ModalPaymentItem) => p.student_fees_id === fee.id || p.fee_id === fee.id
+    );
+    const collected = Number(
+      feePayments
+        .filter(
+          (p: ModalPaymentItem) =>
+            (p.status === 'completed' || p.status === 'verified') &&
+            (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status))
+        )
+        .reduce((sum: number, p: ModalPaymentItem) => sum + Number(p.amount_paid ?? p.amount ?? 0), 0)
+        .toFixed(2)
+    );
+    const remaining = Math.max(0, Number((invoiceTotal - collected).toFixed(2)));
+    const hasPendingGatewayOrder =
+      fee.status !== 'paid' &&
+      fee.status !== 'cancelled' &&
+      feePayments.some(
+        (p: ModalPaymentItem) =>
+          hasActiveGatewayOrderReference(p) &&
+          !['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status ?? '') &&
+          !['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status ?? '') &&
+          (['pending', 'manual_pending'].includes(p.status ?? '') || ['pending', 'manual_pending'].includes(p.payment_status ?? ''))
+      );
+    return { invoiceTotal, collected, remaining, hasPendingGatewayOrder };
+  };
+
+  // Filter fees to show pending, overdue, partially paid, or verification-pending ones
+  const allocFees = (alloc?.student_fees ?? []) as ModalFeeItem[];
+  const pendingFees = allocFees.filter((fee: ModalFeeItem) =>
+    ['pending', 'overdue', 'pending_verification', 'partially_paid'].includes(fee.status)
+  );
 
   useEffect(() => {
     if (pendingFees.length > 0) {
-      const activeFee = initialFeeId 
-        ? pendingFees.find((f: any) => f.id === initialFeeId) || pendingFees[0]
+      const activeFee = initialFeeId
+        ? pendingFees.find((f: ModalFeeItem) => f.id === initialFeeId) || pendingFees[0]
         : pendingFees[0];
       setSelectedFeeId(activeFee.id);
-      setAmount((activeFee.amount ?? activeFee.amount_due ?? 0).toString());
+      const { remaining } = computeFeeLedger(activeFee);
+      setAmount(remaining.toString());
     }
   }, [alloc, initialFeeId]);
 
   const handleFeeChange = (feeId: string) => {
     setSelectedFeeId(feeId);
-    const fee = pendingFees.find((f: any) => f.id === feeId);
+    const fee = pendingFees.find((f: ModalFeeItem) => f.id === feeId);
     if (fee) {
-      setAmount((fee.amount ?? fee.amount_due ?? 0).toString());
+      const { remaining } = computeFeeLedger(fee);
+      setAmount(remaining.toString());
     }
   };
 
@@ -195,6 +254,24 @@ export function MarkFeePaidModal({
     if (!selectedFeeId) {
       toast.error('Please select a fee to mark paid');
       return;
+    }
+
+    const selectedFee = pendingFees.find((f: ModalFeeItem) => f.id === selectedFeeId);
+    if (selectedFee) {
+      const { remaining, hasPendingGatewayOrder } = computeFeeLedger(selectedFee);
+      if (hasPendingGatewayOrder) {
+        toast.error('An online payment order is pending reconciliation for this fee.');
+        return;
+      }
+      if (remaining <= 0) {
+        toast.error('This fee has no remaining balance due.');
+        return;
+      }
+      const numericCheck = parseFloat(amount);
+      if (!isNaN(numericCheck) && numericCheck > remaining + 0.009) {
+        toast.error(`Payment amount cannot exceed remaining balance due of ₹${remaining}`);
+        return;
+      }
     }
 
     const numericAmount = parseFloat(amount);
@@ -211,7 +288,8 @@ export function MarkFeePaidModal({
         p_payment_method: method,
         p_date: date,
         p_notes: notes.trim() || 'Manual verification by owner',
-        p_verified_by: ownerUserId
+        p_verified_by: ownerUserId,
+        p_reference_number: null,
       });
 
       if (error) throw error;
@@ -253,11 +331,14 @@ export function MarkFeePaidModal({
               {pendingFees.length === 0 ? (
                 <option value="">No unpaid fees schedule found</option>
               ) : (
-                pendingFees.map((fee: any) => (
-                  <option key={fee.id} value={fee.id}>
-                    {(fee.billing_period || new Date(fee.due_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' }))} - ₹{fee.amount_due || fee.amount || 0} (Due: {new Date(fee.due_date).toLocaleDateString()})
-                  </option>
-                ))
+                pendingFees.map((fee: ModalFeeItem) => {
+                  const { remaining, collected } = computeFeeLedger(fee);
+                  return (
+                    <option key={fee.id} value={fee.id}>
+                      {(fee.month_year || new Date(fee.due_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' }))} - ₹{collected > 0 ? `${remaining} remaining (of ₹${fee.amount_due || fee.amount || 0})` : (fee.amount_due || fee.amount || 0)} (Due: {new Date(fee.due_date).toLocaleDateString()})
+                    </option>
+                  );
+                })
               )}
             </select>
           </div>
@@ -282,10 +363,10 @@ export function MarkFeePaidModal({
                 required
               >
                 <option value="upi">UPI ID</option>
-                <option value="bank_transfer">Bank Transfer</option>
+                <option value="bank">Bank Transfer</option>
                 <option value="cash">Cash Payment</option>
                 <option value="card">Debit/Credit Card</option>
-                <option value="other">Other / Digital Wallet</option>
+                <option value="manual">Other Manual Settlement</option>
               </select>
             </div>
           </div>
@@ -356,40 +437,54 @@ export function PaymentHistoryModal({
           .from('payments')
           .select(`
             id,
+            amount,
             amount_paid,
             payment_method,
+            payment_mode,
+            gateway_order_id,
             reference_number,
             payment_status,
+            status,
             paid_date,
+            created_at,
             notes,
+            allocation_id,
             student_fees_id,
             student_fees (
+              month_year,
               due_date
             )
           `)
-          .eq('student_id', alloc.student_id)
-          .order('paid_date', { ascending: false });
+          .eq('allocation_id', alloc.id)
+          .order('created_at', { ascending: false });
 
         if (error) throw error;
         
         // Map database fields to UI format
         const formattedPayments = (data ?? []).map((p: any) => {
-          const billing_period = p.student_fees?.due_date
-            ? new Date(p.student_fees.due_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
-            : undefined;
+          const monthLabel =
+            p.student_fees?.month_year ||
+            (p.student_fees?.due_date
+              ? new Date(p.student_fees.due_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+              : undefined);
 
           return {
             id: p.id,
+            amount: p.amount,
             amount_paid: p.amount_paid,
             payment_method: p.payment_method,
+            payment_mode: p.payment_mode,
+            gateway_order_id: p.gateway_order_id,
             reference_number: p.reference_number,
             payment_status: p.payment_status,
+            status: p.status,
             paid_date: p.paid_date,
+            created_at: p.created_at,
             notes: p.notes,
             student_fees_id: p.student_fees_id,
             student_fees: p.student_fees ? {
               ...p.student_fees,
-              billing_period
+              month_year: monthLabel
             } : null
           };
         });
@@ -448,15 +543,15 @@ export function PaymentHistoryModal({
             </div>
             <div class="row">
               <span class="label">Billing Item:</span>
-              <span class="value">${payment.student_fees?.billing_period || 'Security Deposit'}</span>
+              <span class="value">${payment.student_fees?.month_year || 'Security Deposit'}</span>
             </div>
             <div class="row">
               <span class="label">Amount Paid:</span>
-              <span class="value" style="color: #16a34a; font-size: 16px;">₹${payment.amount_paid}</span>
+              <span class="value" style="color: #16a34a; font-size: 16px;">₹${payment.amount_paid ?? payment.amount ?? 0}</span>
             </div>
             <div class="row">
               <span class="label">Payment Method:</span>
-              <span class="value uppercase">${payment.payment_method.replace('_', ' ')}</span>
+              <span class="value uppercase">${(payment.payment_method || 'manual').replace('_', ' ')}</span>
             </div>
             <div class="row">
               <span class="label">Reference:</span>
@@ -464,11 +559,11 @@ export function PaymentHistoryModal({
             </div>
             <div class="row">
               <span class="label">Payment Date:</span>
-              <span class="value">${new Date(payment.paid_date).toLocaleDateString()}</span>
+              <span class="value">${new Date(payment.paid_date || payment.created_at).toLocaleDateString()}</span>
             </div>
             <div class="row">
               <span class="label">Status:</span>
-              <span class="value" style="color: #16a34a;">${payment.payment_status.toUpperCase()}</span>
+              <span class="value" style="color: #16a34a;">${(payment.payment_status || payment.status || 'completed').toUpperCase()}</span>
             </div>
             <div class="footer">
               Thank you for choosing StayKosh. Keep this copy for records.
@@ -515,28 +610,32 @@ export function PaymentHistoryModal({
                 <div key={pm.id} className="p-4 border rounded-xl flex items-center justify-between gap-4 hover:bg-muted/10 transition-colors">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
-                      <span className="font-bold text-sm text-foreground">₹{pm.amount_paid}</span>
+                      <span className="font-bold text-sm text-foreground">₹{pm.amount_paid ?? pm.amount ?? 0}</span>
                       <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
-                        pm.payment_status === 'completed'
+                        ['completed', 'verified'].includes(pm.payment_status || pm.status)
                           ? 'bg-green-50 text-green-700 dark:bg-green-950/20 dark:text-green-300'
-                          : pm.payment_status === 'pending_verification'
+                          : (pm.payment_status === 'pending_verification' || pm.status === 'pending_verification')
+                          ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/20 dark:text-amber-300'
+                          : pm.payment_status === 'pending' || pm.status === 'pending'
                           ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/20 dark:text-amber-300'
                           : 'bg-red-50 text-red-700 dark:bg-red-950/20 dark:text-red-300'
                       }`}>
-                        {pm.payment_status.replace('_', ' ')}
+                        {pm.payment_mode === 'gateway' && (pm.status === 'pending' || pm.payment_status === 'pending')
+                          ? 'Online Order Pending'
+                          : (pm.payment_status || pm.status || 'pending').replace('_', ' ')}
                       </span>
                     </div>
                     <div className="text-xs text-muted-foreground space-y-0.5">
-                      <p>Billing: <span className="font-semibold text-foreground">{pm.student_fees?.billing_period || 'Security Deposit'}</span></p>
-                      <p>Method: <span className="font-semibold text-foreground uppercase">{pm.payment_method}</span></p>
+                      <p>Billing: <span className="font-semibold text-foreground">{pm.student_fees?.month_year || 'Security Deposit'}</span></p>
+                      <p>Method: <span className="font-semibold text-foreground uppercase">{pm.payment_method || 'manual'}</span></p>
                       {pm.reference_number && <p>Ref: <span className="font-semibold text-foreground select-all">{pm.reference_number}</span></p>}
-                      <p>Date: <span className="font-semibold text-foreground">{new Date(pm.paid_date).toLocaleDateString()}</span></p>
+                      <p>Date: <span className="font-semibold text-foreground">{pm.paid_date ? new Date(pm.paid_date).toLocaleDateString() : pm.created_at ? new Date(pm.created_at).toLocaleDateString() : 'Pending'}</span></p>
                       {pm.notes && <p>Notes: <span className="italic text-foreground">{pm.notes}</span></p>}
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {pm.payment_status === 'completed' && (
+                    {['completed', 'verified'].includes(pm.payment_status || pm.status) && (
                       <button
                         onClick={() => handlePrint(pm)}
                         className="text-xs flex items-center gap-1 bg-primary text-white rounded-lg px-2.5 py-1.5 hover:bg-primary/95 transition font-semibold"

@@ -35,6 +35,29 @@ export interface ActionNotification {
   read?: boolean;
 }
 
+interface NotificationPaymentRow {
+  id: string;
+  amount?: number | null;
+  amount_paid?: number | null;
+  paid_date?: string | null;
+  created_at?: string | null;
+  payment_status?: string | null;
+  status?: string | null;
+  payment_mode?: string | null;
+  gateway_order_id?: string | null;
+  hostel_id?: string | null;
+  allocation?:
+    | {
+        room?: { room_number?: string | null } | { room_number?: string | null }[] | null;
+        hostel?: { name?: string | null } | { name?: string | null }[] | null;
+      }
+    | {
+        room?: { room_number?: string | null } | { room_number?: string | null }[] | null;
+        hostel?: { name?: string | null } | { name?: string | null }[] | null;
+      }[]
+    | null;
+}
+
 export function OwnerNotifications() {
   const { user } = useAuth();
   const qc = useQueryClient();
@@ -108,39 +131,56 @@ export function OwnerNotifications() {
           console.warn('[OwnerNotifications] Error querying room_requests:', err);
         }
 
-        // 3. Fetch pending payment verifications
+        // 3. Fetch pending manual payment verifications ONLY (exclude in-flight gateway orders)
         try {
           const { data: payments } = await supabase
             .from('payments')
             .select(`
               id,
               amount_paid,
+              amount,
               paid_date,
               created_at,
               payment_status,
+              status,
+              payment_mode,
+              gateway_order_id,
+              hostel_id,
               allocation:room_allocations(
                 room:rooms(room_number),
                 hostel:hostels(name)
               )
             `)
-            .in('allocation.hostel_id', hostelIds)
-            .eq('payment_status', 'pending')
+            .in('hostel_id', hostelIds)
+            .eq('payment_status', 'pending_verification')
+            .is('gateway_order_id', null)
             .order('created_at', { ascending: false })
             .limit(10);
 
-          (payments || []).forEach((pay: any) => {
-            const amt = pay.amount_paid ? `₹${Number(pay.amount_paid).toLocaleString()}` : 'Payment';
-            const rNum = pay.allocation?.room?.room_number ? ` (Room ${pay.allocation.room.room_number})` : '';
-            items.push({
-              id: `pay-${pay.id}`,
-              title: 'Payment Verification Required',
-              message: `New student payment of ${amt}${rNum} awaits your approval.`,
-              type: 'payment',
-              link: '/owner/payments',
-              created_at: pay.paid_date || pay.created_at || new Date().toISOString(),
-              read: false,
+          ((payments as NotificationPaymentRow[] | null | undefined) ?? [])
+            .filter(
+              (pay: NotificationPaymentRow) =>
+                pay.payment_mode !== 'gateway' &&
+                !pay.gateway_order_id &&
+                (pay.payment_status === 'pending_verification' || pay.status === 'pending_verification')
+            )
+            .forEach((pay: NotificationPaymentRow) => {
+              const displayAmount = pay.amount_paid ?? pay.amount;
+              const amt = displayAmount ? `₹${Number(displayAmount).toLocaleString()}` : 'Payment';
+              const rawAlloc = Array.isArray(pay.allocation) ? pay.allocation[0] : pay.allocation;
+              const rawRoom = rawAlloc?.room;
+              const resolvedRoom = Array.isArray(rawRoom) ? rawRoom[0] : rawRoom;
+              const rNum = resolvedRoom?.room_number ? ` (Room ${resolvedRoom.room_number})` : '';
+              items.push({
+                id: `pay-${pay.id}`,
+                title: 'Payment Verification Required',
+                message: `New student payment of ${amt}${rNum} awaits your approval.`,
+                type: 'payment',
+                link: '/owner/payments',
+                created_at: pay.paid_date || pay.created_at || new Date().toISOString(),
+                read: false,
+              });
             });
-          });
         } catch (err) {
           console.warn('[OwnerNotifications] Error querying payments:', err);
         }

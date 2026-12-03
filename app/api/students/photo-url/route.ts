@@ -67,15 +67,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       isAuthorized = true;
     }
 
-    // 2. Check if user is the student themselves
-    if (!isAuthorized) {
+    // 2. Check if user is the student themselves (students.profile_id -> profiles.id -> auth.users.id)
+    if (!isAuthorized && callerProfile?.id) {
       const { data: studentRecord } = await supabaseServer
         .from('students')
-        .select('id, user_id, profile_id')
+        .select('id, profile_id')
         .eq('id', studentId)
         .maybeSingle();
 
-      if (studentRecord && (studentRecord.user_id === user.id || studentRecord.profile_id === callerProfile?.id)) {
+      if (studentRecord?.profile_id && studentRecord.profile_id === callerProfile.id) {
         isAuthorized = true;
       }
     }
@@ -211,7 +211,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       { error: 'No photo uploaded for this student' },
       { status: 404 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Photo URL API] Internal error:', error);
     return NextResponse.json(
       { error: 'Internal server error' },
@@ -306,15 +306,17 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     } else {
       authorizedIds = new Set<string>();
 
-      // 1. Check if caller is student querying their own student_id
-      const { data: selfStudentRecord } = await supabaseServer
-        .from('students')
-        .select('id')
-        .eq('user_id', user.id)
-        .maybeSingle();
+      // 1. Check if caller is student querying their own student_id (via profiles.id)
+      if (callerProfile?.id) {
+        const { data: selfStudentRecord } = await supabaseServer
+          .from('students')
+          .select('id')
+          .eq('profile_id', callerProfile.id)
+          .maybeSingle();
 
-      if (selfStudentRecord && requestedIds.includes(selfStudentRecord.id)) {
-        authorizedIds.add(selfStudentRecord.id);
+        if (selfStudentRecord && requestedIds.includes(selfStudentRecord.id)) {
+          authorizedIds.add(selfStudentRecord.id);
+        }
       }
 
       // 2. Check if caller is an owner of hostels associated with any requested students
@@ -331,8 +333,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           .eq('hostels.owner_id', user.id),
       ]);
 
-      allocationsCheck.data?.forEach((a: any) => authorizedIds.add(a.student_id));
-      requestsCheck.data?.forEach((r: any) => authorizedIds.add(r.student_id));
+      type OwnerStudentRefRow = { student_id: string };
+      (allocationsCheck.data as OwnerStudentRefRow[] | null)?.forEach((a) => authorizedIds.add(a.student_id));
+      (requestsCheck.data as OwnerStudentRefRow[] | null)?.forEach((r) => authorizedIds.add(r.student_id));
     }
 
     const validIds = Array.from(authorizedIds);
@@ -357,7 +360,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const studentsNeedingRoomRequest: string[] = [];
     const signingPromises: Promise<void>[] = [];
 
-    studentsWithProfiles?.forEach((student: any) => {
+    type BatchStudentProfileRow = {
+      id: string;
+      profiles: { avatar_url?: string | null } | { avatar_url?: string | null }[] | null;
+    };
+
+    (studentsWithProfiles as BatchStudentProfileRow[] | null)?.forEach((student) => {
       const prof = Array.isArray(student.profiles) ? student.profiles[0] : student.profiles;
       const avatarUrl = prof?.avatar_url;
       if (avatarUrl && typeof avatarUrl === 'string' && avatarUrl.trim()) {
@@ -383,8 +391,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         .order('created_at', { ascending: false });
 
       // Group by student_id to pick the latest room request photo
+      type RoomRequestPhotoRow = { student_id: string; photo_path?: string | null };
       const latestReqMap = new Map<string, string>();
-      reqPhotos?.forEach((r: any) => {
+      (reqPhotos as RoomRequestPhotoRow[] | null)?.forEach((r) => {
         if (!latestReqMap.has(r.student_id) && r.photo_path) {
           latestReqMap.set(r.student_id, r.photo_path);
         }
@@ -404,7 +413,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     await Promise.all(signingPromises);
 
     return NextResponse.json({ photos });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Batch Photo URL API] Internal error:', error);
     return NextResponse.json(
       { error: 'Internal server error' },

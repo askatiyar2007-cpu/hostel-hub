@@ -38,6 +38,10 @@ import { useAuth } from '@/lib/auth/context';
 import { MarkDepositPaidModal, MarkFeePaidModal, PaymentHistoryModal } from './payment-modals';
 import { PageHeader } from "@/components/owner/page-header";
 import { calculateRoomOccupancy } from '@/lib/utils/occupancy';
+import {
+  hasActiveGatewayOrderReference,
+  isManualPendingVerificationPayment,
+} from '@/lib/payments/order-state';
 
 type TabType = 'pending' | 'approved' | 'rejected';
 
@@ -73,7 +77,7 @@ async function fetchBatchPhotos(studentIds: string[]): Promise<Record<string, st
 }
 
 export default function OwnerRequestsPage() {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const qc = useQueryClient();
 
   const [activeTab, setActiveTab] = useState<TabType>('pending');
@@ -261,7 +265,7 @@ export default function OwnerRequestsPage() {
       // Fetch student_fees separately
       const { data: feesData, error: feesError } = await supabase
         .from('student_fees')
-        .select('id, amount_due, due_date, status, paid_date, payment_method, allocation_id')
+        .select('id, month_year, amount_due, amount, due_date, status, paid_date, payment_method, allocation_id')
         .in('allocation_id', allocationIds);
 
       if (feesError) {
@@ -272,7 +276,7 @@ export default function OwnerRequestsPage() {
       // Fetch payments separately
       const { data: paymentsData, error: paymentsError } = await supabase
         .from('payments')
-        .select('id, amount_paid, payment_method, payment_status, paid_date, reference_number, notes, allocation_id, student_fees_id')
+        .select('id, amount, amount_paid, payment_method, payment_mode, payment_status, status, paid_date, reference_number, notes, allocation_id, student_fees_id, fee_id, gateway_order_id, created_at')
         .in('allocation_id', allocationIds);
 
       if (paymentsError) {
@@ -592,7 +596,9 @@ export default function OwnerRequestsPage() {
       const { data, error } = await supabase.rpc('mark_fee_paid_manual', {
         p_student_fees_id: feeId,
         p_payment_method: 'manual',
-        p_notes: 'Manual settlement by owner from allocations view'
+        p_date: new Date().toISOString().slice(0, 10),
+        p_notes: 'Manual settlement by owner from allocations view',
+        p_verified_by: profile?.id || undefined
       });
       
       if (error) {
@@ -1028,7 +1034,7 @@ export default function OwnerRequestsPage() {
       {selectedDepositAlloc && (
         <MarkDepositPaidModal
           alloc={selectedDepositAlloc}
-          ownerUserId={user?.id}
+          ownerUserId={profile?.id || user?.id}
           onClose={() => setSelectedDepositAlloc(null)}
           onSuccess={() => qc.invalidateQueries({ queryKey: ['owner-room-allocations'] })}
         />
@@ -1039,7 +1045,7 @@ export default function OwnerRequestsPage() {
         <MarkFeePaidModal
           alloc={selectedFeeAlloc}
           initialFeeId={selectedFeeId || undefined}
-          ownerUserId={user?.id}
+          ownerUserId={profile?.id || user?.id}
           onClose={() => {
             setSelectedFeeAlloc(null);
             setSelectedFeeId(null);
@@ -1553,8 +1559,19 @@ function ApprovedAllocationCard({
 
               return displayFees.map((fee: any, idx: number) => {
                 const isCurrent = isCurrentList[idx];
-                const hasProof = fee.status === 'pending_verification';
-                const displayPeriod = fee.billing_period || new Date(fee.due_date).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+                const feePayments = (alloc.payments || []).filter(
+                  (p: any) => p.student_fees_id === fee.id || p.fee_id === fee.id
+                );
+                const pendingManualPayment = feePayments.find(
+                  (p: any) => isManualPendingVerificationPayment(p)
+                );
+                const pendingGatewayPayment = feePayments.find(
+                  (p: any) =>
+                    hasActiveGatewayOrderReference(p) &&
+                    (p.status === 'pending' || p.payment_status === 'pending' || p.status === 'manual_pending' || p.payment_status === 'manual_pending')
+                );
+                const hasProof = Boolean(pendingManualPayment);
+                const displayPeriod = fee.month_year || new Date(fee.due_date).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
                 const dueDateFormatted = new Date(fee.due_date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
                 const feeAmount = fee.amount_due || fee.amount || 0;
 
@@ -1594,7 +1611,11 @@ function ApprovedAllocationCard({
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {fee.status !== 'paid' && (
+                        {pendingGatewayPayment && fee.status !== 'paid' ? (
+                          <span className="text-[10px] font-semibold px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                            Online Order Pending
+                          </span>
+                        ) : fee.status !== 'paid' && fee.status !== 'cancelled' && (
                           <button 
                             type="button"
                             onClick={() => onMarkFeePaid(fee.id)}
@@ -1603,13 +1624,12 @@ function ApprovedAllocationCard({
                             Mark Paid
                           </button>
                         )}
-                        {hasProof && (
+                        {hasProof && pendingManualPayment && (
                           <button 
                             type="button"
                             onClick={() => {
-                              const pendingPayment = alloc.payments?.find((p: any) => p.payment_status === 'pending_verification' || p.status === 'pending_verification');
-                              const refNo = pendingPayment?.reference_number || 'N/A';
-                              const payMethod = pendingPayment?.payment_method || 'N/A';
+                              const refNo = pendingManualPayment.reference_number || 'N/A';
+                              const payMethod = pendingManualPayment.payment_method || 'N/A';
                               toast.info(`Payment Details - Method: ${payMethod}, Ref: ${refNo}`);
                             }}
                             className="border border-slate-200 dark:border-[#1a3d52] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#16364a] font-medium px-2.5 py-1.5 rounded-lg text-xs transition-colors shadow-2xs cursor-pointer shrink-0"

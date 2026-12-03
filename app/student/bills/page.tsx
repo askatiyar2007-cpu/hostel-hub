@@ -40,6 +40,10 @@ import {
   getFeeDisplayMeta,
   parseLocalDateOnly,
 } from '@/lib/utils/student-allocation';
+import {
+  hasActiveGatewayOrderReference,
+  isManualPendingVerificationPayment,
+} from '@/lib/payments/order-state';
 
 function formatBillingMonth(monthYear?: string, dueDate?: string): string {
   if (monthYear) {
@@ -60,12 +64,60 @@ function formatBillingMonth(monthYear?: string, dueDate?: string): string {
   return 'Monthly Fee';
 }
 
+interface StudentPaymentRecord {
+  id?: string;
+  fee_id?: string | null;
+  student_fees_id?: string | null;
+  amount?: number | null;
+  amount_paid?: number | null;
+  payment_method?: string | null;
+  payment_mode?: string | null;
+  payment_status?: string | null;
+  status?: string | null;
+  gateway_order_id?: string | null;
+  reference_number?: string | null;
+  paid_date?: string | null;
+  created_at?: string | null;
+  notes?: string | null;
+}
+
+interface StudentFeeRecord {
+  id: string;
+  student_id?: string | null;
+  hostel_id?: string | null;
+  allocation_id?: string | null;
+  amount: number;
+  amount_due: number;
+  due_date?: string | null;
+  status?: string | null;
+  payment_status?: string | null;
+  payment_method?: string | null;
+  paid_date?: string | null;
+  created_at?: string | null;
+  month_year?: string | null;
+  reference_number?: string | null;
+  rent_amount: number;
+  electricity_amount: number;
+  total_paid_for_fee: number;
+  balance_due: number;
+  has_pending_gateway_order: boolean;
+  is_deposit: boolean;
+  notes?: string | null;
+}
+
 export default function StudentBillsPage() {
   const { profile, user } = useAuth();
   const [studentRecord, setStudentRecord] = useState<any>(null);
   const [allocation, setAllocation] = useState<any>(null);
   const [paymentMethods, setPaymentMethods] = useState<any[]>([]);
-  const [feesData, setFeesData] = useState<any>({ fees: [], total_due: 0, total_paid: 0, total_overdue: 0 });
+  const [feesData, setFeesData] = useState<{
+    fees: StudentFeeRecord[];
+    total_due: number;
+    total_paid: number;
+    total_overdue: number;
+    overdue_count?: number;
+    pending_count?: number;
+  }>({ fees: [], total_due: 0, total_paid: 0, total_overdue: 0 });
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -140,10 +192,10 @@ export default function StudentBillsPage() {
 
         if (feesError) throw feesError;
 
-        const feeList = fees ?? [];
-        const feeIds = feeList.map((f: any) => f.id).filter(Boolean);
+        const feeList = (fees ?? []) as StudentFeeRecord[];
+        const feeIds = feeList.map((f: StudentFeeRecord) => f.id).filter(Boolean);
 
-        let payments: any[] = [];
+        let payments: StudentPaymentRecord[] = [];
         if (feeIds.length > 0 && depositCandidateIds.length > 0) {
           const { data: paymentsData, error: paymentsErr } = await supabase
             .from('payments')
@@ -151,7 +203,7 @@ export default function StudentBillsPage() {
             .in('student_id', depositCandidateIds);
 
           if (!paymentsErr && paymentsData) {
-            payments = paymentsData;
+            payments = paymentsData as StudentPaymentRecord[];
           }
         }
 
@@ -208,43 +260,84 @@ export default function StudentBillsPage() {
           }
         });
 
-        const formattedFees = feeList.map((fee: any) => {
-          const matchingPayments = payments.filter((p: any) => 
+        const formattedFees: StudentFeeRecord[] = feeList.map((fee: StudentFeeRecord) => {
+          const matchingPayments = payments.filter((p: StudentPaymentRecord) =>
             p.fee_id === fee.id || p.student_fees_id === fee.id
           );
-          const payment = matchingPayments.find((p: any) => 
+          const payment = matchingPayments.find((p: StudentPaymentRecord) =>
             p.payment_status === 'completed' || p.status === 'completed' || p.payment_status === 'pending_verification' || p.status === 'pending_verification'
           ) || matchingPayments[0] || null;
 
-          const monthKey = fee.month_year || fee.billing_period || (fee.due_date ? String(fee.due_date).substring(0, 7) : '');
+          const monthKey = fee.month_year || (fee.due_date ? String(fee.due_date).substring(0, 7) : '');
           const electricityPaise = electricityByMonth.get(monthKey) || 0;
           const electricityRupees = electricityPaise / 100;
           const rentAmount = Number(fee.amount_due ?? fee.amount ?? 0);
-          const totalBillAmount = rentAmount + electricityRupees;
 
-          const totalPaidForFee = matchingPayments
-            .filter((p: any) => p.payment_status === 'completed' || p.status === 'completed')
-            .reduce((sum: number, p: any) => sum + Number(p.amount || p.amount_paid || 0), 0);
+          const isCollectedPayment = (p: StudentPaymentRecord) =>
+            (p.status === 'completed' || p.status === 'verified') &&
+            (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status));
+
+          const isManualPendingVerification = isManualPendingVerificationPayment;
+
+          const isTerminalPayment = (p: StudentPaymentRecord) =>
+            ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status ?? '') ||
+            ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status ?? '');
+
+          const hasPendingGatewayOrder =
+            fee.status !== 'paid' &&
+            fee.status !== 'cancelled' &&
+            matchingPayments.some(
+              (p: StudentPaymentRecord) =>
+                hasActiveGatewayOrderReference(p) &&
+                !isTerminalPayment(p) &&
+                (['pending', 'manual_pending'].includes(p.status ?? '') ||
+                  ['pending', 'manual_pending'].includes(p.payment_status ?? ''))
+            );
+
+          const totalPaidForFee = Number(
+            matchingPayments
+              .filter(isCollectedPayment)
+              .reduce((sum: number, p: StudentPaymentRecord) => sum + Number(p.amount_paid ?? p.amount ?? 0), 0)
+              .toFixed(2)
+          );
 
           let finalStatus = fee.status || 'pending';
-          if (totalPaidForFee >= totalBillAmount && totalBillAmount > 0) {
-            finalStatus = 'paid';
-          } else if (totalPaidForFee > 0 && totalPaidForFee < totalBillAmount) {
-            finalStatus = 'partially_paid';
-          } else if (matchingPayments.some((p: any) => p.payment_status === 'pending_verification' || p.status === 'pending_verification')) {
+          if (finalStatus === 'cancelled') {
+            finalStatus = 'cancelled';
+          } else if (matchingPayments.some(isManualPendingVerification)) {
             finalStatus = 'pending_verification';
+          } else if (totalPaidForFee >= rentAmount && rentAmount > 0) {
+            finalStatus = 'paid';
+          } else if (totalPaidForFee > 0 && totalPaidForFee < rentAmount) {
+            finalStatus = 'partially_paid';
+          } else if (finalStatus === 'pending_verification' && !matchingPayments.some(isManualPendingVerification)) {
+            finalStatus = 'pending';
           }
+
+          const effectiveCollected =
+            finalStatus === 'paid' && matchingPayments.length === 0
+              ? rentAmount
+              : Math.min(rentAmount, totalPaidForFee);
+          const balanceDue =
+            finalStatus === 'paid' || finalStatus === 'cancelled'
+              ? 0
+              : Math.max(0, Number((rentAmount - effectiveCollected).toFixed(2)));
+          const isDeposit = String(fee.month_year || '').trim().toLowerCase() === 'deposit';
 
           return {
             ...fee,
             rent_amount: rentAmount,
             electricity_amount: electricityRupees,
-            amount: totalBillAmount,
-            balance_due: Math.max(0, totalBillAmount - totalPaidForFee),
-            month_year: fee.month_year || fee.billing_period,
+            amount_due: rentAmount,
+            amount: rentAmount,
+            total_paid_for_fee: effectiveCollected,
+            balance_due: balanceDue,
+            has_pending_gateway_order: hasPendingGatewayOrder,
+            is_deposit: isDeposit,
+            month_year: fee.month_year,
             reference_number: payment?.reference_number,
             payment_method: payment?.payment_method || fee.payment_method,
-            paid_date: payment?.paid_date || payment?.paid_at || fee.paid_date,
+            paid_date: payment?.paid_date || fee.paid_date,
             payment_status: finalStatus
           };
         });
@@ -257,8 +350,9 @@ export default function StudentBillsPage() {
         });
 
         const isFeeOverdue = (fee: any) => {
-          if (fee.payment_status === 'paid' || fee.status === 'paid' || fee.payment_status === 'pending_verification' || fee.status === 'pending_verification' || fee.status === 'cancelled') return false;
-          if (fee.payment_status === 'overdue' || fee.status === 'overdue') return true;
+          const st = fee.payment_status || fee.status;
+          if (st === 'paid' || st === 'pending_verification' || st === 'cancelled' || st === 'partially_paid') return false;
+          if (st === 'overdue') return true;
           const due = parseLocalDateOnly(fee.due_date);
           if (!due) return false;
           const today = new Date();
@@ -268,15 +362,19 @@ export default function StudentBillsPage() {
 
         const overdueFees = formattedFees.filter(isFeeOverdue);
         const total_overdue = overdueFees
-          .reduce((sum: number, f: any) => sum + Number(f.amount), 0);
+          .reduce((sum: number, f: StudentFeeRecord) => sum + Number(f.balance_due ?? f.amount), 0);
 
         const total_due = formattedFees
-          .filter((f: any) => f.status === 'pending' || f.status === 'overdue' || isFeeOverdue(f))
-          .reduce((sum: number, f: any) => sum + Number(f.amount), 0);
+          .filter((f: StudentFeeRecord) => {
+            const st = f.payment_status || f.status;
+            return st === 'pending' || st === 'partially_paid' || st === 'overdue' || isFeeOverdue(f);
+          })
+          .reduce((sum: number, f: StudentFeeRecord) => sum + Number(f.balance_due ?? f.amount), 0);
 
-        const total_paid = formattedFees
-          .filter((f: any) => f.status === 'paid')
-          .reduce((sum: number, f: any) => sum + Number(f.amount), 0);
+        const total_paid = formattedFees.reduce(
+          (sum: number, f: StudentFeeRecord) => sum + Number(f.total_paid_for_fee ?? 0),
+          0
+        );
 
         setFeesData({
           fees: formattedFees,
@@ -284,7 +382,10 @@ export default function StudentBillsPage() {
           total_paid,
           total_overdue,
           overdue_count: overdueFees.length,
-          pending_count: formattedFees.filter((f: any) => f.status === 'pending' || f.status === 'overdue' || isFeeOverdue(f)).length
+          pending_count: formattedFees.filter((f: StudentFeeRecord) => {
+            const st = f.payment_status || f.status;
+            return st === 'pending' || st === 'partially_paid' || st === 'overdue' || isFeeOverdue(f);
+          }).length
         });
       } else {
         setAllocation(null);
@@ -308,8 +409,13 @@ export default function StudentBillsPage() {
 
   const getSummaryFee = () => {
     if (!feesData.fees || feesData.fees.length === 0) return null;
+    const nonCancelledFees = feesData.fees.filter((f: StudentFeeRecord) => (f.payment_status || f.status) !== 'cancelled');
+    const nonDepositRentFees = nonCancelledFees.filter((f: StudentFeeRecord) => !f.is_deposit);
+    const pool = nonDepositRentFees.length > 0 ? nonDepositRentFees : nonCancelledFees;
+    if (pool.length === 0) return null;
+
     const now = new Date();
-    const currentMonthFee = feesData.fees.find((f: any) => {
+    const currentMonthFee = pool.find((f: StudentFeeRecord) => {
       if (f.month_year) {
         const parts = f.month_year.split('-');
         if (parts.length === 2) {
@@ -326,10 +432,10 @@ export default function StudentBillsPage() {
     });
     if (currentMonthFee) return currentMonthFee;
 
-    const firstUnpaid = feesData.fees.find((f: any) => f.status !== 'paid');
+    const firstUnpaid = pool.find((f: StudentFeeRecord) => (f.payment_status || f.status) !== 'paid');
     if (firstUnpaid) return firstUnpaid;
 
-    return feesData.fees[0];
+    return pool[0];
   };
 
   const summaryFee = getSummaryFee();
@@ -358,12 +464,22 @@ export default function StudentBillsPage() {
   };
 
   const openPaymentModal = (fee: any) => {
-    if (fee.status === 'paid') {
+    const effectiveStatus = fee.payment_status || fee.status;
+    const remainingBalance = Number((fee.balance_due ?? Math.max(0, Number(fee.amount || 0) - Number(fee.total_paid_for_fee || 0))).toFixed(2));
+    if (effectiveStatus === 'cancelled') {
+      toast.error('This invoice has been cancelled.');
+      return;
+    }
+    if (effectiveStatus === 'paid' || remainingBalance <= 0) {
       toast.info('This fee is already marked as paid.');
       return;
     }
-    if (fee.status === 'pending_verification') {
+    if (effectiveStatus === 'pending_verification') {
       toast.info('Payment proof has already been submitted and is pending verification.');
+      return;
+    }
+    if (fee.has_pending_gateway_order) {
+      toast.error('An online payment order is pending reconciliation for this fee. Wait before submitting manual proof.');
       return;
     }
     setSelectedFeeForPayment(fee);
@@ -378,12 +494,32 @@ export default function StudentBillsPage() {
     e.preventDefault();
     if (!selectedFeeForPayment) return;
 
-    if (selectedFeeForPayment.status === 'paid') {
+    const effectiveStatus = selectedFeeForPayment.payment_status || selectedFeeForPayment.status;
+    const remainingBalance = Number(
+      (
+        selectedFeeForPayment.balance_due ??
+        Math.max(0, Number(selectedFeeForPayment.amount || 0) - Number(selectedFeeForPayment.total_paid_for_fee || 0))
+      ).toFixed(2)
+    );
+
+    if (effectiveStatus === 'cancelled') {
+      toast.error('This invoice has been cancelled.');
+      return;
+    }
+    if (effectiveStatus === 'paid' || remainingBalance <= 0) {
       toast.error('This fee is already marked as paid.');
       return;
     }
-    if (selectedFeeForPayment.status === 'pending_verification') {
+    if (effectiveStatus === 'pending_verification') {
       toast.error('Payment proof is already pending verification for this fee.');
+      return;
+    }
+    if (selectedFeeForPayment.has_pending_gateway_order) {
+      toast.error('An online payment order is pending reconciliation for this fee. Wait before submitting manual proof.');
+      return;
+    }
+    if (remainingBalance > Number(selectedFeeForPayment.amount || 0)) {
+      toast.error('Calculated remaining balance exceeds the invoice total.');
       return;
     }
 
@@ -448,10 +584,10 @@ export default function StudentBillsPage() {
         ? `[${paymentMode.toUpperCase()}] ${trimmedRef}`
         : `[${paymentMode.toUpperCase()}] Offline Payment`;
 
-      // Call authoritative record_student_payment RPC with full payment parameters
+      // Call authoritative record_student_payment RPC using remaining balance due
       const { error: rpcError } = await supabase.rpc('record_student_payment', {
         p_student_fees_id: selectedFeeForPayment.id,
-        p_amount: selectedFeeForPayment.amount,
+        p_amount: remainingBalance,
         p_payment_method: paymentMode,
         p_reference_number: formattedRef,
         p_proof_url: proofUrl,
@@ -549,7 +685,13 @@ export default function StudentBillsPage() {
                     <p className="font-bold text-slate-900 dark:text-slate-100">₹{feesData.total_due.toLocaleString('en-IN')}</p>
                   </div>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">{feesData.pending_count ?? feesData.fees.filter((f: any) => f.status === 'pending' || f.status === 'overdue').length} pending bills</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {feesData.pending_count ??
+                    feesData.fees.filter((f: StudentFeeRecord) =>
+                      ['pending', 'partially_paid', 'overdue'].includes(f.payment_status || f.status || '')
+                    ).length}{' '}
+                  pending bills
+                </p>
               </CardContent>
             </Card>
 
@@ -564,7 +706,9 @@ export default function StudentBillsPage() {
                     <p className="font-bold text-slate-900 dark:text-slate-100">₹{feesData.total_paid.toLocaleString('en-IN')}</p>
                   </div>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">{feesData.fees.filter((f: any) => f.status === 'paid').length} paid bills</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {feesData.fees.filter((f: StudentFeeRecord) => (f.payment_status || f.status) === 'paid').length} paid bills
+                </p>
               </CardContent>
             </Card>
 
@@ -580,7 +724,9 @@ export default function StudentBillsPage() {
                   </div>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">{(() => {
-                  const count = feesData.overdue_count ?? feesData.fees.filter((f: any) => f.status === 'overdue').length;
+                  const count =
+                    feesData.overdue_count ??
+                    feesData.fees.filter((f: StudentFeeRecord) => (f.payment_status || f.status) === 'overdue').length;
                   return `${count} overdue ${count === 1 ? 'bill' : 'bills'}`;
                 })()}</p>
               </CardContent>
@@ -594,21 +740,31 @@ export default function StudentBillsPage() {
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
                   <div className="space-y-2">
                     <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                      {formatBillingMonth(summaryFee.month_year, summaryFee.due_date)}
+                      {formatBillingMonth(summaryFee.month_year ?? undefined, summaryFee.due_date ?? undefined)}
                     </p>
                     <div className="flex items-baseline gap-2">
                       <h2 className="text-3xl font-bold text-slate-900 dark:text-slate-100">
                         ₹{(summaryFee.payment_status === 'paid' ? 0 : Number(summaryFee.balance_due ?? summaryFee.amount)).toLocaleString('en-IN')}
                       </h2>
                       <span className="text-sm text-slate-500 dark:text-slate-400">
-                        due of ₹{Number(summaryFee.amount).toLocaleString('en-IN')} total
-                        {summaryFee.electricity_amount > 0 && ` (₹${Number(summaryFee.rent_amount ?? summaryFee.amount).toLocaleString('en-IN')} rent + ₹${summaryFee.electricity_amount.toFixed(2)} electricity)`}
+                        rent due of ₹{Number(summaryFee.rent_amount ?? summaryFee.amount).toLocaleString('en-IN')}
+                        {summaryFee.total_paid_for_fee > 0 && summaryFee.payment_status !== 'paid' && (
+                          <> · Paid so far: ₹{Number(summaryFee.total_paid_for_fee).toLocaleString('en-IN')}</>
+                        )}
+                        {summaryFee.electricity_amount > 0 && (
+                          <>
+                            {' '}· Separate electricity: ₹{summaryFee.electricity_amount.toFixed(2)}{' '}
+                            <Link href="/student/electricity" className="text-teal-600 dark:text-teal-400 hover:underline font-medium">
+                              (Electricity Ledger)
+                            </Link>
+                          </>
+                        )}
                       </span>
                     </div>
                     <div className="flex items-center gap-4 text-sm text-slate-600 dark:text-slate-300 flex-wrap">
                       <span className="flex items-center gap-1">
                         <Calendar size={14} />
-                        Due: {(parseLocalDateOnly(summaryFee.due_date) || new Date(summaryFee.due_date)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        Due: {summaryFee.due_date ? (parseLocalDateOnly(summaryFee.due_date) || new Date(summaryFee.due_date)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'}
                       </span>
                       <span className={cn("px-2.5 py-0.5 rounded-full text-xs font-semibold", getFeeDisplayMeta(summaryFee).badgeClass)}>
                         {getFeeDisplayMeta(summaryFee).label}
@@ -620,21 +776,38 @@ export default function StudentBillsPage() {
                     <span className={cn("px-3 py-1.5 rounded-full text-xs font-semibold", getDaysRemainingBadge(summaryFee).className)}>
                       {getDaysRemainingBadge(summaryFee).text}
                     </span>
-                    {(summaryFee.status === 'pending' || summaryFee.status === 'overdue') && (
-                      <Button
-                        onClick={() => openPaymentModal(summaryFee)}
-                        className="bg-teal-600 hover:bg-teal-700 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
-                      >
-                        <CreditCard size={14} />
-                        Submit Payment Proof
-                      </Button>
-                    )}
-                    {summaryFee.status === 'pending_verification' && (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
-                        <Clock size={14} />
-                        Awaiting Verification
-                      </span>
-                    )}
+                    {(() => {
+                      const summaryStatus = summaryFee.payment_status || summaryFee.status;
+                      const summaryRemaining = Number(summaryFee.balance_due ?? summaryFee.amount ?? 0);
+                      if (summaryFee.has_pending_gateway_order) {
+                        return (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+                            <Clock size={14} />
+                            Online Payment Pending Reconciliation
+                          </span>
+                        );
+                      }
+                      if (summaryStatus === 'pending_verification') {
+                        return (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+                            <Clock size={14} />
+                            Awaiting Verification
+                          </span>
+                        );
+                      }
+                      if (summaryStatus && ['pending', 'overdue', 'partially_paid'].includes(summaryStatus) && summaryRemaining > 0) {
+                        return (
+                          <Button
+                            onClick={() => openPaymentModal(summaryFee)}
+                            className="bg-teal-600 hover:bg-teal-700 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
+                          >
+                            <CreditCard size={14} />
+                            Submit Payment Proof
+                          </Button>
+                        );
+                      }
+                      return null;
+                    })()}
                   </div>
                 </div>
               </CardContent>
@@ -799,10 +972,25 @@ export default function StudentBillsPage() {
                             </div>
                           </div>
                           <div className="text-right shrink-0">
-                            <p className="font-bold text-slate-900 dark:text-slate-100">₹{Number(fee.amount).toLocaleString('en-IN')}</p>
-                            <span className={cn("text-xs font-semibold px-2.5 py-0.5 rounded-full inline-block mt-0.5", feeMeta.badgeClass)}>
-                              {feeMeta.label}
-                            </span>
+                            {(() => {
+                              const effectiveStatus = fee.payment_status || fee.status;
+                              const remainingDue = Number(fee.balance_due ?? fee.amount ?? 0);
+                              return (
+                                <>
+                                  <p className="font-bold text-slate-900 dark:text-slate-100">
+                                    ₹{(effectiveStatus === 'paid' ? Number(fee.amount) : remainingDue).toLocaleString('en-IN')}
+                                  </p>
+                                  {effectiveStatus === 'partially_paid' && (
+                                    <p className="text-[10px] text-amber-700 dark:text-amber-300">
+                                      Paid ₹{Number(fee.total_paid_for_fee || 0).toLocaleString('en-IN')} of ₹{Number(fee.amount).toLocaleString('en-IN')}
+                                    </p>
+                                  )}
+                                  <span className={cn("text-xs font-semibold px-2.5 py-0.5 rounded-full inline-block mt-0.5", feeMeta.badgeClass)}>
+                                    {feeMeta.label}
+                                  </span>
+                                </>
+                              );
+                            })()}
                           </div>
                         </div>
 
@@ -816,7 +1004,7 @@ export default function StudentBillsPage() {
                           </div>
                           <div>
                             <span className="text-slate-500 dark:text-slate-400 block text-[11px] flex items-center gap-1">
-                              <Zap className="h-3 w-3 text-amber-500" /> Electricity
+                              <Zap className="h-3 w-3 text-amber-500" /> Electricity (Separate)
                             </span>
                             <span className="font-semibold text-slate-800 dark:text-slate-200">
                               {(fee.electricity_amount || 0) > 0 ? (
@@ -829,46 +1017,61 @@ export default function StudentBillsPage() {
                             </span>
                           </div>
                           <div>
-                            <span className="text-slate-500 dark:text-slate-400 block text-[11px]">Total Due</span>
+                            <span className="text-slate-500 dark:text-slate-400 block text-[11px]">Remaining Due</span>
                             <span className="font-bold text-slate-900 dark:text-slate-100">
-                              ₹{Number(fee.amount).toLocaleString('en-IN')}
+                              ₹{(fee.payment_status === 'paid' ? 0 : Number(fee.balance_due ?? fee.amount)).toLocaleString('en-IN')}
                             </span>
                           </div>
                         </div>
                         <div className="flex items-center justify-between pt-3 border-t border-slate-200/80 dark:border-[#1a3d52]">
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {fee.status === 'paid' ? (
-                              <span>Paid on {(fee.paid_date ? new Date(fee.paid_date) : new Date(fee.updated_at)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} via {fee.payment_method || 'Manual'}</span>
-                            ) : fee.status === 'pending_verification' ? (
-                              <span className="text-blue-600 dark:text-blue-400 font-medium">Awaiting Owner Approval</span>
-                            ) : (
-                              <span className={cn("font-medium", feeMeta.category === 'overdue' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300')}>
-                                {daysBadge.text}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-2">
-                            {fee.status === 'paid' && (
-                              <span className="text-green-600 dark:text-green-400 font-bold text-xs flex items-center gap-1">
-                                <CheckCircle2 size={14} /> Verified
-                              </span>
-                            )}
-                            {fee.status === 'pending_verification' && (
-                              <span className="text-blue-600 dark:text-blue-400 font-medium text-xs flex items-center gap-1">
-                                <Clock size={14} /> In Review
-                              </span>
-                            )}
-                            {(fee.status === 'pending' || fee.status === 'overdue') && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => openPaymentModal(fee)}
-                                className="text-xs font-semibold text-teal-700 dark:text-teal-400 border-teal-300 dark:border-teal-700 hover:bg-teal-50 dark:hover:bg-teal-950/40 h-7"
-                              >
-                                Submit Proof
-                              </Button>
-                            )}
-                          </div>
+                          {(() => {
+                            const effectiveStatus = fee.payment_status || fee.status;
+                            const remainingDue = Number(fee.balance_due ?? fee.amount ?? 0);
+                            return (
+                              <>
+                                <div className="text-xs text-slate-500 dark:text-slate-400">
+                                  {effectiveStatus === 'paid' ? (
+                                    <span>Paid on {(fee.paid_date ? new Date(fee.paid_date) : new Date(fee.created_at)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} via {fee.payment_method || 'Manual'}</span>
+                                  ) : fee.has_pending_gateway_order ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-medium">Online payment session awaiting reconciliation</span>
+                                  ) : effectiveStatus === 'pending_verification' ? (
+                                    <span className="text-blue-600 dark:text-blue-400 font-medium">Awaiting Owner Approval</span>
+                                  ) : effectiveStatus === 'cancelled' ? (
+                                    <span className="text-slate-400 font-medium">Invoice cancelled</span>
+                                  ) : (
+                                    <span className={cn("font-medium", feeMeta.category === 'overdue' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300')}>
+                                      {daysBadge.text}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  {effectiveStatus === 'paid' && (
+                                    <span className="text-green-600 dark:text-green-400 font-bold text-xs flex items-center gap-1">
+                                      <CheckCircle2 size={14} /> Verified
+                                    </span>
+                                  )}
+                                  {fee.has_pending_gateway_order ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-medium text-xs flex items-center gap-1">
+                                      <Clock size={14} /> Gateway Pending
+                                    </span>
+                                  ) : effectiveStatus === 'pending_verification' ? (
+                                    <span className="text-blue-600 dark:text-blue-400 font-medium text-xs flex items-center gap-1">
+                                      <Clock size={14} /> In Review
+                                    </span>
+                                  ) : ['pending', 'overdue', 'partially_paid'].includes(effectiveStatus) && remainingDue > 0 ? (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => openPaymentModal(fee)}
+                                      className="text-xs font-semibold text-teal-700 dark:text-teal-400 border-teal-300 dark:border-teal-700 hover:bg-teal-50 dark:hover:bg-teal-950/40 h-7"
+                                    >
+                                      Submit Proof
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
                     );
@@ -905,15 +1108,20 @@ export default function StudentBillsPage() {
                     </p>
                   </div>
                   <div className="text-right">
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">Total Amount Due</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">Remaining Amount Due</p>
                     <p className="font-bold text-teal-700 dark:text-teal-400 text-base">
-                      ₹{Number(selectedFeeForPayment.amount).toLocaleString('en-IN')}
+                      ₹{Number(selectedFeeForPayment.balance_due ?? selectedFeeForPayment.amount).toLocaleString('en-IN')}
                     </p>
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                  <span>Room Rent: ₹{Number(selectedFeeForPayment.rent_amount ?? selectedFeeForPayment.amount).toLocaleString('en-IN')}</span>
-                  <span>Electricity: ₹{Number(selectedFeeForPayment.electricity_amount || 0).toFixed(2)}</span>
+                <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <span>
+                    Hostel Rent Payable: ₹{Number(selectedFeeForPayment.rent_amount ?? selectedFeeForPayment.amount).toLocaleString('en-IN')}
+                    {Number(selectedFeeForPayment.total_paid_for_fee || 0) > 0 && (
+                      <> (Paid: ₹{Number(selectedFeeForPayment.total_paid_for_fee).toLocaleString('en-IN')})</>
+                    )}
+                  </span>
+                  <span>Separate Electricity Ledger: ₹{Number(selectedFeeForPayment.electricity_amount || 0).toFixed(2)}</span>
                 </div>
               </div>
 

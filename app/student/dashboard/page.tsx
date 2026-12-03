@@ -49,6 +49,10 @@ import {
   getFeeDisplayMeta,
   parseLocalDateOnly,
 } from "@/lib/utils/student-allocation";
+import {
+  hasActiveGatewayOrderReference,
+  isManualPendingVerificationPayment,
+} from "@/lib/payments/order-state";
 
 
 function formatFeeTitle(monthYear?: string, dueDate?: string): string {
@@ -466,6 +470,16 @@ export function ActiveResidentDashboard({
       const feeList = feesRes.data ?? [];
       const payments = paymentsRes.data ?? [];
 
+      const isCollectedPayment = (p: any) =>
+        (p.status === 'completed' || p.status === 'verified') &&
+        (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status));
+
+      const isManualPendingVerification = isManualPendingVerificationPayment;
+
+      const isTerminalPayment = (p: any) =>
+        ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status) ||
+        ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status);
+
       const formattedFees = feeList.map((fee: any) => {
         const matchingPayments = payments.filter((p: any) =>
           p.fee_id === fee.id || p.student_fees_id === fee.id
@@ -475,18 +489,66 @@ export function ActiveResidentDashboard({
         ) || matchingPayments[0] || null;
 
         const feeAmount = Number(fee.amount_due ?? fee.amount ?? 0);
+        const totalPaidForFee = Number(
+          matchingPayments
+            .filter(isCollectedPayment)
+            .reduce((sum: number, p: any) => sum + Number(p.amount_paid ?? p.amount ?? 0), 0)
+            .toFixed(2)
+        );
+        const hasPendingGatewayOrder =
+          fee.status !== 'paid' &&
+          fee.status !== 'cancelled' &&
+          matchingPayments.some(
+            (p: any) =>
+              hasActiveGatewayOrderReference(p) &&
+              !isTerminalPayment(p) &&
+              (['pending', 'manual_pending'].includes(p.status) ||
+                ['pending', 'manual_pending'].includes(p.payment_status))
+          );
+
+        let finalStatus = fee.status || 'pending';
+        if (finalStatus === 'cancelled') {
+          finalStatus = 'cancelled';
+        } else if (matchingPayments.some(isManualPendingVerification)) {
+          finalStatus = 'pending_verification';
+        } else if (totalPaidForFee >= feeAmount && feeAmount > 0) {
+          finalStatus = 'paid';
+        } else if (totalPaidForFee > 0 && totalPaidForFee < feeAmount) {
+          finalStatus = 'partially_paid';
+        } else if (finalStatus === 'pending_verification' && !matchingPayments.some(isManualPendingVerification)) {
+          finalStatus = 'pending';
+        }
+
+        const effectiveCollected =
+          finalStatus === 'paid' && matchingPayments.length === 0
+            ? feeAmount
+            : Math.min(feeAmount, totalPaidForFee);
+        const balanceDue =
+          finalStatus === 'paid' || finalStatus === 'cancelled'
+            ? 0
+            : Math.max(0, Number((feeAmount - effectiveCollected).toFixed(2)));
+        const isDeposit = String(fee.month_year || '').trim().toLowerCase() === 'deposit';
+
         return {
           ...fee,
           amount: feeAmount,
+          total_paid_for_fee: effectiveCollected,
+          balance_due: balanceDue,
+          has_pending_gateway_order: hasPendingGatewayOrder,
+          is_deposit: isDeposit,
           reference_number: payment?.reference_number,
           payment_method: payment?.payment_method || fee.payment_method,
           paid_date: payment?.paid_date || payment?.paid_at || fee.paid_date,
-          payment_status: payment?.payment_status || payment?.status || fee.status
+          payment_status: finalStatus
         };
       });
 
+      const nonCancelledFees = formattedFees.filter((f: any) => (f.payment_status || f.status) !== 'cancelled');
+      const nonDepositFees = nonCancelledFees.filter((f: any) => !f.is_deposit);
+      const summaryPool = nonDepositFees.length > 0 ? nonDepositFees : nonCancelledFees;
+
       const now = new Date();
-      const currentMonthFee = formattedFees.find((f: any) => {
+      const currentMonthFee = summaryPool.find((f: any) => {
         if (!f.due_date && !f.month_year) return false;
         if (f.month_year) {
           const [y, m] = f.month_year.split('-').map(Number);
@@ -497,16 +559,21 @@ export function ActiveResidentDashboard({
           return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
         }
         return false;
-      }) || formattedFees.find((f: any) => f.status !== 'paid') || formattedFees[0] || null;
+      }) || summaryPool.find((f: any) => (f.payment_status || f.status) !== 'paid') || summaryPool[0] || null;
 
-      const pendingFees = formattedFees.filter((f: any) => f.status === 'pending' || f.status === 'overdue' || f.status === 'pending_verification');
+      const pendingFees = formattedFees.filter((f: any) =>
+        ['pending', 'partially_paid', 'overdue', 'pending_verification'].includes(f.payment_status || f.status)
+      );
       const total_due = formattedFees
-        .filter((f: any) => f.status === 'pending' || f.status === 'overdue')
-        .reduce((sum: number, f: any) => sum + Number(f.amount), 0);
+        .filter((f: any) =>
+          ['pending', 'partially_paid', 'overdue'].includes(f.payment_status || f.status)
+        )
+        .reduce((sum: number, f: any) => sum + Number(f.balance_due ?? f.amount ?? 0), 0);
 
-      const total_paid = formattedFees
-        .filter((f: any) => f.status === 'paid')
-        .reduce((sum: number, f: any) => sum + Number(f.amount), 0);
+      const total_paid = formattedFees.reduce(
+        (sum: number, f: any) => sum + Number(f.total_paid_for_fee ?? 0),
+        0
+      );
 
       formattedFees.sort((a: any, b: any) => {
         const dateA = new Date(a.due_date || a.created_at).getTime();
@@ -883,6 +950,8 @@ export function ActiveResidentDashboard({
                 )}>
                   {totalOutstanding === 0
                     ? 'Rent Up to Date'
+                    : currentMonthFee?.has_pending_gateway_order
+                    ? 'Gateway Order Pending'
                     : overdueFeesCount > 0
                     ? `${overdueFeesCount} Overdue`
                     : currentMonthMeta?.label || 'Pending'}
@@ -1009,6 +1078,12 @@ export function ActiveResidentDashboard({
                 {feesData.fees.slice(0, 4).map((fee: any) => {
                   const displayMeta = getFeeDisplayMeta(fee);
                   const isPaid = displayMeta.category === 'paid';
+                  const isCancelled = displayMeta.category === 'cancelled';
+                  const isPendingVerification = displayMeta.category === 'pending_verification';
+                  const displayAmount =
+                    isPaid || isCancelled
+                      ? Number(fee.amount || 0)
+                      : Number(fee.balance_due ?? fee.amount ?? 0);
                   const formattedDueDate = fee.due_date
                     ? (parseLocalDateOnly(fee.due_date) || new Date(fee.due_date)).toLocaleDateString('en-IN', {
                         day: 'numeric',
@@ -1042,18 +1117,35 @@ export function ActiveResidentDashboard({
 
                       <div className="text-right shrink-0">
                         <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                          {formatCurrency(fee.amount)}
+                          {formatCurrency(displayAmount)}
                         </p>
-                        {!isPaid ? (
+                        {displayMeta.category === 'partially_paid' && (
+                          <p className="text-[10px] text-amber-700 dark:text-amber-300">
+                            of {formatCurrency(fee.amount)}
+                          </p>
+                        )}
+                        {isPaid ? (
+                          <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                            Receipt available
+                          </span>
+                        ) : isCancelled ? (
+                          <span className="text-[11px] font-medium text-slate-400">
+                            Cancelled
+                          </span>
+                        ) : fee.has_pending_gateway_order ? (
+                          <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                            Gateway Pending
+                          </span>
+                        ) : isPendingVerification ? (
+                          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                            In Review
+                          </span>
+                        ) : (
                           <Link href="/student/bills">
                             <span className="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline">
                               Pay Now →
                             </span>
                           </Link>
-                        ) : (
-                          <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                            Receipt available
-                          </span>
                         )}
                       </div>
                     </div>

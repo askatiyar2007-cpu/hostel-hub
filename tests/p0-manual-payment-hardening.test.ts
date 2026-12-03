@@ -387,20 +387,27 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
   // 7. Frontend UI Integration Safety
   // =========================================================================
   describe('7. Frontend UI Integration Safety', () => {
-    it('app/student/bills/page.tsx calls record_student_payment and removes direct payments update', () => {
+    it('app/student/bills/page.tsx calls record_student_payment using remaining balance and removes direct payments update', () => {
       expect(studentBillsCode).toContain("supabase.rpc('record_student_payment'");
       expect(studentBillsCode).toContain('p_student_fees_id: selectedFeeForPayment.id');
-      expect(studentBillsCode).toContain('p_amount: selectedFeeForPayment.amount');
+      expect(studentBillsCode).toContain('p_amount: remainingBalance');
+      expect(studentBillsCode).toContain('remainingBalance <= 0');
+      expect(studentBillsCode).toContain('remainingBalance > Number(selectedFeeForPayment.amount || 0)');
+      expect(studentBillsCode).toContain('selectedFeeForPayment.has_pending_gateway_order');
       expect(studentBillsCode).toContain('p_payment_method: paymentMode');
 
       // Must not contain direct client-side update on payments table
       expect(studentBillsCode).not.toMatch(/supabase\s*\.\s*from\('payments'\)\s*\.\s*update/);
     });
 
-    it('app/owner/payments/page.tsx calls verify_student_payment and removes direct payments/fees updates', () => {
+    it('app/owner/payments/page.tsx calls verify_student_payment safely and removes direct table/notification mutations', () => {
       expect(ownerPaymentsCode).toContain("supabase.rpc('verify_student_payment'");
       expect(ownerPaymentsCode).toContain('p_payment_id: payment.id');
       expect(ownerPaymentsCode).toContain('p_action: action');
+      expect(ownerPaymentsCode).toContain('p_verified_amount: verifiedAmount');
+      expect(ownerPaymentsCode).toContain('candidate > receivedAmount + 0.009');
+      expect(ownerPaymentsCode).toContain('candidate > remainingBalance + 0.009');
+      expect(ownerPaymentsCode).not.toContain(".from('notifications').insert");
 
       // VerifyPaymentModal must not mutate tables directly
       const verifyModalSnippet = ownerPaymentsCode.slice(
@@ -428,18 +435,28 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
   // =========================================================================
   describe('8. Algorithmic Behavioral Simulations [IN-MEMORY ENGINE]', () => {
     // Authoritative genuine collection aggregation engine
-    function aggregateGenuinePayments(payments: any[], feeId: string): number {
+    function aggregateGenuinePayments(
+      payments: Array<{
+        student_fees_id?: string | null;
+        fee_id?: string | null;
+        status?: string | null;
+        payment_status?: string | null;
+        amount_paid?: number | null;
+        amount?: number | null;
+      }>,
+      feeId: string
+    ): number {
       return payments
         .filter(p => (p.student_fees_id === feeId || p.fee_id === feeId))
         .filter(p => {
-          // Status must strictly be completed or verified
-          if (p.status !== 'completed' && p.status !== 'verified') {
-            return false;
-          }
           if (p.status === 'rejected' || p.payment_status === 'rejected' || p.status === 'failed' || p.payment_status === 'failed') {
             return false;
           }
           if (p.status === 'pending_verification' || p.payment_status === 'pending_verification') {
+            return false;
+          }
+          // Status must strictly be completed or verified
+          if (p.status !== 'completed' && p.status !== 'verified') {
             return false;
           }
           // Unverified partial claims must NOT be counted
@@ -652,7 +669,20 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
       const allocationId = 'alloc-installments';
       const depositObligation = 10000;
       let allocationDepositStatus = 'pending';
-      const ledger: any[] = [];
+      const ledger: Array<{
+        id: string;
+        allocation_id: string;
+        student_fees_id: null;
+        fee_id: null;
+        amount: number;
+        amount_paid: number;
+        payment_method: string;
+        status: string;
+        payment_status: string;
+        notes: string;
+        paid_at: string;
+        created_at: string;
+      }> = [];
 
       const settleDepositCall = (
         allocId: string,
@@ -861,7 +891,11 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
       const studentAlice = { id: 'student-alice-id', userId: callerUserId };
       const feeBob = { id: 'fee-bob', student_id: 'student-bob-id', amount: 5000 };
 
-      const verifyCallerOwnsFee = (callerId: string, feeStudentId: string, students: any[]) => {
+      const verifyCallerOwnsFee = (
+        callerId: string,
+        feeStudentId: string,
+        students: Array<{ id: string; userId: string }>
+      ) => {
         const student = students.find(s => s.userId === callerId);
         if (!student || student.id !== feeStudentId) {
           throw new Error('Forbidden: You are not authorized to submit payments for this fee');
@@ -1131,7 +1165,13 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
     it('Point 16: Deposit installments are all recorded', () => {
       // Simulation of recording multiple deposit installments
       const allocationId = 'alloc-16';
-      const ledger: any[] = [];
+      const ledger: Array<{
+        id: string;
+        allocation_id: string;
+        amount: number;
+        reference_number: string | null;
+        status: string;
+      }> = [];
 
       const recordDepositInstallment = (amount: number, ref?: string) => {
         ledger.push({
@@ -1154,7 +1194,13 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
 
     it('Point 17: Equal-value installments are not mistaken for retries', () => {
       // Simulation: Two cash payments of ₹4,000 for the same deposit without reference numbers
-      const ledger: any[] = [];
+      const ledger: Array<{
+        id: string;
+        allocation_id: string;
+        amount: number;
+        payment_method: string;
+        reference_number: string | null;
+      }> = [];
 
       const recordDeposit = (allocationId: string, amount: number, method: string, refNumber: string | null) => {
         // Strict 5-point scoping: only deduplicate when refNumber is provided AND all 5 dimensions match
@@ -1187,7 +1233,13 @@ describe('StayKosh P0 Manual Payment Hardening [STATIC & SIMULATION]', () => {
 
     it('Point 18: An exact retry does not create another payment and cross-allocation reference never suppresses', () => {
       // Simulation: 5-dimensional idempotency scoping
-      const ledger: any[] = [];
+      const ledger: Array<{
+        id: string;
+        allocation_id: string;
+        amount: number;
+        payment_method: string;
+        reference_number: string | null;
+      }> = [];
 
       const recordDepositScoped = (allocationId: string, amount: number, method: string, refNumber: string | null) => {
         const trimmedRef = refNumber ? refNumber.trim() : '';

@@ -104,9 +104,10 @@ describe('Phase 1D: Remove Legacy bills Application Dependencies & Final Migrati
     expect(migrationContent).toMatch(/RAISE\s+EXCEPTION/i);
   });
 
-  test('Migration drops public.bills strictly without CASCADE', () => {
+  test('Migration guards existence checks safely and drops public.bills strictly without CASCADE', () => {
     const migrationContent = fs.readFileSync(migrationPath, 'utf-8');
-    expect(migrationContent).toMatch(/DROP\s+TABLE\s+public\.bills\s*;/i);
+    expect(migrationContent).toMatch(/table_schema\s*=\s*'public'\s+AND\s+table_name\s*=\s*'bills'/i);
+    expect(migrationContent).toMatch(/DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?public\.bills\s*;/i);
     expect(migrationContent).not.toMatch(/DROP\s+TABLE[^\n;]*CASCADE/i);
   });
 });

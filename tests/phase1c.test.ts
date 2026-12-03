@@ -18,12 +18,20 @@ describe('Phase 1C Payment Methods Identity & RLS Verification', () => {
 
   const migrationContent = fs.readFileSync(migrationPath, 'utf-8');
 
-  // 2. Pre-check Safety & Abort on Unmapped Rows
-  test('Scenario 2: Migration performs pre-check on payment_methods.owner_id mapping and raises exception if unmapped', () => {
-    expect(migrationContent).toContain('SELECT COUNT(*) INTO v_unmapped_count');
-    expect(migrationContent).toMatch(/FROM\s+public\.payment_methods\s+pm\s+LEFT\s+JOIN\s+public\.profiles\s+p/i);
-    expect(migrationContent).toContain('v_unmapped_count > 0');
-    expect(migrationContent).toMatch(/RAISE\s+EXCEPTION\s+'Safety\s+check\s+failed/i);
+  // 2. Idempotent Schema Check, Migration, & Unmapped Orphan Cleanup
+  test('Scenario 2: Migration checks idempotency against auth.users and cleans up unmapped orphan rows before adding FK', () => {
+    expect(migrationContent).toContain('v_already_migrated');
+    expect(migrationContent).toMatch(/ccu\.table_name\s*=\s*'users'\s+AND\s+ccu\.table_schema\s*=\s*'auth'/i);
+    expect(migrationContent).toMatch(/WHERE\s+pm\.owner_id\s*=\s*p\.id\s+AND\s+p\.user_id\s+IS\s+NOT\s+NULL/i);
+    expect(migrationContent).toMatch(
+      /DELETE\s+FROM\s+public\.payment_methods\s+pm\s+WHERE\s+NOT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+auth\.users\s+u\s+WHERE\s+u\.id\s*=\s*pm\.owner_id\s*\)/i
+    );
+
+    const deleteIdx = migrationContent.indexOf('DELETE FROM public.payment_methods pm');
+    const addFkIdx = migrationContent.indexOf('ADD CONSTRAINT payment_methods_owner_id_fkey');
+    expect(deleteIdx).toBeGreaterThan(-1);
+    expect(addFkIdx).toBeGreaterThan(-1);
+    expect(deleteIdx).toBeLessThan(addFkIdx);
   });
 
   // 3. Migrate Existing Rows to profiles.user_id (auth.users.id)

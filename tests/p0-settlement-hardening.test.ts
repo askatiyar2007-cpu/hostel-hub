@@ -59,6 +59,10 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
   const createOrderCode = fs.readFileSync(createOrderRoutePath, 'utf-8');
   const verifyCode = fs.readFileSync(verifyRoutePath, 'utf-8');
   const webhookCode = fs.readFileSync(webhookRoutePath, 'utf-8');
+  const handlersPath = path.resolve(__dirname, '..', 'lib', 'payments', 'handlers.ts');
+  const adapterPath = path.resolve(__dirname, '..', 'lib', 'payments', 'adapter.ts');
+  const handlersCode = fs.readFileSync(handlersPath, 'utf-8');
+  const adapterCode = fs.readFileSync(adapterPath, 'utf-8');
 
   // =========================================================================
   // SECTION 1: Internal Gateway RPC Security & Caller Authorization
@@ -277,53 +281,61 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
   // SECTION 4: External Gateway Failure Handling & Order ID Persistence
   // =========================================================================
   describe('4. External Gateway Failure Handling, Recovery & Provider Rejection Semantics', () => {
-    it('verifies create-order route contains NO direct insert fallback on RPC failure', () => {
-      expect(createOrderCode).not.toContain("falling back to direct insert");
-      expect(createOrderCode).not.toMatch(/if\s*\(rpcError\)\s*\{[\s\S]*?\.insert\(/);
+    it('verifies create-order handler contains NO direct insert fallback on RPC failure and routes delegate to handlers', () => {
+      expect(createOrderCode).toContain('handleCreateOrder');
+      expect(verifyCode).toContain('handleVerifyPayment');
+      expect(webhookCode).toContain('handlePaymentWebhook');
+      expect(handlersCode).not.toContain('falling back to direct insert');
+      expect(handlersCode).not.toMatch(/if\s*\(rpcError\)\s*\{[\s\S]*?\.insert\(/);
     });
 
-    it('verifies create-order reserves in DB FIRST before calling external Knit Pay API', () => {
-      const rpcReservationIndex = createOrderCode.indexOf("supabaseServer.rpc('create_gateway_payment_order'");
-      const knitPayFetchIndex = createOrderCode.indexOf("fetch('https://knit-pay-upi.p.rapidapi.com/order/create'");
+    it('verifies create-order reserves in DB FIRST before calling provider-independent adapter.createOrder', () => {
+      const rpcReservationIndex = handlersCode.indexOf("'create_gateway_payment_order'");
+      const adapterCallIndex = handlersCode.indexOf('adapter.createOrder(');
 
       expect(rpcReservationIndex).toBeGreaterThan(0);
-      expect(knitPayFetchIndex).toBeGreaterThan(0);
-      expect(rpcReservationIndex).toBeLessThan(knitPayFetchIndex);
+      expect(adapterCallIndex).toBeGreaterThan(0);
+      expect(rpcReservationIndex).toBeLessThan(adapterCallIndex);
+      expect(handlersCode).not.toContain('knit-pay-upi.p.rapidapi.com');
+      expect(adapterCode).not.toContain('knit-pay-upi.p.rapidapi.com');
     });
 
     it('verifies provider rejection semantics strictly define definitive vs ambiguous codes', () => {
-      // Must define exact provider-documented definitive rejection status codes
-      expect(createOrderCode).toContain('definitiveRejectionStatusCodes = [400, 401, 403, 422]');
-      expect(createOrderCode).toContain('isDefinitiveRejection');
-      expect(createOrderCode).toContain("await supabaseServer.rpc('fail_gateway_payment'");
-      expect(createOrderCode).toContain('Gateway definitively rejected order creation');
+      expect(adapterCode).toContain('DEFINITIVE_REJECTION_STATUS_CODES = [400, 401, 403, 422]');
+      expect(adapterCode).toContain('isDefinitiveRejection');
+      expect(handlersCode).toContain("gatewayResult.outcome === 'definitive_rejection'");
+      expect(handlersCode).toContain("serviceClient.rpc('fail_gateway_payment'");
+      expect(handlersCode).toContain('Gateway definitively rejected order creation');
     });
 
     it('verifies uncertain outcomes (408, 409, 429, 5xx) retain reservation without calling fail_gateway_payment', () => {
-      expect(createOrderCode).toContain('[AMBIGUOUS GATEWAY OUTCOME:');
-      expect(createOrderCode).toContain('reservation retained for reconciliation');
-      expect(createOrderCode).toContain('Payment gateway returned an uncertain response');
-      expect(createOrderCode).toContain('status: response.status === 408 ? 504 : 502');
+      expect(handlersCode).toContain('[AMBIGUOUS GATEWAY OUTCOME:');
+      expect(handlersCode).toContain('reservation retained for reconciliation');
+      expect(handlersCode).toContain('Payment gateway returned an uncertain response');
+      expect(handlersCode).toContain('status: gatewayResult.httpStatus === 408 ? 504 : 502');
     });
 
-    it('verifies database update errors for ambiguous outcomes are caught and handled without releasing reservation', () => {
-      expect(createOrderCode).toContain('Failed to persist ambiguous outcome audit note to database');
-      expect(createOrderCode).toContain('Failed to persist network timeout ambiguous audit note to database');
-      // Must not call fail_gateway_payment on note update failure
-      expect(createOrderCode).not.toMatch(/noteUpdateError[\s\S]*?fail_gateway_payment/);
+    it('verifies ambiguous outcomes annotate via mark_gateway_order_ambiguous RPC and catch DB errors safely', () => {
+      const createOrderFn = handlersCode.slice(
+        handlersCode.indexOf('export async function handleCreateOrder'),
+        handlersCode.indexOf('export async function handleVerifyPayment')
+      );
+      expect(createOrderFn).toContain("'mark_gateway_order_ambiguous'");
+      expect(createOrderFn).toContain('Failed to persist ambiguous audit note via RPC:');
+      expect(createOrderFn).not.toMatch(/if\s*\(noteErr\)[\s\S]*?fail_gateway_payment/);
     });
 
-    it('verifies external order ID persistence failure catches DB error, logs recovery IDs, and does NOT return usable order', () => {
-      expect(createOrderCode).toContain('updateError || !updateData || updateData.length !== 1');
-      expect(createOrderCode).toContain('Critical: Failed to persist gateway order ID to database');
-      expect(createOrderCode).toContain('CRITICAL PERSISTENCE FAILURE');
-      expect(createOrderCode).toContain('Do not release blindly');
-      expect(createOrderCode).toContain('trackingId: trackingOrderId');
+    it('verifies external order ID persistence uses atomic RPC, catches errors, logs recovery IDs, and fails closed', () => {
+      expect(handlersCode).toContain("'attach_gateway_order_reference'");
+      expect(handlersCode).toContain('attachErr || !attachRes || attachRes.success !== true');
+      expect(handlersCode).toContain('CRITICAL PERSISTENCE FAILURE');
+      expect(handlersCode).toContain('Do not release blindly');
+      expect(handlersCode).toContain('trackingId: trackingOrderId');
     });
 
-    it('verifies Knit Pay payload includes paymentId and trackingOrderId in metadata for reliable recovery', () => {
-      expect(createOrderCode).toContain('paymentId: reservationPaymentId');
-      expect(createOrderCode).toContain('trackingOrderId: trackingOrderId');
+    it('verifies gateway payload includes paymentId and trackingOrderId in metadata for reliable recovery', () => {
+      expect(handlersCode).toContain('paymentId: reservationPaymentId');
+      expect(handlersCode).toContain('trackingOrderId');
     });
 
     it('simulates provider rejection semantics: definitive (400,401,403,422) vs ambiguous (408,409,429,500)', () => {
@@ -355,8 +367,8 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
     });
 
     it('simulates failure to persist the ambiguous-outcome audit note without releasing reservation', () => {
-      let releasedReservation = false;
-      let reservationStatus = 'pending';
+      const releasedReservation = false;
+      const reservationStatus = 'pending';
 
       const handleAmbiguousNoteFailure = (dbFails: boolean) => {
         let noteSaved = true;
@@ -384,12 +396,13 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
       expect(rpcLookups.length).toBe(2); // In confirm_gateway_payment and fail_gateway_payment
     });
 
-    it('proves that existing webhook route cannot recover external orders without scope expansion (audit finding)', () => {
-      // Existing webhook route only queries .eq('gateway_order_id', orderId)
-      expect(webhookCode).toMatch(/\.eq\('gateway_order_id',\s*orderId\)/);
-      // Existing webhook route does NOT inspect metadata.paymentId or metadata.trackingOrderId
-      expect(webhookCode).not.toContain('metadata?.paymentId');
-      expect(webhookCode).not.toContain('metadata?.trackingOrderId');
+    it('verifies Phase 1 webhook recovery supports gateway_order_id, reference_number, id, and metadata fallbacks', () => {
+      expect(handlersCode).toContain('fallbackPaymentId');
+      expect(handlersCode).toContain('fallbackTrackingOrderId');
+      expect(handlersCode).toContain(".eq('gateway_order_id', key)");
+      expect(handlersCode).toContain(".eq('reference_number', key)");
+      expect(adapterCode).toContain('metadata?.paymentId');
+      expect(adapterCode).toContain('metadata?.trackingOrderId');
     });
 
     it('documents that Knit Pay rejection classification is unverified against repository documentation', () => {
@@ -509,17 +522,15 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
       expect(migrationSql).toMatch(/paid_date\s*=\s*COALESCE\(paid_date,\s*NOW\(\)\)/);
     });
 
-    it('verifies verify and webhook routes require currency INR and exact amount', () => {
-      expect(verifyCode).toContain("capturedCurrency !== 'INR'");
-      expect(verifyCode).toContain('Math.abs(capturedAmount - expectedAmount) > 0.01');
-
-      expect(webhookCode).toContain("capturedCurrency !== 'INR'");
-      expect(webhookCode).toContain('Math.abs(capturedAmount - expectedAmount) > 0.01');
+    it('verifies verify and webhook handlers require currency INR and exact amount', () => {
+      expect(handlersCode).toContain("verifyResult.currency !== 'INR'");
+      expect(handlersCode).toContain('Math.abs(capturedAmount - expectedAmount) > 0.01');
+      expect(handlersCode).toContain("capturedCurrency !== 'INR'");
     });
 
-    it('verifies overpaid payments are recognized as collected in balance checks across SQL and create-order', () => {
+    it('verifies overpaid payments are recognized as collected in balance checks across SQL and handlers', () => {
       expect(migrationSql).toContain("payment_status = 'overpaid'");
-      expect(createOrderCode).toContain("p.payment_status === 'overpaid'");
+      expect(handlersCode).toContain("'overpaid'");
     });
 
     it('simulates late-capture partial-payment case: fee ₹10,000, prior collected ₹7,000, late capture ₹10,000', () => {
@@ -635,7 +646,7 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
 
       const overpaymentLiability = payments
         .filter((p) => p.payment_status === 'overpaid')
-        .reduce((sum, _p) => sum + 7000, 0); // excess amount
+        .reduce((sum) => sum + 7000, 0); // excess amount
 
       expect(earnedFeeRevenue).toBe(10000); // Correctly ₹10,000
       expect(overpaymentLiability).toBe(7000); // Correctly ₹7,000 refundable liability
@@ -647,8 +658,9 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
   // =========================================================================
   describe('6. Webhook Idempotency & Audit Protection', () => {
     it('verifies repeated webhook delivery returns already_processed without mutation', () => {
-      expect(webhookCode).toMatch(/payment\.payment_status\s*===\s*'completed'\s*\|\|\s*payment\.payment_status\s*===\s*'verified'/);
-      expect(webhookCode).toContain('already_processed: true');
+      expect(handlersCode).toContain("payment.payment_status === 'verified'");
+      expect(handlersCode).toContain("payment.payment_status === 'overpaid'");
+      expect(handlersCode).toContain('already_processed: true');
     });
 
     it('verifies confirm_gateway_payment returns already_processed when already completed', () => {

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { supabase } from '@/lib/supabase/client';
 import { useAuth } from '@/lib/auth/context';
 import { 
@@ -23,6 +23,10 @@ import {
   isPdfReceiptUrl,
   stripReceiptMarkerFromNotes,
 } from '@/lib/utils/payment-receipt';
+import {
+  hasActiveGatewayOrderReference,
+  isManualPendingVerificationPayment,
+} from '@/lib/payments/order-state';
 
 function chunkArray<T>(items: T[], size: number): T[][] {
   if (size <= 0 || items.length === 0) return [];
@@ -34,6 +38,92 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 }
 
 const UUID_BATCH_SIZE = 40;
+const ALLOWED_MANUAL_PAYMENT_METHODS = ['upi', 'bank', 'cash', 'card', 'manual'] as const;
+
+interface OwnerPaymentRow {
+  id?: string;
+  fee_id?: string | null;
+  student_fees_id?: string | null;
+  amount?: number | null;
+  amount_paid?: number | null;
+  payment_method?: string | null;
+  payment_mode?: string | null;
+  payment_type?: string | null;
+  gateway_payment_id?: string | null;
+  gateway_order_id?: string | null;
+  reference_number?: string | null;
+  payment_status?: string | null;
+  status?: string | null;
+  paid_date?: string | null;
+  verified_at?: string | null;
+  created_at?: string | null;
+  notes?: string | null;
+  receipt_url?: string | null;
+  clean_notes?: string | null;
+}
+
+interface OwnerFeeRecord {
+  id: string;
+  amount?: number | null;
+  amount_due?: number | null;
+  due_date?: string | null;
+  status?: string | null;
+  student_id?: string | null;
+  hostel_id?: string | null;
+  month_year?: string | null;
+  allocation_id?: string | null;
+  balance_due?: number | null;
+  has_pending_gateway_order?: boolean;
+  payment?: OwnerPaymentRow | null;
+  students?: {
+    profiles?: {
+      id?: string;
+      user_id?: string | null;
+      full_name?: string | null;
+      email?: string | null;
+      phone_number?: string | null;
+    } | null;
+  } | null;
+  room_allocations?: {
+    student_name?: string | null;
+    rooms?: { room_number?: string | null } | null;
+  } | null;
+}
+
+type ReminderRpcOutcome =
+  | { status: 'sent' }
+  | { status: 'already_sent_today' }
+  | { status: 'error'; message: string };
+
+function formatReminderErrorMessage(error: unknown): string {
+  const rawMessage =
+    typeof error === 'object' && error !== null && 'message' in error
+      ? String((error as { message?: unknown }).message || '').trim()
+      : error instanceof Error
+        ? error.message.trim()
+        : '';
+  return rawMessage || 'Failed to send payment reminder';
+}
+
+async function sendSingleFeeReminderRpc(feeId: string): Promise<ReminderRpcOutcome> {
+  try {
+    const { data, error } = await supabase.rpc('send_fee_payment_reminder', {
+      p_student_fees_id: feeId,
+    });
+    if (error) {
+      return { status: 'error', message: formatReminderErrorMessage(error) };
+    }
+    if (!data || typeof data !== 'object' || (data as { success?: unknown }).success !== true) {
+      return { status: 'error', message: 'Payment reminder could not be confirmed.' };
+    }
+    if ((data as { already_sent_today?: unknown }).already_sent_today === true) {
+      return { status: 'already_sent_today' };
+    }
+    return { status: 'sent' };
+  } catch (err: unknown) {
+    return { status: 'error', message: formatReminderErrorMessage(err) };
+  }
+}
 
 export default function OwnerPaymentsDashboard() {
   const { profile, user } = useAuth();
@@ -56,6 +146,10 @@ export default function OwnerPaymentsDashboard() {
   const [selectedFeeForMark, setSelectedFeeForMark] = useState<any | null>(null);
   const [selectedFeeForView, setSelectedFeeForView] = useState<any | null>(null);
   const [activeStudentsCount, setActiveStudentsCount] = useState(0);
+  const [sendingReminderIds, setSendingReminderIds] = useState<string[]>([]);
+  const [bulkSendingReminders, setBulkSendingReminders] = useState(false);
+  const sendingReminderIdsRef = useRef<Set<string>>(new Set());
+  const bulkReminderLockRef = useRef(false);
 
   const fetchData = useCallback(async () => {
     const ownerId = user?.id || profile?.user_id;
@@ -170,7 +264,7 @@ export default function OwnerPaymentsDashboard() {
 
       // 6. Chunked Batch Fetch Payments matching either fee_id or student_fees_id
       const PAYMENT_SELECT_COLUMNS =
-        'id, fee_id, student_fees_id, amount_paid, amount, payment_method, payment_mode, gateway_payment_id, reference_number, payment_status, status, paid_date, notes, gateway_order_id';
+        'id, fee_id, student_fees_id, amount_paid, amount, payment_method, payment_mode, payment_type, gateway_payment_id, reference_number, payment_status, status, paid_date, verified_at, created_at, notes, gateway_order_id';
       const paymentsById = new Map<string, any>();
       for (const feeChunk of chunkArray(feeIds, UUID_BATCH_SIZE)) {
         const [byFeeIdRes, byStudentFeeIdRes] = await Promise.all([
@@ -215,13 +309,43 @@ export default function OwnerPaymentsDashboard() {
         const directProfile = directProfilesMap.get(fee.student_id) || null;
         const allocation = allocationsMap.get(fee.allocation_id) || null;
         const hostel = hostelsMap.get(fee.hostel_id) || null;
-        const feePayments = paymentsData.filter(
-          (p: any) => p.fee_id === fee.id || p.student_fees_id === fee.id
-        );
+        const feePayments = paymentsData
+          .filter((p: OwnerPaymentRow) => p.fee_id === fee.id || p.student_fees_id === fee.id)
+          .sort((a: OwnerPaymentRow, b: OwnerPaymentRow) => {
+            const ta = new Date(a.created_at || a.paid_date || 0).getTime();
+            const tb = new Date(b.created_at || b.paid_date || 0).getTime();
+            return tb - ta;
+          });
 
-        // Find latest/active payment record
+        const isManualProofPending = isManualPendingVerificationPayment;
+        const isSettledPayment = (p: OwnerPaymentRow) =>
+          (p.status === 'completed' || p.status === 'verified') &&
+          (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status));
+        const isTerminalPayment = (p: OwnerPaymentRow) =>
+          ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status ?? '') ||
+          ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status ?? '');
+        const isGatewayOrderPending = (p: OwnerPaymentRow) =>
+          hasActiveGatewayOrderReference(p) &&
+          !isTerminalPayment(p) &&
+          (['pending', 'manual_pending'].includes(p.status ?? '') || ['pending', 'manual_pending'].includes(p.payment_status ?? ''));
+
+        const rentAmount = Number(fee.amount_due ?? fee.amount ?? 0);
+        const collectedAmount = Number(
+          feePayments
+            .filter(isSettledPayment)
+            .reduce((sum, p) => sum + Number(p.amount_paid ?? p.amount ?? 0), 0)
+            .toFixed(2)
+        );
+        const balanceDue = Math.max(0, Number((rentAmount - collectedAmount).toFixed(2)));
+        const hasPendingGatewayOrder =
+          fee.status !== 'paid' && fee.status !== 'cancelled' && feePayments.some(isGatewayOrderPending);
+
+        // Prefer active manual proof awaiting verification, then in-flight gateway order, then settled row, else latest
         const payment = feePayments.length > 0
-          ? feePayments.find((p: any) => p.payment_status === 'pending_verification') || feePayments[0]
+          ? feePayments.find(isManualProofPending) ||
+            feePayments.find(isGatewayOrderPending) ||
+            feePayments.find(isSettledPayment) ||
+            feePayments[0]
           : null;
 
         // Resolve student profile robustly
@@ -255,7 +379,10 @@ export default function OwnerPaymentsDashboard() {
 
         return {
           ...fee,
-          amount: Number(fee.amount_due ?? fee.amount ?? 0),
+          amount: rentAmount,
+          collected_amount: collectedAmount,
+          balance_due: balanceDue,
+          has_pending_gateway_order: hasPendingGatewayOrder,
           billing_period: period,
           students: resolvedStudent,
           room_allocations: allocation,
@@ -298,22 +425,33 @@ export default function OwnerPaymentsDashboard() {
 
   const handleBulkMarkPaid = async () => {
     if (selectedFeeIds.length === 0) return;
+
+    const selectedFees = selectedFeeIds
+      .map((feeId) => fees.find((f) => f.id === feeId) as OwnerFeeRecord | undefined)
+      .filter((f): f is OwnerFeeRecord => Boolean(f));
+
+    if (selectedFees.some((fee) => getFeePaymentFlags(fee).isGatewayOrderPending)) {
+      toast.error('One or more selected fees have an active online payment order pending reconciliation. Deselect them before marking paid manually.');
+      return;
+    }
+
     if (!confirm(`Are you sure you want to mark the ${selectedFeeIds.length} selected fees as paid manually?`)) return;
 
     setLoading(true);
     try {
       let count = 0;
-      for (const feeId of selectedFeeIds) {
-        const fee = fees.find((f) => f.id === feeId);
-        if (!fee || fee.status === 'paid') continue;
+      for (const fee of selectedFees) {
+        if (fee.status === 'paid' || fee.status === 'cancelled') continue;
+        const remainingDue = Number((fee.balance_due ?? fee.amount ?? 0).toFixed(2));
+        if (remainingDue <= 0) continue;
 
         const { error: paymentError } = await supabase.rpc('mark_fee_paid_manual', {
-          p_student_fees_id: feeId,
-          p_amount: fee.amount,
+          p_student_fees_id: fee.id,
+          p_amount: remainingDue,
           p_payment_method: 'cash',
           p_date: new Date().toISOString().split('T')[0],
           p_notes: 'Marked paid via bulk action',
-          p_verified_by: (user?.id || profile?.user_id)!
+          p_verified_by: profile?.id || undefined
         });
 
         if (paymentError) throw paymentError;
@@ -330,73 +468,99 @@ export default function OwnerPaymentsDashboard() {
   };
 
   const handleBulkSendReminders = async () => {
-    if (selectedFeeIds.length === 0) return;
-    if (!confirm(`Send payment reminders to ${selectedFeeIds.length} selected students?`)) return;
+    if (selectedFeeIds.length === 0 || bulkReminderLockRef.current) return;
 
-    setLoading(true);
+    const uniqueFeeIds = Array.from(new Set(selectedFeeIds));
+    const eligibleFeeIds = uniqueFeeIds.filter((feeId) => {
+      const fee = fees.find((f) => f.id === feeId);
+      if (!fee) return true;
+      const { isPendingVerification } = getFeePaymentFlags(fee);
+      return fee.status !== 'paid' && fee.status !== 'cancelled' && !isPendingVerification;
+    });
+
+    if (eligibleFeeIds.length === 0) {
+      toast.error('No eligible unpaid fees selected for reminders.');
+      return;
+    }
+
+    bulkReminderLockRef.current = true;
+    setBulkSendingReminders(true);
+    let sentCount = 0;
+    let alreadySentCount = 0;
+    const errorMessages: string[] = [];
+
     try {
-      let count = 0;
-      for (const feeId of selectedFeeIds) {
-        const fee = fees.find((f) => f.id === feeId);
-        if (!fee || fee.status === 'paid' || fee.status === 'pending_verification') continue;
-
-        // Fetch student's profile user_id
-        const { data } = await supabase
-          .from('students')
-          .select('profiles(user_id)')
-          .eq('id', fee.student_id)
-          .single();
-
-        const studentData = data as any;
-        const profiles = studentData?.profiles;
-        const userId = Array.isArray(profiles) ? profiles[0]?.user_id : profiles?.user_id;
-
-        if (userId) {
-          await supabase.from('notifications').insert({
-            user_id: userId,
-            title: 'Payment Reminder',
-            message: `Hi, this is a reminder to pay your rent of ₹${fee.amount} for ${fee.billing_period}. Due date was ${new Date(fee.due_date).toLocaleDateString()}.`,
-            type: 'payment'
-          });
-          count++;
+      for (const feeId of eligibleFeeIds) {
+        if (sendingReminderIdsRef.current.has(feeId)) continue;
+        sendingReminderIdsRef.current.add(feeId);
+        setSendingReminderIds((prev) => (prev.includes(feeId) ? prev : [...prev, feeId]));
+        try {
+          const outcome = await sendSingleFeeReminderRpc(feeId);
+          if (outcome.status === 'sent') {
+            sentCount++;
+          } else if (outcome.status === 'already_sent_today') {
+            alreadySentCount++;
+          } else {
+            errorMessages.push(outcome.message);
+          }
+        } finally {
+          sendingReminderIdsRef.current.delete(feeId);
+          setSendingReminderIds((prev) => prev.filter((id) => id !== feeId));
         }
       }
-      toast.success(`Successfully sent reminders to ${count} students!`);
-      setSelectedFeeIds([]);
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to send bulk reminders');
+
+      if (errorMessages.length > 0) {
+        const prefix =
+          sentCount > 0 || alreadySentCount > 0
+            ? `Sent ${sentCount} reminder(s)${alreadySentCount > 0 ? ` (${alreadySentCount} already sent today)` : ''}, ${errorMessages.length} failed: `
+            : '';
+        toast.error(`${prefix}${errorMessages[0]}`);
+      } else if (sentCount > 0) {
+        toast.success(
+          alreadySentCount > 0
+            ? `Sent ${sentCount} reminder(s) (${alreadySentCount} already sent today).`
+            : `Sent ${sentCount} payment reminder${sentCount === 1 ? '' : 's'}!`
+        );
+        setSelectedFeeIds([]);
+      } else if (alreadySentCount > 0) {
+        toast.success(
+          alreadySentCount === 1
+            ? 'Payment reminder was already sent today for this fee.'
+            : `Payment reminder was already sent today for all ${alreadySentCount} selected fees.`
+        );
+        setSelectedFeeIds([]);
+      }
     } finally {
-      setLoading(false);
+      bulkReminderLockRef.current = false;
+      setBulkSendingReminders(false);
     }
   };
 
-  const handleSendReminder = async (fee: any) => {
+  const handleSendReminder = async (fee: { id?: string | null } | null | undefined) => {
+    const feeId = typeof fee?.id === 'string' ? fee.id.trim() : '';
+    if (!feeId) {
+      toast.error('Invalid fee record.');
+      return;
+    }
+    if (sendingReminderIdsRef.current.has(feeId) || bulkReminderLockRef.current) {
+      return;
+    }
+
+    sendingReminderIdsRef.current.add(feeId);
+    setSendingReminderIds((prev) => (prev.includes(feeId) ? prev : [...prev, feeId]));
+
     try {
-      const { data } = await supabase
-        .from('students')
-        .select('profiles(user_id)')
-        .eq('id', fee.student_id)
-        .single();
-
-      const studentData = data as any;
-      const profiles = studentData?.profiles;
-      const userId = Array.isArray(profiles) ? profiles[0]?.user_id : profiles?.user_id;
-
-      if (!userId) {
-        toast.error('Could not find student profile to send notification');
-        return;
+      const outcome = await sendSingleFeeReminderRpc(feeId);
+      if (outcome.status === 'sent') {
+        toast.success('Payment reminder sent to student!');
+      } else if (outcome.status === 'already_sent_today') {
+        toast.success('Payment reminder was already sent today for this fee.');
+      } else {
+        toast.error(outcome.message);
       }
-
-      await supabase.from('notifications').insert({
-        user_id: userId,
-        title: 'Payment Reminder',
-        message: `Hi, this is a reminder to pay your rent of ₹${fee.amount} for ${fee.billing_period}. Due date was ${new Date(fee.due_date).toLocaleDateString()}.`,
-        type: 'payment'
-      });
-
-      toast.success('Reminder notification sent successfully to student!');
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to send reminder');
+    } finally {
+      sendingReminderIdsRef.current.delete(feeId);
+      setSendingReminderIds((prev) => prev.filter((id) => id !== feeId));
     }
   };
 
@@ -407,6 +571,8 @@ export default function OwnerPaymentsDashboard() {
       'Hostel': fee.hostels?.name || 'N/A',
       'Billing Period': fee.billing_period,
       'Amount': fee.amount,
+      'Collected Amount': fee.collected_amount ?? 0,
+      'Balance Due': fee.balance_due ?? fee.amount,
       'Due Date': fee.due_date,
       'Status': fee.status,
       'Payment Method': fee.payment?.payment_method || 'N/A',
@@ -454,6 +620,32 @@ export default function OwnerPaymentsDashboard() {
     return true;
   };
 
+  const getFeePaymentFlags = (fee: OwnerFeeRecord) => {
+    const paymentMethod = (fee.payment?.payment_method || '').toLowerCase();
+    const isOnline =
+      hasActiveGatewayOrderReference(fee.payment) ||
+      paymentMethod === 'knitpay' ||
+      paymentMethod === 'online' ||
+      paymentMethod === 'gateway';
+    const isPaid = fee.status === 'paid';
+    const isCancelled = fee.status === 'cancelled';
+    const isManualPendingVerification = isManualPendingVerificationPayment(fee.payment);
+    const isPaymentTerminal =
+      ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(fee.payment?.status ?? '') ||
+      ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(fee.payment?.payment_status ?? '');
+    const isGatewayOrderPending =
+      !isPaid &&
+      !isCancelled &&
+      (Boolean(fee.has_pending_gateway_order) ||
+        (Boolean(fee.payment) &&
+          hasActiveGatewayOrderReference(fee.payment) &&
+          !isPaymentTerminal &&
+          (['pending', 'manual_pending'].includes(fee.payment?.status ?? '') ||
+            ['pending', 'manual_pending'].includes(fee.payment?.payment_status ?? ''))));
+    const isPendingVerification = fee.status === 'pending_verification' && isManualPendingVerification;
+    return { isOnline, isPaid, isManualPendingVerification, isGatewayOrderPending, isPendingVerification };
+  };
+
   // Filter and search logic
   const filteredFees = fees.filter((fee) => {
     const studentName = (fee.students?.profiles?.full_name || fee.room_allocations?.student_name || '').toLowerCase();
@@ -465,20 +657,37 @@ export default function OwnerPaymentsDashboard() {
     const matchesStatus = statusFilter === 'all' || fee.status === statusFilter;
     const matchesTime = matchesPeriod(fee.due_date);
 
-    const paymentMethod = fee.payment?.payment_method || '';
+    const paymentMethod = (fee.payment?.payment_method || '').toLowerCase();
+    const isOnlineRecord =
+      hasActiveGatewayOrderReference(fee.payment) ||
+      paymentMethod === 'knitpay' ||
+      paymentMethod === 'online' ||
+      paymentMethod === 'gateway';
     const matchesPaymentType =
       paymentTypeFilter === 'all' ||
-      (paymentTypeFilter === 'online' && (paymentMethod === 'knitpay' || paymentMethod === 'online')) ||
-      (paymentTypeFilter === 'manual' && paymentMethod !== 'knitpay' && paymentMethod !== 'online');
+      (paymentTypeFilter === 'online' && isOnlineRecord) ||
+      (paymentTypeFilter === 'manual' && !isOnlineRecord);
 
     return matchesSearch && matchesHostel && matchesStatus && matchesTime && matchesPaymentType;
   });
 
   // Analytics Metrics
   const metrics = {
-    totalCollected: fees.filter((f) => f.status === 'paid').reduce((sum, f) => sum + Number(f.amount), 0),
-    pendingAmount: fees.filter((f) => f.status === 'pending' || f.status === 'pending_verification').reduce((sum, f) => sum + Number(f.amount), 0),
-    overdueAmount: fees.filter((f) => f.status === 'overdue').reduce((sum, f) => sum + Number(f.amount), 0),
+    totalCollected: fees.reduce((sum, f) => {
+      const invoiceAmount = Number(f.amount || 0);
+      if (Number(f.collected_amount ?? 0) > 0) {
+        return sum + Math.min(invoiceAmount, Number(f.collected_amount));
+      }
+      return f.status === 'paid' && (!f.payments || f.payments.length === 0)
+        ? sum + invoiceAmount
+        : sum;
+    }, 0),
+    pendingAmount: fees
+      .filter((f) => ['pending', 'pending_verification', 'partially_paid'].includes(f.status))
+      .reduce((sum, f) => sum + Number(f.balance_due ?? f.amount ?? 0), 0),
+    overdueAmount: fees
+      .filter((f) => f.status === 'overdue')
+      .reduce((sum, f) => sum + Number(f.balance_due ?? f.amount ?? 0), 0),
     totalStudents: activeStudentsCount
   };
 
@@ -596,7 +805,7 @@ export default function OwnerPaymentsDashboard() {
               : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          Online (Knit Pay)
+          Online Gateway
         </button>
         <button
           onClick={() => setPaymentTypeFilter('manual')}
@@ -646,9 +855,11 @@ export default function OwnerPaymentsDashboard() {
         >
           <option value="all">All Statuses</option>
           <option value="pending">Pending</option>
+          <option value="partially_paid">Partially Paid</option>
           <option value="pending_verification">Verifications Pending</option>
           <option value="paid">Paid</option>
           <option value="overdue">Overdue</option>
+          <option value="cancelled">Cancelled</option>
         </select>
 
         {/* Period Filter */}
@@ -679,10 +890,12 @@ export default function OwnerPaymentsDashboard() {
                 Mark Paid (Bulk)
               </button>
               <button
+                type="button"
                 onClick={handleBulkSendReminders}
-                className="border border-teal-200 text-teal-800 font-semibold px-3 py-1.5 rounded-lg text-[11px] hover:bg-teal-100 transition bg-white"
+                disabled={bulkSendingReminders}
+                className="border border-teal-200 text-teal-800 font-semibold px-3 py-1.5 rounded-lg text-[11px] hover:bg-teal-100 transition bg-white disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Send Reminders
+                {bulkSendingReminders ? 'Sending Reminders...' : 'Send Reminders'}
               </button>
               <button
                 onClick={() => setSelectedFeeIds([])}
@@ -758,11 +971,20 @@ export default function OwnerPaymentsDashboard() {
                     </td>
                     <td className="py-3.5 px-2 font-bold text-slate-900">
                       <div>
-                        <p className="font-bold text-slate-900">₹{fee.amount}</p>
+                        {Number(fee.collected_amount ?? 0) > 0 && Number(fee.balance_due ?? 0) > 0 ? (
+                          <div>
+                            <p className="font-bold text-slate-900">₹{fee.balance_due} due</p>
+                            <p className="text-[10px] font-normal text-amber-700">
+                              Paid ₹{fee.collected_amount} of ₹{fee.amount}
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="font-bold text-slate-900">₹{fee.amount}</p>
+                        )}
                         {fee.payment && (
                           <div className="text-[10px] font-normal text-slate-400 mt-0.5 space-y-0.5">
                             <p>
-                              Rec'd: <span className="font-semibold text-emerald-700">₹{fee.payment.amount_paid}</span>
+                              Received: <span className="font-semibold text-emerald-700">₹{fee.payment.amount_paid}</span>
                             </p>
                             {fee.payment.gateway_order_id && (
                               <p className="font-mono text-[9px] text-slate-400">
@@ -784,17 +1006,20 @@ export default function OwnerPaymentsDashboard() {
                     <td className="py-3.5 px-2">
                       <div className="flex flex-col gap-1 items-start">
                         {(() => {
-                          const isOnline =
-                            fee.payment?.payment_method === 'knitpay' ||
-                            fee.payment?.payment_method === 'online' ||
-                            fee.payment?.payment_mode === 'gateway';
-                          const isPaid = fee.status === 'paid';
-                          const isPendingVerification = fee.status === 'pending_verification';
+                          const { isOnline, isPaid, isGatewayOrderPending, isPendingVerification } = getFeePaymentFlags(fee);
 
                           if (isOnline && isPaid) {
                             return (
                               <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200/80 shadow-2xs">
                                 Online - Verified
+                              </span>
+                            );
+                          }
+
+                          if (isGatewayOrderPending) {
+                            return (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-50 text-amber-700 border border-amber-200/80 shadow-2xs">
+                                Online - Order Pending
                               </span>
                             );
                           }
@@ -813,8 +1038,12 @@ export default function OwnerPaymentsDashboard() {
                                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
                                 : fee.status === 'pending_verification'
                                 ? 'bg-amber-50 text-amber-700 border-amber-200/80 animate-pulse'
+                                : fee.status === 'partially_paid'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200/80'
                                 : fee.status === 'overdue'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200/80'
+                                : fee.status === 'cancelled'
+                                ? 'bg-slate-100 text-slate-500 border-slate-200'
                                 : 'bg-teal-50 text-teal-700 border-teal-200/80'
                             }`}>
                               {fee.status === 'pending_verification' ? 'Verify Proof' : fee.status.replace('_', ' ')}
@@ -849,8 +1078,11 @@ export default function OwnerPaymentsDashboard() {
                       </div>
                     </td>
                     <td className="py-3.5 px-4 text-right">
+                      {(() => {
+                        const { isGatewayOrderPending, isPendingVerification } = getFeePaymentFlags(fee);
+                        return (
                       <div className="flex items-center justify-end gap-1.5">
-                        {fee.payment && fee.status === 'pending_verification' ? (
+                        {isPendingVerification ? (
                           <button
                             onClick={() => setSelectedFeeForView(fee)}
                             className="bg-amber-600 hover:bg-amber-700 text-white font-bold px-2.5 py-1.5 rounded-lg text-[10px] shadow-2xs transition flex items-center gap-1"
@@ -858,26 +1090,44 @@ export default function OwnerPaymentsDashboard() {
                           >
                             <Eye size={12} /> Verify & Mark Paid
                           </button>
-                        ) : fee.status !== 'paid' ? (
+                        ) : isGatewayOrderPending ? (
+                          <span className="inline-flex items-center px-2.5 py-1 rounded-lg text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200/80">
+                            Online Order Pending
+                          </span>
+                        ) : fee.status !== 'paid' && fee.status !== 'cancelled' ? (
                           <button
                             onClick={() => setSelectedFeeForMark(fee)}
                             className="bg-teal-600 hover:bg-teal-700 text-white font-bold px-2.5 py-1.5 rounded-lg text-[10px] shadow-2xs transition"
                           >
                             Mark Paid
                           </button>
+                        ) : fee.status === 'cancelled' ? (
+                          <span className="text-[11px] text-slate-400 font-semibold px-2">Cancelled</span>
                         ) : (
                           <span className="text-[11px] text-emerald-700 font-semibold px-2">Verified</span>
                         )}
-                        {fee.status !== 'paid' && fee.status !== 'pending_verification' && (
+                        {fee.status !== 'paid' && fee.status !== 'cancelled' && !isPendingVerification && (
                           <button
+                            type="button"
                             onClick={() => handleSendReminder(fee)}
-                            className="p-1.5 hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-500 hover:text-slate-800 transition"
+                            disabled={bulkSendingReminders || sendingReminderIds.includes(fee.id)}
+                            className="p-1.5 hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-500 hover:text-slate-800 transition disabled:opacity-50 disabled:cursor-not-allowed"
                             title="Send Notification Reminder"
+                            aria-label={
+                              sendingReminderIds.includes(fee.id)
+                                ? 'Sending notification reminder'
+                                : 'Send Notification Reminder'
+                            }
                           >
-                            <Send size={12} />
+                            <Send
+                              size={12}
+                              className={sendingReminderIds.includes(fee.id) ? 'animate-pulse' : ''}
+                            />
                           </button>
                         )}
                       </div>
+                        );
+                      })()}
                     </td>
                   </tr>
                 ))
@@ -891,7 +1141,7 @@ export default function OwnerPaymentsDashboard() {
       {selectedFeeForMark && (
         <MarkPaidModal
           fee={selectedFeeForMark}
-          ownerProfileId={(user?.id || profile?.user_id)!}
+          ownerProfileId={(profile?.id || user?.id)!}
           onClose={() => setSelectedFeeForMark(null)}
           onSuccess={() => {
             setSelectedFeeForMark(null);
@@ -904,7 +1154,7 @@ export default function OwnerPaymentsDashboard() {
       {selectedFeeForView && (
         <VerifyPaymentModal
           fee={selectedFeeForView}
-          ownerUserId={(user?.id || profile?.user_id)!}
+          ownerUserId={(profile?.id || user?.id)!}
           onClose={() => setSelectedFeeForView(null)}
           onSuccess={() => {
             setSelectedFeeForView(null);
@@ -928,11 +1178,15 @@ interface MarkPaidModalProps {
 }
 
 function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModalProps) {
+  const invoiceTotal = Number(fee.amount_due ?? fee.amount ?? 0);
+  const alreadyCollected = Number(fee.collected_amount ?? 0);
+  const remainingDue = Number((fee.balance_due ?? Math.max(0, invoiceTotal - alreadyCollected)).toFixed(2));
   const [method, setMethod] = useState('upi');
   const [reference, setReference] = useState('');
   const [date, setDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(false);
+  const submitLockRef = useRef(false);
 
   // Set default reference if fee has existing pending reference
   useEffect(() => {
@@ -940,22 +1194,59 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
       // If it starts with CASH-, don't prefill reference (let them leave blank or input reference)
       if (!fee.payment.reference_number.startsWith('CASH-')) {
         setReference(fee.payment.reference_number);
+      } else {
+        setReference('');
       }
+    } else {
+      setReference('');
     }
   }, [fee]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || loading) return;
+    if (fee.has_pending_gateway_order) {
+      toast.error('An online payment order is pending reconciliation for this fee. Wait before marking paid manually.');
+      return;
+    }
+    if (fee.status === 'paid' || fee.status === 'cancelled') {
+      toast.error('This fee cannot be marked paid manually.');
+      return;
+    }
+    if (!ALLOWED_MANUAL_PAYMENT_METHODS.includes(method as (typeof ALLOWED_MANUAL_PAYMENT_METHODS)[number])) {
+      toast.error('Please select a valid payment method.');
+      return;
+    }
+    if (!Number.isFinite(remainingDue) || remainingDue <= 0) {
+      toast.error('This fee has no remaining balance due.');
+      return;
+    }
+    const authoritativeRemaining = Number(Math.max(0, invoiceTotal - alreadyCollected).toFixed(2));
+    if (invoiceTotal > 0 && remainingDue > authoritativeRemaining + 0.009) {
+      toast.error(`Payment amount cannot exceed remaining balance due of ₹${authoritativeRemaining}.`);
+      return;
+    }
+
+    const trimmedRef = reference.trim();
+    if (trimmedRef.length > 120) {
+      toast.error('Transaction reference number must be 120 characters or fewer.');
+      return;
+    }
+
+    const preservedNotes = notes.trim() || 'Payment approved by owner';
+
+    submitLockRef.current = true;
     setLoading(true);
 
     try {
       const { error } = await supabase.rpc('mark_fee_paid_manual', {
         p_student_fees_id: fee.id,
-        p_amount: fee.amount,
+        p_amount: remainingDue,
         p_payment_method: method,
         p_date: date,
-        p_notes: notes.trim() || 'Payment approved by owner',
-        p_verified_by: ownerProfileId
+        p_notes: preservedNotes,
+        p_verified_by: ownerProfileId,
+        p_reference_number: trimmedRef || null,
       });
 
       if (error) throw error;
@@ -966,6 +1257,7 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
       console.error(err);
       toast.error(err.message || 'Failed to mark payment as paid');
     } finally {
+      submitLockRef.current = false;
       setLoading(false);
     }
   };
@@ -977,7 +1269,7 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
         <div className="flex items-center justify-between border-b p-5 bg-zinc-50 dark:bg-zinc-900/50 shrink-0">
           <div>
             <h3 className="font-bold text-base text-foreground font-display">Mark Payment as Paid</h3>
-            <p className="text-[11px] text-muted-foreground mt-0.5">Record a manual rent payment or approve receipt.</p>
+            <p className="text-[11px] text-muted-foreground mt-0.5">Record an offline cash, UPI, bank, card, or manual payment.</p>
           </div>
           <button onClick={onClose} className="p-1.5 hover:bg-zinc-200 dark:hover:bg-zinc-800 rounded-lg text-muted-foreground transition cursor-pointer">
             <X size={16} />
@@ -1001,16 +1293,19 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
               <p className="font-bold text-foreground mt-0.5">Room {fee.room_allocations?.rooms?.room_number || 'N/A'}</p>
             </div>
             <div>
-              <p className="text-[10px] text-muted-foreground uppercase font-bold tracking-wider">Amount Due</p>
-              <p className="font-black text-primary mt-0.5">₹{fee.amount}</p>
+              <p className="text-[10px] text-muted-foreground uppercase font-bold tracking-wider">Remaining Balance Due</p>
+              <p className="font-black text-primary mt-0.5">₹{remainingDue}</p>
+              {alreadyCollected > 0 && (
+                <p className="text-[10px] text-muted-foreground">Collected ₹{alreadyCollected} of ₹{invoiceTotal}</p>
+              )}
             </div>
           </div>
 
           {/* Payment Method Received */}
           <div className="space-y-1">
             <label className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Payment Method Received</label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {['upi', 'bank', 'cash', 'other'].map((m) => (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {['upi', 'bank', 'cash', 'card', 'manual'].map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -1021,7 +1316,7 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
                       : 'border-border text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  {m === 'bank' ? 'Bank Transfer' : m}
+                  {m === 'bank' ? 'Bank Transfer' : m.toUpperCase()}
                 </button>
               ))}
             </div>
@@ -1029,8 +1324,9 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
 
           {/* Transaction ID / Reference */}
           <div className="space-y-1">
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Transaction ID / Reference (Optional)</label>
+            <label htmlFor="mark-paid-reference" className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Transaction ID / Reference (Optional)</label>
             <input
+              id="mark-paid-reference"
               type="text"
               placeholder="e.g. UTR number, Cash Receipt #"
               value={reference}
@@ -1041,8 +1337,9 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
 
           {/* Payment Date */}
           <div className="space-y-1">
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Payment Date</label>
+            <label htmlFor="mark-paid-date" className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Payment Date</label>
             <input
+              id="mark-paid-date"
               type="date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
@@ -1053,8 +1350,9 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
 
           {/* Notes */}
           <div className="space-y-1">
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Verification Notes (Optional)</label>
+            <label htmlFor="mark-paid-notes" className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Verification Notes (Optional)</label>
             <textarea
+              id="mark-paid-notes"
               placeholder="e.g. Verified in Bank statement, cash received in office"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
@@ -1075,7 +1373,7 @@ function MarkPaidModal({ fee, ownerProfileId, onClose, onSuccess }: MarkPaidModa
             <button
               type="submit"
               disabled={loading}
-              className="flex-1 h-9 bg-primary hover:bg-primary/95 text-white font-semibold rounded-lg flex items-center justify-center gap-1 shadow-md shadow-primary/10 transition"
+              className="flex-1 h-9 bg-primary hover:bg-primary/95 text-white font-semibold rounded-lg flex items-center justify-center gap-1 shadow-md shadow-primary/10 transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {loading ? 'Processing...' : 'Confirm & Mark Paid'}
             </button>
@@ -1095,61 +1393,103 @@ interface VerifyPaymentModalProps {
   onSuccess: () => void;
 }
 
-function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess }: VerifyPaymentModalProps) {
+function VerifyPaymentModal({ fee, onClose, onSuccess }: VerifyPaymentModalProps) {
   const [loading, setLoading] = useState(false);
   const payment = fee.payment;
   const receiptUrl = payment?.receipt_url ?? extractReceiptUrlFromNotes(payment?.notes);
-  const studentNotes = payment?.clean_notes !== undefined ? payment.clean_notes : stripReceiptMarkerFromNotes(payment?.notes);
-  const expectedAmount = Number(fee.amount);
-  const receivedAmount = Number(payment?.amount_paid || 0);
-  const amountsMatch = expectedAmount === receivedAmount;
-  const isOverpayment = receivedAmount > expectedAmount;
-  const isPartial = receivedAmount < expectedAmount;
+  const [resolvedReceiptUrl, setResolvedReceiptUrl] = useState<string | null>(receiptUrl);
 
-  const handleAction = async (action: 'verify' | 'partial' | 'reject', override: boolean = false) => {
+  useEffect(() => {
+    setResolvedReceiptUrl(receiptUrl);
+    if (!receiptUrl || !payment?.id) return;
+    const isPrivatePaymentsRef =
+      /^\/?(?:payments\/receipts\/|receipts\/)/i.test(receiptUrl) ||
+      /\/storage\/v1\/object\/(?:(?:public|sign)\/)?payments\//i.test(receiptUrl);
+    if (!isPrivatePaymentsRef) return;
+
+    let cancelled = false;
+    fetch('/api/payments/receipt-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: payment.id }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.signedUrl) {
+          setResolvedReceiptUrl(data.signedUrl);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [receiptUrl, payment?.id]);
+  const studentNotes = payment?.clean_notes !== undefined ? payment.clean_notes : stripReceiptMarkerFromNotes(payment?.notes);
+  const invoiceTotal = Number(fee.amount_due ?? fee.amount ?? 0);
+  const alreadyCollected = Number(fee.collected_amount ?? 0);
+  const remainingBalance = Number((fee.balance_due ?? Math.max(0, invoiceTotal - alreadyCollected)).toFixed(2));
+  const receivedAmount = Number(payment?.amount_paid ?? payment?.amount ?? 0);
+  const maxApprovableAmount = Math.max(0, Number(Math.min(receivedAmount, remainingBalance).toFixed(2)));
+  const [approvedAmountInput, setApprovedAmountInput] = useState<string>(() => String(maxApprovableAmount));
+  const parsedApprovedInput = Number(approvedAmountInput);
+  const approvedPreview = Number.isFinite(parsedApprovedInput) ? Math.max(0, parsedApprovedInput) : 0;
+  const amountsMatch = Math.abs(remainingBalance - receivedAmount) < 0.01;
+  const isOverpayment = receivedAmount > remainingBalance + 0.009;
+  const isPartial = receivedAmount < remainingBalance - 0.009;
+  const isGatewayOrder =
+    payment?.payment_mode === 'gateway' ||
+    Boolean(payment?.gateway_order_id);
+
+  const handleAction = async (
+    action: 'approve' | 'reject',
+    approvedAmountOverride?: number,
+    overrideNote?: string
+  ) => {
+    if (isGatewayOrder) {
+      toast.error('Online gateway orders must be verified through the gateway/webhook flow.');
+      return;
+    }
+
+    let verifiedAmount: number | null = null;
+    if (action === 'approve') {
+      const candidate = approvedAmountOverride ?? Number(approvedAmountInput);
+      if (!Number.isFinite(candidate) || candidate <= 0) {
+        toast.error('Approved amount must be greater than ₹0.');
+        return;
+      }
+      if (candidate > receivedAmount + 0.009) {
+        toast.error(`Approved amount cannot exceed submitted payment of ₹${receivedAmount}.`);
+        return;
+      }
+      if (candidate > remainingBalance + 0.009) {
+        toast.error(`Approved amount cannot exceed remaining balance due of ₹${remainingBalance}.`);
+        return;
+      }
+      verifiedAmount = Number(candidate.toFixed(2));
+    }
+
     setLoading(true);
     try {
-      // Call authoritative atomic verify_student_payment RPC
+      // Call authoritative atomic verify_student_payment RPC (database trigger/function manages notifications server-side)
       const { error: verifyError } = await supabase.rpc('verify_student_payment', {
         p_payment_id: payment.id,
         p_action: action,
-        p_verified_amount: receivedAmount,
-        p_notes: override ? 'Verified via owner override' : null
+        p_verified_amount: verifiedAmount,
+        p_notes: overrideNote ?? null
       });
 
       if (verifyError) throw verifyError;
 
-      // 3. Create Notification for the student
-      const studentProfiles = fee.students?.profiles;
-      const studentUserId = Array.isArray(studentProfiles) ? studentProfiles[0]?.user_id : studentProfiles?.user_id;
-
-      if (studentUserId) {
-        let title = 'Payment Verified';
-        let msg = `Your payment of ₹${receivedAmount} for ${fee.billing_period} has been verified as PAID ✓.`;
-
-        if (action === 'partial') {
-          title = 'Partial Payment Received';
-          msg = `Your payment of ₹${receivedAmount} for ${fee.billing_period} has been recorded as partial. Balance is still pending.`;
-        } else if (action === 'reject') {
-          title = 'Payment Rejected';
-          msg = `Your payment verification request of ₹${receivedAmount} for ${fee.billing_period} has been rejected. Please re-upload proof.`;
-        }
-
-        await supabase.from('notifications').insert({
-          user_id: studentUserId,
-          title,
-          message: msg,
-          type: 'payment'
-        });
+      if (action === 'reject') {
+        toast.success('Payment verification rejected.');
+      } else if (verifiedAmount !== null && verifiedAmount < remainingBalance - 0.009) {
+        toast.success(
+          `Approved ₹${verifiedAmount.toLocaleString()}. Remaining balance ₹${(remainingBalance - verifiedAmount).toFixed(2)} stays due.`
+        );
+      } else {
+        toast.success('Payment verified and marked as PAID!');
       }
-
-      toast.success(
-        action === 'verify'
-          ? 'Payment marked as PAID and verified!'
-          : action === 'partial'
-          ? 'Payment marked as partial.'
-          : 'Payment verification rejected.'
-      );
       onSuccess();
     } catch (err: any) {
       console.error(err);
@@ -1180,17 +1520,17 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
             <div>
               <h4 className="font-bold text-xs uppercase tracking-wider text-zinc-400 mb-2">Uploaded Document</h4>
               <div className="aspect-[4/3] w-full border rounded-xl overflow-hidden bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center p-1 shadow-inner relative group">
-                {receiptUrl ? (
-                  isPdfReceiptUrl(receiptUrl) ? (
+                {resolvedReceiptUrl ? (
+                  isPdfReceiptUrl(resolvedReceiptUrl) ? (
                     <div className="flex flex-col items-center justify-center text-center p-4">
                       <FileText className="h-10 w-10 text-red-500 mb-2" />
                       <span className="font-bold text-xs">PDF Document Receipt</span>
-                      <a href={receiptUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline text-[10px] mt-2 font-semibold">Open PDF in new tab</a>
+                      <a href={resolvedReceiptUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline text-[10px] mt-2 font-semibold">Open PDF in new tab</a>
                     </div>
                   ) : (
                     <>
-                      <img src={receiptUrl} alt="Receipt proof" className="w-full h-full object-contain rounded-lg" />
-                      <a href={receiptUrl} target="_blank" rel="noreferrer" className="absolute bottom-2 right-2 bg-black/60 hover:bg-black/85 text-white font-bold p-1.5 rounded-lg text-[10px] flex items-center gap-1 transition-all opacity-0 group-hover:opacity-100">
+                      <img src={resolvedReceiptUrl} alt="Receipt proof" className="w-full h-full object-contain rounded-lg" />
+                      <a href={resolvedReceiptUrl} target="_blank" rel="noreferrer" className="absolute bottom-2 right-2 bg-black/60 hover:bg-black/85 text-white font-bold p-1.5 rounded-lg text-[10px] flex items-center gap-1 transition-all opacity-0 group-hover:opacity-100">
                         Full View <ExternalLink size={10} />
                       </a>
                     </>
@@ -1220,13 +1560,44 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
               {/* Amounts box */}
               <div className="bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-150 dark:border-zinc-800/80 rounded-xl p-3.5 space-y-3">
                 <div className="flex justify-between items-center">
-                  <span className="text-muted-foreground">Expected Fee Amount:</span>
-                  <span className="font-bold text-foreground text-sm">₹{expectedAmount.toLocaleString()}</span>
+                  <span className="text-muted-foreground">Total Fee Amount:</span>
+                  <span className="font-semibold text-foreground">₹{invoiceTotal.toLocaleString()}</span>
+                </div>
+                {alreadyCollected > 0 && (
+                  <div className="flex justify-between items-center">
+                    <span className="text-muted-foreground">Already Collected:</span>
+                    <span className="font-semibold text-emerald-700">₹{alreadyCollected.toLocaleString()}</span>
+                  </div>
+                )}
+                <div className="flex justify-between items-center">
+                  <span className="text-muted-foreground">Remaining Balance Due:</span>
+                  <span className="font-bold text-foreground text-sm">₹{remainingBalance.toLocaleString()}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-muted-foreground">Received Amount:</span>
+                  <span className="text-muted-foreground">Submitted Amount:</span>
                   <span className="font-extrabold text-foreground text-sm">₹{receivedAmount.toLocaleString()}</span>
                 </div>
+
+                {!isOverpayment && maxApprovableAmount > 0 && (
+                  <div className="space-y-1 pt-1">
+                    <label
+                      htmlFor="approved-payment-amount"
+                      className="block text-[10px] font-bold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Verified Amount to Credit (₹)
+                    </label>
+                    <input
+                      id="approved-payment-amount"
+                      type="number"
+                      min="0.01"
+                      max={maxApprovableAmount}
+                      step="0.01"
+                      value={approvedAmountInput}
+                      onChange={(e) => setApprovedAmountInput(e.target.value)}
+                      className="w-full h-8 px-2.5 border border-border bg-card text-foreground rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-primary"
+                    />
+                  </div>
+                )}
                 
                 <div className="border-t border-dashed border-zinc-200 dark:border-zinc-800 pt-2.5 flex justify-between items-center">
                   <span className="text-muted-foreground">Amount Match Check:</span>
@@ -1246,7 +1617,7 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
                   <CheckCircle size={16} className="shrink-0 mt-0.5" />
                   <div>
                     <p className="font-bold">Amount verified!</p>
-                    <p className="text-[11px] leading-relaxed mt-0.5">Ready to mark as paid. Amounts match exactly.</p>
+                    <p className="text-[11px] leading-relaxed mt-0.5">Ready to mark as paid. Amounts match remaining due.</p>
                   </div>
                 </div>
               )}
@@ -1255,8 +1626,10 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
                 <div className="bg-amber-50/50 dark:bg-amber-950/10 border border-amber-200/50 dark:border-amber-900/50 rounded-xl p-3 flex gap-2 text-amber-800 dark:text-amber-300">
                   <AlertCircle size={16} className="shrink-0 mt-0.5" />
                   <div>
-                    <p className="font-bold">Amount mismatch (Underpayment)</p>
-                    <p className="text-[11px] leading-relaxed mt-0.5">Expected: ₹{expectedAmount.toLocaleString()} vs Received: ₹{receivedAmount.toLocaleString()}.</p>
+                    <p className="font-bold">Partial Payment Submitted</p>
+                    <p className="text-[11px] leading-relaxed mt-0.5">
+                      Remaining Due: ₹{remainingBalance.toLocaleString()} vs Submitted: ₹{receivedAmount.toLocaleString()}. Approving leaves ₹{Math.max(0, remainingBalance - approvedPreview).toLocaleString()} still due.
+                    </p>
                   </div>
                 </div>
               )}
@@ -1265,8 +1638,10 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
                 <div className="bg-red-50/50 dark:bg-red-950/10 border border-red-200/50 dark:border-red-900/50 rounded-xl p-3 flex gap-2 text-red-800 dark:text-red-300">
                   <AlertCircle size={16} className="shrink-0 mt-0.5" />
                   <div>
-                    <p className="font-bold">Amount mismatch (Overpayment)</p>
-                    <p className="text-[11px] leading-relaxed mt-0.5">Expected: ₹{expectedAmount.toLocaleString()} vs Received: ₹{receivedAmount.toLocaleString()}.</p>
+                    <p className="font-bold">Submitted Amount Exceeds Remaining Due</p>
+                    <p className="text-[11px] leading-relaxed mt-0.5">
+                      Remaining Due: ₹{remainingBalance.toLocaleString()} vs Submitted: ₹{receivedAmount.toLocaleString()}. Approve up to remaining balance due only, or reject and ask the student to resubmit.
+                    </p>
                   </div>
                 </div>
               )}
@@ -1277,71 +1652,58 @@ function VerifyPaymentModal({ fee, ownerUserId: _ownerUserId, onClose, onSuccess
               {amountsMatch ? (
                 <div className="flex flex-col gap-2">
                   <button
-                    onClick={() => handleAction('verify', false)}
-                    disabled={loading}
-                    className="w-full h-9 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg shadow-md flex items-center justify-center gap-1 transition"
+                    onClick={() => handleAction('approve')}
+                    disabled={loading || isGatewayOrder}
+                    className="w-full h-9 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg shadow-md flex items-center justify-center gap-1 transition disabled:opacity-50"
                   >
-                    {loading ? 'Processing...' : 'Auto-Mark as Paid'}
+                    {loading ? 'Processing...' : `Approve & Mark Paid (₹${approvedPreview.toLocaleString()})`}
                   </button>
                   <button
-                    onClick={() => handleAction('reject', false)}
-                    disabled={loading}
-                    className="w-full h-9 border border-red-200 hover:bg-red-50 dark:border-red-900/40 dark:hover:bg-red-950/20 text-red-600 font-semibold rounded-lg flex items-center justify-center gap-1 transition bg-card"
+                    onClick={() => handleAction('reject')}
+                    disabled={loading || isGatewayOrder}
+                    className="w-full h-9 border border-red-200 hover:bg-red-50 dark:border-red-900/40 dark:hover:bg-red-950/20 text-red-600 font-semibold rounded-lg flex items-center justify-center gap-1 transition bg-card disabled:opacity-50"
                   >
-                    Override & Reject Payment
+                    Reject Payment
                   </button>
                 </div>
               ) : isPartial ? (
-                <div className="flex flex-col gap-2">
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => handleAction('partial', false)}
-                      disabled={loading}
-                      className="flex-1 h-9 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg shadow-md transition"
-                    >
-                      {loading ? 'Processing...' : 'Mark as Partial'}
-                    </button>
-                    <button
-                      onClick={() => handleAction('reject', false)}
-                      disabled={loading}
-                      className="flex-1 h-9 bg-red-605 hover:bg-red-700 text-white font-bold rounded-lg shadow-md transition"
-                    >
-                      Reject
-                    </button>
-                  </div>
+                <div className="flex gap-2">
                   <button
-                    onClick={() => handleAction('verify', true)}
-                    disabled={loading}
-                    className="w-full h-9 border border-border hover:bg-zinc-100 dark:hover:bg-zinc-800 text-foreground font-semibold rounded-lg shadow-sm transition bg-card"
+                    onClick={() => handleAction('approve')}
+                    disabled={loading || isGatewayOrder}
+                    className="flex-1 h-9 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg shadow-md transition disabled:opacity-50 px-2"
                   >
-                    Override & Mark Paid Anyway
+                    {loading ? 'Processing...' : `Approve Partial (₹${approvedPreview.toLocaleString()})`}
+                  </button>
+                  <button
+                    onClick={() => handleAction('reject')}
+                    disabled={loading || isGatewayOrder}
+                    className="flex-1 h-9 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shadow-md transition disabled:opacity-50"
+                  >
+                    Reject
                   </button>
                 </div>
               ) : (
-                // Overpayment
-                <div className="flex flex-col gap-2">
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => handleAction('verify', true)}
-                      disabled={loading}
-                      className="flex-1 h-9 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg shadow-md transition"
-                    >
-                      {loading ? 'Processing...' : 'Mark Paid + Refund'}
-                    </button>
-                    <button
-                      onClick={() => handleAction('reject', false)}
-                      disabled={loading}
-                      className="flex-1 h-9 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shadow-md transition"
-                    >
-                      Reject
-                    </button>
-                  </div>
+                <div className="flex gap-2">
                   <button
-                    onClick={() => handleAction('verify', true)}
-                    disabled={loading}
-                    className="w-full h-9 border border-border hover:bg-zinc-100 dark:hover:bg-zinc-800 text-foreground font-semibold rounded-lg shadow-sm transition bg-card"
+                    onClick={() =>
+                      handleAction(
+                        'approve',
+                        remainingBalance,
+                        `Approved up to remaining balance ₹${remainingBalance}`
+                      )
+                    }
+                    disabled={loading || isGatewayOrder || remainingBalance <= 0}
+                    className="flex-1 h-9 bg-green-600 hover:bg-green-700 text-white font-bold rounded-lg shadow-md transition disabled:opacity-50 px-2"
                   >
-                    Override
+                    {loading ? 'Processing...' : `Approve Remaining Due (₹${remainingBalance.toLocaleString()})`}
+                  </button>
+                  <button
+                    onClick={() => handleAction('reject')}
+                    disabled={loading || isGatewayOrder}
+                    className="flex-1 h-9 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shadow-md transition disabled:opacity-50"
+                  >
+                    Reject
                   </button>
                 </div>
               )}

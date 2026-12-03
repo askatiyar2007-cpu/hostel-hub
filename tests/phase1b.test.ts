@@ -15,9 +15,11 @@ describe('Phase 1B Billing UI Verification', () => {
     // Must query from('student_fees')
     expect(content).toMatch(/from\(['"]student_fees['"]\)/);
 
-    // Must use real deposit_status
+    // Must use real deposit_status and current authoritative monthly rent display helpers
     expect(content).toContain('deposit_status');
-    expect(content).toContain('monthlyRentStatus');
+    expect(content).toContain('currentMonthFee');
+    expect(content).toContain('currentMonthMeta');
+    expect(content).toContain('getFeeDisplayMeta');
   });
 
   test('Owner billing page queries student_fees and uses owner auth ID', () => {

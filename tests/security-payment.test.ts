@@ -1,5 +1,7 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { createHmac } from 'crypto';
 import { NextRequest } from 'next/server';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 // Mock lib/supabase/server
 vi.mock('@/lib/supabase/server', () => ({
@@ -36,12 +38,20 @@ vi.mock('@supabase/ssr', () => ({
 import { POST as createOrderPOST } from '../app/api/payments/create-order/route';
 import { POST as verifyPOST } from '../app/api/payments/verify/route';
 import { POST as webhookPOST } from '../app/api/payments/webhook/route';
+import { handlePaymentWebhook, handleVerifyPayment } from '../lib/payments/handlers';
+import { parseStandardWebhookEvent } from '../lib/payments/adapter';
+import type { PaymentGatewayAdapter } from '../lib/payments/types';
+import { supabaseServer } from '../lib/supabase/server';
 import { middleware } from '../middleware';
 
 describe('P0/P1 Security Lockdown Verification', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://mock-supabase.co';
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'mock-anon-key';
+    delete process.env.PAYMENT_GATEWAY_ENABLED;
+    delete process.env.PAYMENT_GATEWAY_WEBHOOK_SECRET;
+    delete process.env.PAYMENT_WEBHOOK_SECRET;
     process.env.KNITPAY_WEBHOOK_SECRET = 'test_secret_key_12345';
   });
 
@@ -123,8 +133,31 @@ describe('P0/P1 Security Lockdown Verification', () => {
     });
   });
 
-  describe('P0-4: Payment Webhook Cryptographic Verification', () => {
-    test('rejects webhook requests when signature header is missing completely', async () => {
+  describe('P0-4: Payment Webhook Cryptographic Verification & Fail-Closed Gateway Behavior', () => {
+    function makeEnabledTestAdapter(overrides: Partial<PaymentGatewayAdapter> = {}): PaymentGatewayAdapter {
+      return {
+        providerId: 'test_sandbox',
+        mode: 'sandbox',
+        isEnabled: () => true,
+        createOrder: async (input) => ({
+          accepted: true,
+          outcome: 'created',
+          providerOrderId: `ext_${input.trackingOrderId}`,
+        }),
+        verifyPayment: async (input) => ({
+          verified: false,
+          status: 'failed',
+          providerOrderId: input.orderId,
+          signatureValid: false,
+          reason: 'Invalid payment signature',
+        }),
+        parseAndVerifyWebhook: parseStandardWebhookEvent,
+        ...overrides,
+      };
+    }
+
+    test('disabled gateway fails closed with 503 before signature parsing or DB lookup (missing header)', async () => {
+      const fromSpy = vi.mocked(supabaseServer.from);
       const req = new NextRequest('http://localhost:3000/api/payments/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -134,12 +167,14 @@ describe('P0/P1 Security Lockdown Verification', () => {
         })
       });
       const res = await webhookPOST(req);
-      expect(res.status).toBe(401);
+      expect(res.status).toBe(503);
       const json = await res.json();
-      expect(json.error).toMatch(/Missing webhook signature/i);
+      expect(json.gateway_enabled).toBe(false);
+      expect(fromSpy).not.toHaveBeenCalled();
     });
 
-    test('rejects webhook requests with invalid HMAC signature', async () => {
+    test('disabled gateway fails closed with 503 without parsing legacy signature headers or touching DB', async () => {
+      const fromSpy = vi.mocked(supabaseServer.from);
       const req = new NextRequest('http://localhost:3000/api/payments/webhook', {
         method: 'POST',
         headers: {
@@ -152,9 +187,177 @@ describe('P0/P1 Security Lockdown Verification', () => {
         })
       });
       const res = await webhookPOST(req);
-      expect(res.status).toBe(401);
+      expect(res.status).toBe(503);
       const json = await res.json();
-      expect(json.error).toMatch(/Invalid webhook signature/i);
+      expect(json.gateway_enabled).toBe(false);
+      expect(fromSpy).not.toHaveBeenCalled();
+    });
+
+    test('enabled gateway enforces dedicated webhook HMAC verification, blocks client-verify poisoning, and settles via signed webhook', async () => {
+      const webhookSecret = 'dedicated_webhook_secret_only';
+      process.env.PAYMENT_GATEWAY_WEBHOOK_SECRET = webhookSecret;
+      process.env.PAYMENT_GATEWAY_API_SECRET = 'separate_api_secret_must_not_verify_webhook';
+
+      const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      const mockServiceDb = {
+        rpc: vi.fn(async (fn: string, args: Record<string, unknown>) => {
+          rpcCalls.push({ fn, args });
+          return {
+            data: {
+              success: true,
+              already_processed: false,
+              overpayment_detected: false,
+              payment_id: 'pay-row-1',
+              fee_id: 'fee-row-1',
+              hostel_id: 'hostel-1',
+              student_id: 'stu-1',
+              month_year: '2026-12',
+            },
+            error: null,
+          };
+        }),
+        from: vi.fn((table: string) => {
+          if (table === 'profiles') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: { id: 'prof-1', user_id: 'user-1', full_name: 'Test Student' },
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'students') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: { id: 'stu-1', profile_id: 'prof-1', profiles: { full_name: 'Test Student' } },
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'payments') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: {
+                      id: 'pay-row-1',
+                      student_fees_id: 'fee-row-1',
+                      fee_id: 'fee-row-1',
+                      student_id: 'stu-1',
+                      hostel_id: 'hostel-1',
+                      amount: 5000,
+                      amount_paid: 5000,
+                      payment_mode: 'gateway',
+                      payment_status: 'pending',
+                      status: 'pending',
+                      gateway_order_id: 'order_sec_1',
+                    },
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'hostels') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({ data: { owner_id: 'owner-1', name: 'Test Hostel' }, error: null }),
+                }),
+              }),
+            };
+          }
+          if (table === 'notifications') {
+            return {
+              insert: async () => ({ data: null, error: null }),
+            };
+          }
+          return {};
+        }),
+      };
+
+      // 1. Missing signature when enabled -> 401 and zero DB queries
+      const missingSigRes = await handlePaymentWebhook(
+        new NextRequest('http://localhost:3000/api/payments/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 'order_sec_1', status: 'SUCCESS' }),
+        }),
+        {
+          getAdapter: () => makeEnabledTestAdapter(),
+          getServiceClient: () => mockServiceDb as unknown as SupabaseClient,
+          isProduction: () => false,
+        }
+      );
+      expect(missingSigRes.status).toBe(401);
+      expect(mockServiceDb.from).not.toHaveBeenCalled();
+
+      // 2. Forged signature / API secret fallback rejected -> 401 and zero DB queries
+      const payload = JSON.stringify({
+        event_id: 'evt_sec_1',
+        status: 'SUCCESS',
+        orderId: 'order_sec_1',
+        paymentId: 'pg_pay_1',
+        amount: 5000,
+        currency: 'INR',
+      });
+      const forgedWithApiSecret = createHmac('sha256', 'separate_api_secret_must_not_verify_webhook')
+        .update(payload)
+        .digest('hex');
+      const invalidSigRes = await handlePaymentWebhook(
+        new NextRequest('http://localhost:3000/api/payments/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-payment-signature': forgedWithApiSecret },
+          body: payload,
+        }),
+        {
+          getAdapter: () => makeEnabledTestAdapter(),
+          getServiceClient: () => mockServiceDb as unknown as SupabaseClient,
+          isProduction: () => false,
+        }
+      );
+      expect(invalidSigRes.status).toBe(401);
+      expect(mockServiceDb.from).not.toHaveBeenCalled();
+
+      // 3. Invalid client proof in handleVerifyPayment cannot poison pending reservation
+      const badVerifyRes = await handleVerifyPayment(
+        new NextRequest('http://localhost:3000/api/payments/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ order_id: 'order_sec_1', payment_id: 'pg_bad', signature: 'bad' }),
+        }),
+        {
+          getAuthUser: async () => ({ id: 'user-1' }),
+          getAdapter: () => makeEnabledTestAdapter(),
+          getServiceClient: () => mockServiceDb as unknown as SupabaseClient,
+        }
+      );
+      expect(badVerifyRes.status).toBe(400);
+      expect(rpcCalls.some((c) => c.fn === 'fail_gateway_payment')).toBe(false);
+
+      // 4. Subsequent signed webhook succeeds and calls confirm_gateway_payment
+      const validSig = createHmac('sha256', webhookSecret).update(payload).digest('hex');
+      const validWebhookRes = await handlePaymentWebhook(
+        new NextRequest('http://localhost:3000/api/payments/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-payment-signature': validSig },
+          body: payload,
+        }),
+        {
+          getAdapter: () => makeEnabledTestAdapter(),
+          getServiceClient: () => mockServiceDb as unknown as SupabaseClient,
+          isProduction: () => false,
+        }
+      );
+      expect(validWebhookRes.status).toBe(200);
+      expect(rpcCalls.some((c) => c.fn === 'confirm_gateway_payment')).toBe(true);
     });
   });
 });

@@ -162,10 +162,16 @@ describe('Phase 2B-4: Occupancy Alignment and Student Offline Payment Submission
       expect(content).toContain('booking_type');
     });
 
-    test('app/hostels/[id]/page.tsx uses calculateHostelOccupancy with booking_type', () => {
+    test('app/hostels/[id]/page.tsx computes live occupancy via get_room_actual_occupancy RPC and calculateHostelOccupancy', () => {
       const content = fs.readFileSync(path.join(rootDir, 'app', 'hostels', '[id]', 'page.tsx'), 'utf-8');
+      const rpcMigration = fs.readFileSync(
+        path.join(rootDir, 'supabase', 'migrations', '20260822000000_fix_room_booking_occupancy.sql'),
+        'utf-8'
+      );
       expect(content).toContain('calculateHostelOccupancy');
-      expect(content).toContain('booking_type');
+      expect(content).toContain("rpc('get_room_actual_occupancy'");
+      expect(content).not.toContain(".from('room_allocations')");
+      expect(rpcMigration).toContain("booking_type = 'entire_room'::public.booking_type");
     });
   });
 
@@ -186,9 +192,11 @@ describe('Phase 2B-4: Occupancy Alignment and Student Offline Payment Submission
       expect(studentBillsContent).toContain('selectedFeeForPayment.student_id !== studentRecord.id');
     });
 
-    test('Rejects payment submission for already paid or pending verification fees', () => {
-      expect(studentBillsContent).toContain("selectedFeeForPayment.status === 'paid'");
-      expect(studentBillsContent).toContain("selectedFeeForPayment.status === 'pending_verification'");
+    test('Rejects payment submission for already paid, pending verification, or gateway-pending fees', () => {
+      expect(studentBillsContent).toContain('const effectiveStatus = selectedFeeForPayment.payment_status || selectedFeeForPayment.status;');
+      expect(studentBillsContent).toContain("effectiveStatus === 'paid' || remainingBalance <= 0");
+      expect(studentBillsContent).toContain("effectiveStatus === 'pending_verification'");
+      expect(studentBillsContent).toContain('selectedFeeForPayment.has_pending_gateway_order');
     });
 
     test('Supports payment modes upi, bank, and cash', () => {
@@ -203,10 +211,12 @@ describe('Phase 2B-4: Occupancy Alignment and Student Offline Payment Submission
       expect(studentBillsContent).toContain('.getPublicUrl(');
     });
 
-    test('Dual-compatibility update for payments table', () => {
-      expect(studentBillsContent).toContain(".from('payments')");
-      expect(studentBillsContent).toContain("payment_status: 'pending_verification'");
-      expect(studentBillsContent).toContain('student_fees_id: selectedFeeForPayment.id');
+    test('Routes offline submission through authoritative record_student_payment RPC without direct payments DML', () => {
+      expect(studentBillsContent).not.toMatch(/\.from\(['"]payments['"]\)\.(insert|update|upsert|delete)\(/);
+      expect(studentBillsContent).toContain(".rpc('record_student_payment'");
+      expect(studentBillsContent).toContain('p_student_fees_id: selectedFeeForPayment.id');
+      expect(studentBillsContent).toContain('p_amount: remainingBalance');
+      expect(studentBillsContent).toContain('p_payment_method: paymentMode');
     });
 
     test('Includes Submit Payment Proof button in current month summary and fee rows', () => {

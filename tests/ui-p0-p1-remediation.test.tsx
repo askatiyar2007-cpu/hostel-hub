@@ -3,20 +3,28 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
-// Polyfill IntersectionObserver & ResizeObserver for jsdom components (framer-motion, radix)
-if (typeof window !== 'undefined' && !(window as any).IntersectionObserver) {
-  (window as any).IntersectionObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
+interface ObserverWindow {
+  IntersectionObserver?: unknown;
+  ResizeObserver?: unknown;
 }
-if (typeof window !== 'undefined' && !(window as any).ResizeObserver) {
-  (window as any).ResizeObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
+
+// Polyfill IntersectionObserver & ResizeObserver for jsdom components (framer-motion, radix)
+if (typeof window !== 'undefined') {
+  const win = window as unknown as ObserverWindow;
+  if (!win.IntersectionObserver) {
+    win.IntersectionObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
+  if (!win.ResizeObserver) {
+    win.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
 }
 
 const renderWithQC = (ui: React.ReactElement) => {
@@ -24,8 +32,51 @@ const renderWithQC = (ui: React.ReactElement) => {
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 };
 
+interface MockAuthState {
+  user: { id: string; email?: string; user_metadata?: Record<string, unknown> } | null;
+  profile: {
+    id: string;
+    user_id?: string | null;
+    full_name?: string;
+    email?: string;
+    phone_number?: string;
+    role: string;
+  } | null;
+  accountCompletionStep: string;
+  password_set: boolean;
+  loading: boolean;
+  signOut: ReturnType<typeof vi.fn>;
+  refreshAuthState: ReturnType<typeof vi.fn>;
+  isAuthenticated: boolean;
+}
+
+interface ChainFilters {
+  __select?: string;
+  [key: string]: unknown;
+}
+
+interface QueryResult {
+  data: unknown;
+  error: { message: string } | null;
+}
+
+interface MockChain {
+  select: (cols?: string) => MockChain;
+  eq: (col: string, val: unknown) => MockChain;
+  ilike: (col: string, val: unknown) => MockChain;
+  in: (col: string, vals: unknown[]) => MockChain;
+  is: () => MockChain;
+  order: () => MockChain;
+  range: () => MockChain;
+  limit: () => MockChain;
+  update: () => MockChain;
+  maybeSingle: () => Promise<QueryResult>;
+  single: () => Promise<QueryResult>;
+  then: Promise<QueryResult>['then'];
+}
+
 // Shared configurable mocks
-let mockAuthState: any = {
+let mockAuthState: MockAuthState = {
   user: { id: 'user-uuid-1', email: 'student@example.com', user_metadata: {} },
   profile: {
     id: 'profile-uuid-1',
@@ -43,24 +94,31 @@ let mockAuthState: any = {
   isAuthenticated: true,
 };
 
-let mockTableHandler: (table: string) => any = () => createChain({ data: [], error: null });
+let mockTableHandler: (table: string) => MockChain = () => createChain({ data: [], error: null });
+let mockRpcHandler: (
+  fn: string,
+  args?: Record<string, unknown>
+) => Promise<{ data: unknown; error: { message: string } | null }> = async () => ({
+  data: null,
+  error: null,
+});
 
-function createChain(resultOrFn: any) {
-  const filters: Record<string, any> = {};
-  const chain: any = {
+function createChain(resultOrFn: QueryResult | ((filters: ChainFilters, mode: string) => QueryResult)): MockChain {
+  const filters: ChainFilters = {};
+  const chain: MockChain = {
     select: vi.fn((cols?: string) => {
       if (cols !== undefined) filters.__select = cols;
       return chain;
     }),
-    eq: vi.fn((col: string, val: any) => {
+    eq: vi.fn((col: string, val: unknown) => {
       filters[`eq:${col}`] = val;
       return chain;
     }),
-    ilike: vi.fn((col: string, val: any) => {
+    ilike: vi.fn((col: string, val: unknown) => {
       filters[`ilike:${col}`] = val;
       return chain;
     }),
-    in: vi.fn((col: string, vals: any[]) => {
+    in: vi.fn((col: string, vals: unknown[]) => {
       filters[`in:${col}`] = vals;
       return chain;
     }),
@@ -75,7 +133,7 @@ function createChain(resultOrFn: any) {
     single: vi.fn(async () =>
       typeof resultOrFn === 'function' ? resultOrFn(filters, 'single') : resultOrFn
     ),
-    then: (resolve: any, reject: any) => {
+    then: (resolve, reject) => {
       const p = Promise.resolve(
         typeof resultOrFn === 'function' ? resultOrFn(filters, 'many') : resultOrFn
       );
@@ -92,7 +150,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('next/link', () => ({
-  default: ({ children, href, ...props }: any) => (
+  default: ({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
     <a href={href} {...props}>
       {children}
     </a>
@@ -110,7 +168,7 @@ vi.mock('@/lib/theme-context', () => ({
 vi.mock('@/lib/supabase/client', () => ({
   supabase: {
     from: (table: string) => mockTableHandler(table),
-    rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+    rpc: vi.fn((fn: string, args?: Record<string, unknown>) => mockRpcHandler(fn, args)),
     auth: {
       getUser: vi.fn().mockResolvedValue({ data: { user: { id: 'user-uuid-1' } } }),
       updateUser: vi.fn().mockResolvedValue({ error: null }),
@@ -132,6 +190,8 @@ vi.mock('react-hot-toast', () => ({
   default: { success: vi.fn(), error: vi.fn(), loading: vi.fn() },
 }));
 
+import toast from 'react-hot-toast';
+import { supabase } from '@/lib/supabase/client';
 import {
   resolveAuthoritativeStudentAllocation,
   getFeeDisplayMeta,
@@ -151,6 +211,7 @@ import PublicHomePage from '@/app/(public)/page';
 import OwnerBillingPage from '@/app/owner/billing/page';
 import OwnerComplaintsPage from '@/app/owner/complaints/page';
 import OwnerRequestsPage from '@/app/owner/requests/page';
+import { MarkFeePaidModal } from '@/app/owner/requests/payment-modals';
 import OwnerRoomsPage from '@/app/owner/rooms/page';
 import BulkRoomsPage from '@/app/owner/rooms/bulk/page';
 import { StatusBadge } from '@/components/owner/status-badge';
@@ -159,6 +220,7 @@ import { OwnerHostelCard } from '@/components/owner/owner-hostel-card';
 describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRpcHandler = async () => ({ data: null, error: null });
     mockAuthState = {
       user: { id: 'user-uuid-1', email: 'student@example.com', user_metadata: {} },
       profile: {
@@ -179,7 +241,7 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ charges: [], total_rupees: 0, consumption_units: 0 }),
-    } as any);
+    } as unknown as Response);
   });
 
   it('P0.A: OwnerPayments chunks >253 UUIDs (max 40 per batch) and computes accurate totals without silent ₹0', async () => {
@@ -210,8 +272,8 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
         return createChain({ data: [{ id: 'hostel-1', name: 'Blue Sky' }], error: null });
       }
       if (table === 'room_allocations') {
-        return createChain((filters: any) => {
-          const inAlloc = filters['in:id'];
+        return createChain((filters: ChainFilters) => {
+          const inAlloc = Array.isArray(filters['in:id']) ? filters['in:id'] : undefined;
           if (inAlloc) recordedInSizes.push(inAlloc.length);
           return {
             data: [{ id: 'alloc-1', student_id: 'stu-1', student_name: 'Shubham', rooms: { room_number: '103' } }],
@@ -223,8 +285,9 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
         return createChain({ data: fees260, error: null });
       }
       if (table === 'payments') {
-        return createChain((filters: any) => {
-          const inFee = filters['in:fee_id'] || filters['in:student_fees_id'];
+        return createChain((filters: ChainFilters) => {
+          const rawInFee = filters['in:fee_id'] || filters['in:student_fees_id'];
+          const inFee = Array.isArray(rawInFee) ? rawInFee : undefined;
           if (inFee) {
             recordedInSizes.push(inFee.length);
             if (inFee.length > 40) {
@@ -234,8 +297,8 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
           return { data: [], error: null };
         });
       }
-      return createChain((filters: any) => {
-        const inStu = filters['in:id'];
+      return createChain((filters: ChainFilters) => {
+        const inStu = Array.isArray(filters['in:id']) ? filters['in:id'] : undefined;
         if (inStu) recordedInSizes.push(inStu.length);
         return { data: [], error: null };
       });
@@ -286,7 +349,7 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
 
     mockTableHandler = (table: string) => {
       if (table === 'students') {
-        return createChain((filters: any) => {
+        return createChain((filters: ChainFilters) => {
           if (filters['ilike:student_email']) {
             return { data: [{ id: 'stu-linked-by-email', profile_id: null }], error: null };
           }
@@ -300,7 +363,9 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
     };
 
     const resolved = await resolveAuthoritativeStudentAllocation({
-      supabase: { from: (t: string) => mockTableHandler(t) } as any,
+      supabase: { from: (t: string) => mockTableHandler(t) } as unknown as Parameters<
+        typeof resolveAuthoritativeStudentAllocation
+      >[0]['supabase'],
       profileId: 'profile-uuid-1',
       userId: 'user-uuid-1',
       email: 'student@example.com',
@@ -726,7 +791,7 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
         });
       }
       if (table === 'payments') {
-        return createChain((filters: any) => {
+        return createChain((filters: ChainFilters) => {
           const selectStr = String(filters.__select || '');
           paymentSelectClauses.push(selectStr);
           if (/\b(proof_url|auto_verified|paid_at)\b/.test(selectStr)) {
@@ -832,5 +897,508 @@ describe('StayKosh P0 & P1 UI/UX Remediation Verification', () => {
     expect(scrollIndicator.className).toContain('hidden');
     expect(scrollIndicator.className).toContain('min-height:700px');
     expect(scrollIndicator.className).not.toMatch(/\bsm:block\b/);
+  });
+
+  it('Phase 1.5C: OwnerPayments single reminder calls send_fee_payment_reminder RPC safely, locks during submission, and handles already_sent_today and errors', async () => {
+    mockAuthState.user = { id: 'owner-user-1', email: 'owner@example.com', user_metadata: {} };
+    mockAuthState.profile = { id: 'owner-prof-1', user_id: 'owner-user-1', role: 'hostel_owner' };
+
+    const notificationsTableCalls: string[] = [];
+    mockTableHandler = (table: string) => {
+      if (table === 'notifications') {
+        notificationsTableCalls.push('notifications');
+      }
+      if (table === 'hostels') {
+        return createChain({ data: [{ id: 'h1', name: 'Blue Sky' }], error: null });
+      }
+      if (table === 'student_fees') {
+        return createChain({
+          data: [
+            {
+              id: 'fee-rem-1',
+              amount: 5000,
+              amount_due: 5000,
+              due_date: '2026-12-10',
+              status: 'pending',
+              student_id: 'stu-1',
+              hostel_id: 'h1',
+              month_year: '2026-12',
+              allocation_id: 'alloc-1',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'room_allocations') {
+        return createChain({
+          data: [
+            {
+              id: 'alloc-1',
+              student_id: 'stu-1',
+              student_name: 'Rohan Sharma',
+              student_email: 'rohan@example.com',
+              rooms: { room_number: '101' },
+            },
+          ],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    };
+
+    let resolveDeferred!: (val: { data: unknown; error: { message: string } | null }) => void;
+    mockRpcHandler = () =>
+      new Promise((resolve) => {
+        resolveDeferred = resolve;
+      });
+
+    renderWithQC(<OwnerPaymentsDashboard />);
+
+    const reminderBtn = await screen.findByTitle('Send Notification Reminder');
+    expect(reminderBtn).not.toBeDisabled();
+
+    // First click triggers RPC and disables button during pending request
+    fireEvent.click(reminderBtn);
+    await waitFor(() => {
+      expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    });
+    expect(supabase.rpc).toHaveBeenCalledWith('send_fee_payment_reminder', {
+      p_student_fees_id: 'fee-rem-1',
+    });
+    expect(reminderBtn).toBeDisabled();
+    expect(toast.success).not.toHaveBeenCalled();
+
+    // Rapid duplicate click while in-flight is suppressed
+    fireEvent.click(reminderBtn);
+    expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    expect(notificationsTableCalls).toHaveLength(0);
+
+    // Resolve fresh reminder confirmation
+    resolveDeferred({
+      data: {
+        success: true,
+        already_sent_today: false,
+        notification_id: 'notif-1',
+        fee_id: 'fee-rem-1',
+        remaining_due: 5000,
+      },
+      error: null,
+    });
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('Payment reminder sent to student!');
+      expect(reminderBtn).not.toBeDisabled();
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // Idempotent already_sent_today response
+    mockRpcHandler = async () => ({
+      data: {
+        success: true,
+        already_sent_today: true,
+        fee_id: 'fee-rem-1',
+        remaining_due: 5000,
+      },
+      error: null,
+    });
+    fireEvent.click(reminderBtn);
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith(
+        'Payment reminder was already sent today for this fee.'
+      );
+      expect(reminderBtn).not.toBeDisabled();
+    });
+
+    // Unauthorized owner RPC failure restores button and never reports success
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    mockRpcHandler = async () => ({
+      data: null,
+      error: { message: 'Forbidden: You are not authorized to send payment reminders for this hostel' },
+    });
+    fireEvent.click(reminderBtn);
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        'Forbidden: You are not authorized to send payment reminders for this hostel'
+      );
+      expect(reminderBtn).not.toBeDisabled();
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+
+    // Already-paid / invalid RPC failure also shows error and restores button
+    vi.mocked(toast.error).mockClear();
+    mockRpcHandler = async () => ({
+      data: null,
+      error: { message: 'Cannot send payment reminder for an already paid fee' },
+    });
+    fireEvent.click(reminderBtn);
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        'Cannot send payment reminder for an already paid fee'
+      );
+      expect(reminderBtn).not.toBeDisabled();
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(notificationsTableCalls).toHaveLength(0);
+  });
+
+  it('Phase 1.5C: OwnerPayments bulk reminders skip paid/pending_verification rows, invoke send_fee_payment_reminder cleanly, and guard errors', async () => {
+    mockAuthState.user = { id: 'owner-user-1', email: 'owner@example.com', user_metadata: {} };
+    mockAuthState.profile = { id: 'owner-prof-1', user_id: 'owner-user-1', role: 'hostel_owner' };
+
+    mockTableHandler = (table: string) => {
+      if (table === 'hostels') {
+        return createChain({ data: [{ id: 'h1', name: 'Blue Sky' }], error: null });
+      }
+      if (table === 'student_fees') {
+        return createChain({
+          data: [
+            {
+              id: 'fee-unpaid-bulk',
+              amount: 5000,
+              amount_due: 5000,
+              due_date: '2026-12-10',
+              status: 'overdue',
+              student_id: 'stu-1',
+              hostel_id: 'h1',
+              month_year: '2026-12',
+              allocation_id: 'alloc-1',
+            },
+            {
+              id: 'fee-paid-bulk',
+              amount: 5000,
+              amount_due: 5000,
+              due_date: '2026-11-10',
+              status: 'paid',
+              student_id: 'stu-2',
+              hostel_id: 'h1',
+              month_year: '2026-11',
+              allocation_id: 'alloc-2',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'room_allocations') {
+        return createChain({
+          data: [
+            { id: 'alloc-1', student_id: 'stu-1', student_name: 'Amit', rooms: { room_number: '101' } },
+            { id: 'alloc-2', student_id: 'stu-2', student_name: 'Neha', rooms: { room_number: '102' } },
+          ],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    };
+
+    mockRpcHandler = async () => ({
+      data: { success: true, already_sent_today: false, fee_id: 'fee-unpaid-bulk', remaining_due: 5000 },
+      error: null,
+    });
+
+    renderWithQC(<OwnerPaymentsDashboard />);
+
+    await screen.findByText('Amit');
+    const checkboxes = screen.getAllByRole('checkbox');
+    fireEvent.click(checkboxes[0]); // Select All
+
+    const bulkBtn = await screen.findByRole('button', { name: /Send Reminders/i });
+    fireEvent.click(bulkBtn);
+
+    await waitFor(() => {
+      expect(supabase.rpc).toHaveBeenCalledTimes(1);
+      expect(supabase.rpc).toHaveBeenCalledWith('send_fee_payment_reminder', {
+        p_student_fees_id: 'fee-unpaid-bulk',
+      });
+      expect(toast.success).toHaveBeenCalledWith('Sent 1 payment reminder!');
+    });
+  });
+
+  it('Phase 1.5C: MarkPaidModal passes trimmed p_reference_number or null, preserves p_notes without [Ref:] duplication, checks remaining balance, and handles failures', async () => {
+    mockAuthState.user = { id: 'owner-user-1', email: 'owner@example.com', user_metadata: {} };
+    mockAuthState.profile = { id: 'owner-prof-1', user_id: 'owner-user-1', role: 'hostel_owner' };
+
+    mockTableHandler = (table: string) => {
+      if (table === 'hostels') {
+        return createChain({ data: [{ id: 'h1', name: 'Blue Sky' }], error: null });
+      }
+      if (table === 'student_fees') {
+        return createChain({
+          data: [
+            {
+              id: 'fee-mark-partial',
+              amount: 5000,
+              amount_due: 5000,
+              due_date: '2026-12-10',
+              status: 'partially_paid',
+              student_id: 'stu-1',
+              hostel_id: 'h1',
+              month_year: '2026-12',
+              allocation_id: 'alloc-1',
+            },
+            {
+              id: 'fee-mark-cash-ref',
+              amount: 4000,
+              amount_due: 4000,
+              due_date: '2026-12-12',
+              status: 'pending',
+              student_id: 'stu-2',
+              hostel_id: 'h1',
+              month_year: '2026-12',
+              allocation_id: 'alloc-2',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'payments') {
+        return createChain({
+          data: [
+            {
+              id: 'pay-prev-1',
+              fee_id: 'fee-mark-partial',
+              student_fees_id: 'fee-mark-partial',
+              amount_paid: 2000,
+              payment_method: 'upi',
+              payment_mode: 'manual',
+              payment_status: 'partial',
+              status: 'verified',
+              reference_number: 'UTR-PART-1',
+              gateway_order_id: null,
+            },
+            {
+              id: 'pay-cash-existing',
+              fee_id: 'fee-mark-cash-ref',
+              student_fees_id: 'fee-mark-cash-ref',
+              amount_paid: 4000,
+              payment_method: 'cash',
+              payment_mode: 'manual',
+              payment_status: 'pending',
+              status: 'pending',
+              reference_number: 'CASH-EXISTING-99',
+              gateway_order_id: null,
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'room_allocations') {
+        return createChain({
+          data: [
+            { id: 'alloc-1', student_id: 'stu-1', student_name: 'Karan', rooms: { room_number: '101' } },
+            { id: 'alloc-2', student_id: 'stu-2', student_name: 'Meera', rooms: { room_number: '102' } },
+          ],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    };
+
+    // 1. Fail RPC first to verify error handling does not falsely display success
+    mockRpcHandler = async () => ({
+      data: null,
+      error: { message: 'Database write blocked' },
+    });
+
+    renderWithQC(<OwnerPaymentsDashboard />);
+
+    const markPaidButtons = await screen.findAllByRole('button', { name: /^Mark Paid$/i });
+    fireEvent.click(markPaidButtons[0]); // fee-mark-partial (remaining 3000)
+
+    const refInput = await screen.findByLabelText(/Transaction ID \/ Reference/i);
+    const notesInput = screen.getByLabelText(/Verification Notes/i);
+    fireEvent.change(refInput, { target: { value: '  UTR-FINAL-900  ' } });
+    fireEvent.change(notesInput, { target: { value: '  Settled at front desk  ' } });
+
+    const submitBtn = screen.getByRole('button', { name: /Confirm & Mark Paid/i });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('Database write blocked');
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+
+    // 2. Retry succeeding RPC: trimmed reference, preserved notes without [Ref:], remaining balance (3000)
+    mockRpcHandler = async () => ({ data: null, error: null });
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Mark Paid/i }));
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('Fee successfully marked as Paid!');
+    });
+
+    const successCall = vi.mocked(supabase.rpc).mock.calls[1];
+    expect(successCall[0]).toBe('mark_fee_paid_manual');
+    const rpcArgs = successCall[1] as Record<string, unknown>;
+    expect(rpcArgs.p_student_fees_id).toBe('fee-mark-partial');
+    expect(rpcArgs.p_amount).toBe(3000);
+    expect(rpcArgs.p_notes).toBe('Settled at front desk');
+    expect(String(rpcArgs.p_notes)).not.toContain('[Ref:');
+    expect(rpcArgs.p_reference_number).toBe('UTR-FINAL-900');
+
+    // 3. Second fee with empty/whitespace input sends p_reference_number: null and preserves notes default
+    vi.mocked(supabase.rpc).mockClear();
+    const markPaidButtonsAfter = await screen.findAllByRole('button', { name: /^Mark Paid$/i });
+    fireEvent.click(markPaidButtonsAfter[1]); // fee-mark-cash-ref
+
+    const refInput2 = await screen.findByLabelText(/Transaction ID \/ Reference/i);
+    expect((refInput2 as HTMLInputElement).value).toBe('');
+    fireEvent.change(refInput2, { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Mark Paid/i }));
+
+    await waitFor(() => {
+      expect(supabase.rpc).toHaveBeenCalledWith(
+        'mark_fee_paid_manual',
+        expect.objectContaining({
+          p_student_fees_id: 'fee-mark-cash-ref',
+          p_amount: 4000,
+          p_notes: 'Payment approved by owner',
+          p_reference_number: null,
+        })
+      );
+    });
+  });
+
+  it('Final Closure: MarkFeePaidModal includes partially_paid fees via initialFeeId, prefills remaining balance, and blocks overpayment', async () => {
+    const onClose = vi.fn();
+    const onSuccess = vi.fn();
+
+    render(
+      <MarkFeePaidModal
+        alloc={{
+          id: 'alloc-1',
+          student_fees: [
+            {
+              id: 'fee-pending-jan',
+              month_year: '2026-01',
+              amount_due: 5000,
+              amount: 5000,
+              due_date: '2026-01-15',
+              status: 'pending',
+            },
+            {
+              id: 'fee-partial-feb',
+              month_year: '2026-02',
+              amount_due: 5000,
+              amount: 5000,
+              due_date: '2026-02-15',
+              status: 'partially_paid',
+            },
+          ],
+          payments: [
+            {
+              id: 'pay-feb-part',
+              student_fees_id: 'fee-partial-feb',
+              fee_id: 'fee-partial-feb',
+              amount: 2000,
+              amount_paid: 2000,
+              status: 'verified',
+              payment_status: 'partial',
+              payment_mode: 'manual',
+              gateway_order_id: null,
+            },
+          ],
+        }}
+        initialFeeId="fee-partial-feb"
+        ownerUserId="owner-prof-1"
+        onClose={onClose}
+        onSuccess={onSuccess}
+      />
+    );
+
+    const amountInput = screen.getByRole('spinbutton') as HTMLInputElement;
+    expect(amountInput.value).toBe('3000');
+
+    // Attempt overpayment above remaining ₹3,000 -> blocked locally without RPC
+    fireEvent.change(amountInput, { target: { value: '5000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Mark Fee Paid/i }));
+    expect(toast.error).toHaveBeenCalledWith(
+      'Payment amount cannot exceed remaining balance due of ₹3000'
+    );
+    expect(supabase.rpc).not.toHaveBeenCalled();
+
+    // Exact remaining balance ₹3,000 succeeds cleanly
+    fireEvent.change(amountInput, { target: { value: '3000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Mark Fee Paid/i }));
+
+    await waitFor(() => {
+      expect(supabase.rpc).toHaveBeenCalledWith('mark_fee_paid_manual', {
+        p_student_fees_id: 'fee-partial-feb',
+        p_amount: 3000,
+        p_payment_method: 'upi',
+        p_date: expect.any(String),
+        p_notes: 'Manual verification by owner',
+        p_verified_by: 'owner-prof-1',
+        p_reference_number: null,
+      });
+    });
+    expect(onSuccess).toHaveBeenCalled();
+  });
+
+  it('Final Closure: OwnerPayments treats legacy pre-2026-12-01 manual mock_order_* rows as manual (not active Online Gateway)', async () => {
+    mockAuthState.user = { id: 'owner-user-1', email: 'owner@example.com', user_metadata: {} };
+    mockAuthState.profile = { id: 'owner-prof-1', user_id: 'owner-user-1', role: 'hostel_owner' };
+
+    mockTableHandler = (table: string) => {
+      if (table === 'hostels') {
+        return createChain({ data: [{ id: 'h1', name: 'Blue Sky' }], error: null });
+      }
+      if (table === 'student_fees') {
+        return createChain({
+          data: [
+            {
+              id: 'fee-legacy-mock',
+              amount: 5000,
+              amount_due: 5000,
+              due_date: '2026-08-15',
+              status: 'pending',
+              student_id: 'stu-1',
+              hostel_id: 'h1',
+              month_year: '2026-08',
+              allocation_id: 'alloc-1',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'payments') {
+        return createChain({
+          data: [
+            {
+              id: 'pay-legacy-1',
+              fee_id: 'fee-legacy-mock',
+              student_fees_id: 'fee-legacy-mock',
+              amount_paid: 5000,
+              payment_method: 'manual',
+              payment_mode: 'manual',
+              payment_status: 'pending',
+              status: 'pending',
+              gateway_order_id: 'mock_order_u93szjqys',
+              created_at: '2026-08-16T15:49:42.927146+00:00',
+            },
+          ],
+          error: null,
+        });
+      }
+      if (table === 'room_allocations') {
+        return createChain({
+          data: [{ id: 'alloc-1', student_id: 'stu-1', student_name: 'Legacy Resident', rooms: { room_number: '101' } }],
+          error: null,
+        });
+      }
+      return createChain({ data: [], error: null });
+    };
+
+    renderWithQC(<OwnerPaymentsDashboard />);
+    expect(await screen.findByText('Legacy Resident')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Mark Paid$/i })).toBeInTheDocument();
+    expect(screen.queryByText('Online - Order Pending')).not.toBeInTheDocument();
+
+    // Switching to Online Gateway filter must exclude legacy manual mock_order_* row
+    fireEvent.click(screen.getByRole('button', { name: /Online Gateway/i }));
+    expect(screen.queryByText('Legacy Resident')).not.toBeInTheDocument();
+
+    // Switching to Manual Submissions filter includes it cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Manual Submissions/i }));
+    expect(screen.getByText('Legacy Resident')).toBeInTheDocument();
   });
 });
