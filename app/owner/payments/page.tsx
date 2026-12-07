@@ -25,8 +25,12 @@ import {
 } from '@/lib/utils/payment-receipt';
 import {
   hasActiveGatewayOrderReference,
+  isCollectedPaymentRecord,
   isManualPendingVerificationPayment,
+  isPendingOrHeldGatewayPayment,
 } from '@/lib/payments/order-state';
+import { OwnerYoupiReconciliationPanel } from '@/components/owner/OwnerYoupiReconciliationPanel';
+import type { OwnerYoupiTransactionSummary } from '@/lib/payments/youpi-ui-handlers';
 
 function chunkArray<T>(items: T[], size: number): T[][] {
   if (size <= 0 || items.length === 0) return [];
@@ -137,7 +141,8 @@ export default function OwnerPaymentsDashboard() {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [periodFilter, setPeriodFilter] = useState('all');
-  const [paymentTypeFilter, setPaymentTypeFilter] = useState<'all' | 'online' | 'manual'>('all');
+  const [paymentTypeFilter, setPaymentTypeFilter] = useState<'all' | 'online' | 'manual' | 'youpi'>('all');
+  const [youpiTxByPaymentId, setYoupiTxByPaymentId] = useState<Map<string, OwnerYoupiTransactionSummary>>(new Map());
 
   // Multi-selection state
   const [selectedFeeIds, setSelectedFeeIds] = useState<string[]>([]);
@@ -318,16 +323,8 @@ export default function OwnerPaymentsDashboard() {
           });
 
         const isManualProofPending = isManualPendingVerificationPayment;
-        const isSettledPayment = (p: OwnerPaymentRow) =>
-          (p.status === 'completed' || p.status === 'verified') &&
-          (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status));
-        const isTerminalPayment = (p: OwnerPaymentRow) =>
-          ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status ?? '') ||
-          ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status ?? '');
-        const isGatewayOrderPending = (p: OwnerPaymentRow) =>
-          hasActiveGatewayOrderReference(p) &&
-          !isTerminalPayment(p) &&
-          (['pending', 'manual_pending'].includes(p.status ?? '') || ['pending', 'manual_pending'].includes(p.payment_status ?? ''));
+        const isSettledPayment = isCollectedPaymentRecord;
+        const isGatewayOrderPending = (p: OwnerPaymentRow) => isPendingOrHeldGatewayPayment(p);
 
         const rentAmount = Number(fee.amount_due ?? fee.amount ?? 0);
         const collectedAmount = Number(
@@ -624,24 +621,17 @@ export default function OwnerPaymentsDashboard() {
     const paymentMethod = (fee.payment?.payment_method || '').toLowerCase();
     const isOnline =
       hasActiveGatewayOrderReference(fee.payment) ||
+      paymentMethod === 'youpi' ||
       paymentMethod === 'knitpay' ||
       paymentMethod === 'online' ||
       paymentMethod === 'gateway';
     const isPaid = fee.status === 'paid';
     const isCancelled = fee.status === 'cancelled';
     const isManualPendingVerification = isManualPendingVerificationPayment(fee.payment);
-    const isPaymentTerminal =
-      ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(fee.payment?.status ?? '') ||
-      ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(fee.payment?.payment_status ?? '');
     const isGatewayOrderPending =
       !isPaid &&
       !isCancelled &&
-      (Boolean(fee.has_pending_gateway_order) ||
-        (Boolean(fee.payment) &&
-          hasActiveGatewayOrderReference(fee.payment) &&
-          !isPaymentTerminal &&
-          (['pending', 'manual_pending'].includes(fee.payment?.status ?? '') ||
-            ['pending', 'manual_pending'].includes(fee.payment?.payment_status ?? ''))));
+      (Boolean(fee.has_pending_gateway_order) || isPendingOrHeldGatewayPayment(fee.payment));
     const isPendingVerification = fee.status === 'pending_verification' && isManualPendingVerification;
     return { isOnline, isPaid, isManualPendingVerification, isGatewayOrderPending, isPendingVerification };
   };
@@ -660,12 +650,13 @@ export default function OwnerPaymentsDashboard() {
     const paymentMethod = (fee.payment?.payment_method || '').toLowerCase();
     const isOnlineRecord =
       hasActiveGatewayOrderReference(fee.payment) ||
+      paymentMethod === 'youpi' ||
       paymentMethod === 'knitpay' ||
       paymentMethod === 'online' ||
       paymentMethod === 'gateway';
     const matchesPaymentType =
       paymentTypeFilter === 'all' ||
-      (paymentTypeFilter === 'online' && isOnlineRecord) ||
+      ((paymentTypeFilter === 'online' || paymentTypeFilter === 'youpi') && isOnlineRecord) ||
       (paymentTypeFilter === 'manual' && !isOnlineRecord);
 
     return matchesSearch && matchesHostel && matchesStatus && matchesTime && matchesPaymentType;
@@ -816,6 +807,16 @@ export default function OwnerPaymentsDashboard() {
           }`}
         >
           Manual Submissions
+        </button>
+        <button
+          onClick={() => setPaymentTypeFilter('youpi')}
+          className={`px-4 py-2.5 font-semibold text-xs border-b-2 transition duration-150 ${
+            paymentTypeFilter === 'youpi'
+              ? 'border-teal-600 text-teal-700 dark:text-teal-400 font-bold'
+              : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          YouPI Reconciliation & CSV
         </button>
       </div>
 
@@ -1007,6 +1008,40 @@ export default function OwnerPaymentsDashboard() {
                       <div className="flex flex-col gap-1 items-start">
                         {(() => {
                           const { isOnline, isPaid, isGatewayOrderPending, isPendingVerification } = getFeePaymentFlags(fee);
+                          const youpiTx = fee.payment?.id ? youpiTxByPaymentId.get(fee.payment.id) : undefined;
+                          const gwStatus = youpiTx?.gatewayStatus;
+
+                          if (gwStatus === 'REFUNDED' || fee.payment?.payment_status === 'refunded' || fee.payment?.status === 'refunded') {
+                            return (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-100 text-purple-900 border border-purple-300 shadow-2xs">
+                                Online - Refunded
+                              </span>
+                            );
+                          }
+
+                          if (gwStatus === 'REFUND_PENDING' || fee.payment?.payment_status === 'refund_pending' || fee.payment?.status === 'refund_pending') {
+                            return (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-50 text-purple-800 border border-purple-200 shadow-2xs">
+                                Online - Refund Pending
+                              </span>
+                            );
+                          }
+
+                          if (gwStatus === 'MANUAL_REVIEW') {
+                            return (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-rose-50 text-rose-800 border border-rose-200 shadow-2xs">
+                                Online - Manual Review
+                              </span>
+                            );
+                          }
+
+                          if (gwStatus === 'OBSERVED_SUCCESS') {
+                            return (
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-sky-50 text-sky-800 border border-sky-200 shadow-2xs">
+                                Online - Observed (Hold)
+                              </span>
+                            );
+                          }
 
                           if (isOnline && isPaid) {
                             return (
@@ -1136,6 +1171,16 @@ export default function OwnerPaymentsDashboard() {
           </table>
         </div>
       </div>
+
+      {/* Stage 3.2: YouPI-PG V2 Reconciliation, Manual Review & Bank Statement CSV Import */}
+      {paymentTypeFilter !== 'manual' && (
+        <OwnerYoupiReconciliationPanel
+          hostels={hostels}
+          selectedHostelId={selectedHostelId}
+          onReconciliationUpdated={fetchData}
+          onTransactionsLoaded={setYoupiTxByPaymentId}
+        />
+      )}
 
       {/* MODAL 1: MARK PAYMENT AS PAID */}
       {selectedFeeForMark && (

@@ -23,8 +23,8 @@ describe('P0 Gateway Security, Financial Integrity & Settlement Hardening [STATI
   const migrationPath = path.resolve(
     __dirname,
     '..',
-    'supabase',
-    'migrations',
+    'docs',
+    'migrations-archive',
     '20261030000000_secure_mark_fee_paid_manual.sql'
   );
   const createOrderRoutePath = path.resolve(

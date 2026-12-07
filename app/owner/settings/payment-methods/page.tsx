@@ -19,6 +19,7 @@ import { supabase } from '@/lib/supabase/client';
 import { useAuth } from '@/lib/auth/context';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
+import { YoupiGatewaySetupSection } from '@/components/owner/YoupiGatewaySetupSection';
 
 interface PaymentMethod {
   id: string;
@@ -457,6 +458,14 @@ export default function PaymentMethodsPage() {
           </div>
         </div>
       </div>
+
+      {/* Stage 3.2: Per-Hostel YouPI-PG V2 Gateway Setup & Observer Capabilities */}
+      <YoupiGatewaySetupSection
+        hostels={hostels ?? []}
+        selectedHostelId={selectedHostelId}
+        onSelectHostelId={setSelectedHostelId}
+        paymentMethods={paymentMethods ?? []}
+      />
 
       {/* QR Code Lightbox Modal */}
       {viewingQrUrl && (

@@ -17,7 +17,8 @@ import {
   FileText,
   X,
   Loader2,
-  Zap
+  Zap,
+  Smartphone
 } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
@@ -42,8 +43,12 @@ import {
 } from '@/lib/utils/student-allocation';
 import {
   hasActiveGatewayOrderReference,
+  isCollectedPaymentRecord,
   isManualPendingVerificationPayment,
+  isPendingOrHeldGatewayPayment,
 } from '@/lib/payments/order-state';
+import { StudentYoupiCheckoutDialog } from '@/components/student/StudentYoupiCheckoutDialog';
+import type { StudentYoupiOrderSummary } from '@/lib/payments/youpi-ui-handlers';
 
 function formatBillingMonth(monthYear?: string, dueDate?: string): string {
   if (monthYear) {
@@ -129,6 +134,20 @@ export default function StudentBillsPage() {
   const [paymentNotes, setPaymentNotes] = useState('');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
+
+  // Stage 3.2: Online YouPI-PG UPI Checkout & Recovery State
+  const [youpiState, setYoupiState] = useState<{
+    gatewayEnabled: boolean;
+    hostelReady: boolean;
+    ordersByFeeId: Record<string, StudentYoupiOrderSummary>;
+  }>({
+    gatewayEnabled: false,
+    hostelReady: false,
+    ordersByFeeId: {},
+  });
+  const [selectedFeeForYoupi, setSelectedFeeForYoupi] = useState<StudentFeeRecord | null>(null);
+  const [isYoupiDialogOpen, setIsYoupiDialogOpen] = useState(false);
+  const handledYoupiReturnRef = React.useRef(false);
 
   const fetchData = useCallback(async () => {
     if (!profile?.id && !user?.id && !profile?.email && !user?.email) return;
@@ -273,25 +292,16 @@ export default function StudentBillsPage() {
           const electricityRupees = electricityPaise / 100;
           const rentAmount = Number(fee.amount_due ?? fee.amount ?? 0);
 
-          const isCollectedPayment = (p: StudentPaymentRecord) =>
-            (p.status === 'completed' || p.status === 'verified') &&
-            (!p.payment_status || ['completed', 'verified', 'partial', 'overpaid'].includes(p.payment_status));
+          const isCollectedPayment = isCollectedPaymentRecord;
 
           const isManualPendingVerification = isManualPendingVerificationPayment;
-
-          const isTerminalPayment = (p: StudentPaymentRecord) =>
-            ['completed', 'verified', 'failed', 'rejected', 'superseded'].includes(p.status ?? '') ||
-            ['completed', 'verified', 'partial', 'overpaid', 'failed', 'rejected', 'superseded'].includes(p.payment_status ?? '');
 
           const hasPendingGatewayOrder =
             fee.status !== 'paid' &&
             fee.status !== 'cancelled' &&
             matchingPayments.some(
               (p: StudentPaymentRecord) =>
-                hasActiveGatewayOrderReference(p) &&
-                !isTerminalPayment(p) &&
-                (['pending', 'manual_pending'].includes(p.status ?? '') ||
-                  ['pending', 'manual_pending'].includes(p.payment_status ?? ''))
+                hasActiveGatewayOrderReference(p) && isPendingOrHeldGatewayPayment(p)
             );
 
           const totalPaidForFee = Number(
@@ -387,10 +397,63 @@ export default function StudentBillsPage() {
             return st === 'pending' || st === 'partially_paid' || st === 'overdue' || isFeeOverdue(f);
           }).length
         });
+
+        // Non-blocking Stage 3.2 fetch: load YouPI availability & student's own gateway orders
+        try {
+          const youpiOrdersUrl = alloc.hostel_id
+            ? `/api/payments/youpi/student-orders?hostelId=${encodeURIComponent(alloc.hostel_id)}`
+            : '/api/payments/youpi/student-orders';
+          const youpiRes = await fetch(
+            youpiOrdersUrl,
+            { credentials: 'same-origin' }
+          );
+          if (youpiRes.ok) {
+            const youpiJson = (await youpiRes.json()) as {
+              gatewayEnabled?: boolean;
+              youpiConfigured?: boolean;
+              hostelReady?: boolean;
+              orders?: StudentYoupiOrderSummary[];
+            };
+            const mapByFee: Record<string, StudentYoupiOrderSummary> = {};
+            for (const ord of youpiJson.orders || []) {
+              if (ord.feeId && !mapByFee[ord.feeId]) {
+                mapByFee[ord.feeId] = ord;
+              }
+            }
+            setYoupiState({
+              gatewayEnabled: Boolean(youpiJson.gatewayEnabled && youpiJson.youpiConfigured),
+              hostelReady: Boolean(youpiJson.hostelReady),
+              ordersByFeeId: mapByFee,
+            });
+
+            if (typeof window !== 'undefined' && !handledYoupiReturnRef.current) {
+              const params = new URLSearchParams(window.location.search);
+              const returnOrderId = params.get('youpiOrderId');
+              const returnFeeId =
+                params.get('youpiFeeId') ||
+                (returnOrderId
+                  ? (youpiJson.orders || []).find(
+                      (o) => o.paymentOrderId === returnOrderId || o.merchantOrderId === returnOrderId
+                    )?.feeId || null
+                  : null);
+              if (returnFeeId) {
+                const matchedFee = formattedFees.find((f) => f.id === returnFeeId);
+                if (matchedFee) {
+                  handledYoupiReturnRef.current = true;
+                  setSelectedFeeForYoupi(matchedFee);
+                  setIsYoupiDialogOpen(true);
+                }
+              }
+            }
+          }
+        } catch {
+          // Graceful fallback: keep manual proof billing operational even if online gateway endpoint unavailable
+        }
       } else {
         setAllocation(null);
         setPaymentMethods([]);
         setFeesData({ fees: [], total_due: 0, total_paid: 0, total_overdue: 0, overdue_count: 0, pending_count: 0 });
+        setYoupiState({ gatewayEnabled: false, hostelReady: false, ordersByFeeId: {} });
       }
 
     } catch (err: any) {
@@ -461,6 +524,29 @@ export default function StudentBillsPage() {
     } else {
       return { text: `Overdue by ${Math.abs(diffDays)} days`, className: 'bg-rose-100 text-rose-800 font-bold dark:bg-rose-950/60 dark:text-rose-300' };
     }
+  };
+
+  const openYoupiCheckout = (fee: StudentFeeRecord) => {
+    const effectiveStatus = fee.payment_status || fee.status;
+    const remainingBalance = Number((fee.balance_due ?? Math.max(0, Number(fee.amount || 0) - Number(fee.total_paid_for_fee || 0))).toFixed(2));
+    if (fee.is_deposit) {
+      toast.error('Security deposits are paid separately and are not supported in online rent checkout.');
+      return;
+    }
+    if (effectiveStatus === 'cancelled') {
+      toast.error('This invoice has been cancelled.');
+      return;
+    }
+    if (effectiveStatus === 'pending_verification') {
+      toast.info('Manual payment proof is pending owner verification for this fee.');
+      return;
+    }
+    if (remainingBalance <= 0 && !youpiState.ordersByFeeId[fee.id]) {
+      toast.info('This fee has no remaining rent balance.');
+      return;
+    }
+    setSelectedFeeForYoupi(fee);
+    setIsYoupiDialogOpen(true);
   };
 
   const openPaymentModal = (fee: any) => {
@@ -779,12 +865,32 @@ export default function StudentBillsPage() {
                     {(() => {
                       const summaryStatus = summaryFee.payment_status || summaryFee.status;
                       const summaryRemaining = Number(summaryFee.balance_due ?? summaryFee.amount ?? 0);
-                      if (summaryFee.has_pending_gateway_order) {
+                      const summaryYoupi = youpiState.ordersByFeeId[summaryFee.id];
+                      const summaryGwStatus = summaryYoupi?.gatewayStatus || null;
+                      const hasYoupiHold =
+                        summaryFee.has_pending_gateway_order ||
+                        Boolean(summaryYoupi && (summaryYoupi.isUncertain || summaryYoupi.reservationHeld));
+
+                      if (hasYoupiHold) {
                         return (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
-                            <Clock size={14} />
-                            Online Payment Pending Reconciliation
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
+                              <Clock size={14} />
+                              {summaryGwStatus === 'OBSERVED_SUCCESS'
+                                ? 'Payment Observed — Awaiting Final Settlement'
+                                : summaryGwStatus === 'MANUAL_REVIEW'
+                                ? 'Payment Under Verification Review'
+                                : 'Online Payment Pending Reconciliation'}
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openYoupiCheckout(summaryFee)}
+                              className="h-8 text-xs font-semibold"
+                            >
+                              View / Refresh Status
+                            </Button>
+                          </div>
                         );
                       }
                       if (summaryStatus === 'pending_verification') {
@@ -797,13 +903,25 @@ export default function StudentBillsPage() {
                       }
                       if (summaryStatus && ['pending', 'overdue', 'partially_paid'].includes(summaryStatus) && summaryRemaining > 0) {
                         return (
-                          <Button
-                            onClick={() => openPaymentModal(summaryFee)}
-                            className="bg-teal-600 hover:bg-teal-700 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
-                          >
-                            <CreditCard size={14} />
-                            Submit Payment Proof
-                          </Button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {((youpiState.gatewayEnabled && youpiState.hostelReady && !summaryFee.is_deposit) ||
+                              Boolean(summaryYoupi && summaryYoupi.canRetry)) && (
+                              <Button
+                                onClick={() => openYoupiCheckout(summaryFee)}
+                                className="bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
+                              >
+                                <Smartphone size={14} />
+                                {summaryYoupi?.canRetry ? 'Retry Online UPI' : 'Pay Online with UPI'}
+                              </Button>
+                            )}
+                            <Button
+                              onClick={() => openPaymentModal(summaryFee)}
+                              className="bg-teal-600 hover:bg-teal-700 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
+                            >
+                              <CreditCard size={14} />
+                              Submit Payment Proof
+                            </Button>
+                          </div>
                         );
                       }
                       return null;
@@ -1027,13 +1145,33 @@ export default function StudentBillsPage() {
                           {(() => {
                             const effectiveStatus = fee.payment_status || fee.status;
                             const remainingDue = Number(fee.balance_due ?? fee.amount ?? 0);
+                            const feeYoupi = youpiState.ordersByFeeId[fee.id] || null;
+                            const feeGwStatus = feeYoupi?.gatewayStatus || null;
+                            const hasFeeYoupiHold =
+                              fee.has_pending_gateway_order ||
+                              Boolean(feeYoupi && (feeYoupi.isUncertain || feeYoupi.reservationHeld));
                             return (
                               <>
                                 <div className="text-xs text-slate-500 dark:text-slate-400">
                                   {effectiveStatus === 'paid' ? (
-                                    <span>Paid on {(fee.paid_date ? new Date(fee.paid_date) : new Date(fee.created_at)).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} via {fee.payment_method || 'Manual'}</span>
-                                  ) : fee.has_pending_gateway_order ? (
-                                    <span className="text-amber-700 dark:text-amber-300 font-medium">Online payment session awaiting reconciliation</span>
+                                    <span>
+                                      Paid on {(fee.paid_date ? new Date(fee.paid_date) : new Date(fee.created_at || Date.now())).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })} via {fee.payment_method || 'Manual'}
+                                      {feeYoupi?.utr ? ` (UTR: ${feeYoupi.utr})` : ''}
+                                    </span>
+                                  ) : hasFeeYoupiHold ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-medium">
+                                      {feeGwStatus === 'OBSERVED_SUCCESS'
+                                        ? 'Payment observed — awaiting final bank confirmation'
+                                        : feeGwStatus === 'MANUAL_REVIEW'
+                                        ? 'Payment held for manual verification review'
+                                        : feeGwStatus === 'REFUND_PENDING'
+                                        ? 'Refund in progress'
+                                        : 'Online payment session awaiting reconciliation'}
+                                    </span>
+                                  ) : feeGwStatus === 'REFUNDED' ? (
+                                    <span className="text-purple-700 dark:text-purple-300 font-medium">
+                                      Online payment refunded ({feeYoupi?.merchantOrderId})
+                                    </span>
                                   ) : effectiveStatus === 'pending_verification' ? (
                                     <span className="text-blue-600 dark:text-blue-400 font-medium">Awaiting Owner Approval</span>
                                   ) : effectiveStatus === 'cancelled' ? (
@@ -1041,32 +1179,58 @@ export default function StudentBillsPage() {
                                   ) : (
                                     <span className={cn("font-medium", feeMeta.category === 'overdue' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-slate-300')}>
                                       {daysBadge.text}
+                                      {feeGwStatus && ['FAILED', 'EXPIRED', 'CANCELLED'].includes(feeGwStatus)
+                                        ? ` · Last UPI attempt: ${feeGwStatus}`
+                                        : ''}
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 flex-wrap justify-end">
                                   {effectiveStatus === 'paid' && (
                                     <span className="text-green-600 dark:text-green-400 font-bold text-xs flex items-center gap-1">
                                       <CheckCircle2 size={14} /> Verified
                                     </span>
                                   )}
-                                  {fee.has_pending_gateway_order ? (
-                                    <span className="text-amber-700 dark:text-amber-300 font-medium text-xs flex items-center gap-1">
-                                      <Clock size={14} /> Gateway Pending
-                                    </span>
+                                  {hasFeeYoupiHold ? (
+                                    <>
+                                      <span className="text-amber-700 dark:text-amber-300 font-medium text-xs flex items-center gap-1">
+                                        <Clock size={14} /> {feeGwStatus || 'Gateway Pending'}
+                                      </span>
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => openYoupiCheckout(fee)}
+                                        className="text-xs font-semibold h-7"
+                                      >
+                                        View Status
+                                      </Button>
+                                    </>
                                   ) : effectiveStatus === 'pending_verification' ? (
                                     <span className="text-blue-600 dark:text-blue-400 font-medium text-xs flex items-center gap-1">
                                       <Clock size={14} /> In Review
                                     </span>
-                                  ) : ['pending', 'overdue', 'partially_paid'].includes(effectiveStatus) && remainingDue > 0 ? (
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      onClick={() => openPaymentModal(fee)}
-                                      className="text-xs font-semibold text-teal-700 dark:text-teal-400 border-teal-300 dark:border-teal-700 hover:bg-teal-50 dark:hover:bg-teal-950/40 h-7"
-                                    >
-                                      Submit Proof
-                                    </Button>
+                                  ) : ['pending', 'overdue', 'partially_paid'].includes(effectiveStatus || '') && remainingDue > 0 ? (
+                                    <>
+                                      {((youpiState.gatewayEnabled && youpiState.hostelReady && !fee.is_deposit) ||
+                                        Boolean(feeYoupi && feeYoupi.canRetry)) && (
+                                        <Button
+                                          size="sm"
+                                          onClick={() => openYoupiCheckout(fee)}
+                                          className="text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white h-7"
+                                        >
+                                          <Smartphone size={12} className="mr-1" />
+                                          {feeYoupi?.canRetry ? 'Retry UPI' : 'Pay Online'}
+                                        </Button>
+                                      )}
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => openPaymentModal(fee)}
+                                        className="text-xs font-semibold text-teal-700 dark:text-teal-400 border-teal-300 dark:border-teal-700 hover:bg-teal-50 dark:hover:bg-teal-950/40 h-7"
+                                      >
+                                        Submit Proof
+                                      </Button>
+                                    </>
                                   ) : null}
                                 </div>
                               </>
@@ -1412,6 +1576,19 @@ export default function StudentBillsPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {/* Stage 3.2: Online YouPI-PG UPI Checkout & Verification Recovery Modal */}
+      <StudentYoupiCheckoutDialog
+        open={isYoupiDialogOpen}
+        onOpenChange={setIsYoupiDialogOpen}
+        fee={selectedFeeForYoupi}
+        existingOrder={
+          selectedFeeForYoupi ? youpiState.ordersByFeeId[selectedFeeForYoupi.id] ?? null : null
+        }
+        hostelReady={youpiState.hostelReady}
+        gatewayEnabled={youpiState.gatewayEnabled}
+        onPaymentStateChanged={fetchData}
+      />
     </div>
   );
 }

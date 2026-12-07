@@ -6,8 +6,8 @@ describe('P0 Security Migration: mark_fee_paid_manual', () => {
   const migrationPath = path.resolve(
     __dirname,
     '..',
-    'supabase',
-    'migrations',
+    'docs',
+    'migrations-archive',
     '20261030000000_secure_mark_fee_paid_manual.sql'
   );
 

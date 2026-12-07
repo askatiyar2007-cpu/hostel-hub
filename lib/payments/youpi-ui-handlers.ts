@@ -1,0 +1,1277 @@
+import { NextRequest, NextResponse } from 'next/server';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { getPaymentServiceClient, PaymentServiceConfigError } from './service-client';
+import {
+  getConfiguredPaymentGatewayProvider,
+  isPaymentGatewayEnabled,
+  resolvePaymentGatewayMode,
+  resolveYoupiAdminToken,
+  resolveYoupiBaseUrl,
+} from './youpi-config';
+import {
+  isHoldOrUncertainYoupiStatus,
+  isYoupiRetryPermittedStatus,
+  mapYoupiStatusToStaykoshState,
+  normalizeYoupiStatus,
+  paiseBigIntToFixedRupeesString,
+  rupeesToPaiseBigInt,
+} from './youpi-states';
+import {
+  getOwnerYoupiHostelMappingStatus,
+  MerchantMappingError,
+  resolveHostelYoupiRuntimeConfig,
+  type RedactedHostelYoupiMapping,
+} from './youpi-merchant-store';
+import { validateYoupiBaseUrl, YoupiPaymentGatewayAdapter } from './youpi-adapter';
+import {
+  getAuthenticatedUserDefault,
+  PAYMENT_SELECT_COLS,
+  syncStaykoshOrderFromYoupiDto,
+  type StoredGatewayPaymentRow,
+} from './youpi-handlers';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_STATEMENT_CSV_BYTES = 2 * 1024 * 1024; // 2 MiB (matches YouPI-PG MAX_STATEMENT_BYTES)
+
+export interface YoupiUiRouteDeps {
+  getAuthUser?: (req?: NextRequest) => Promise<{ id: string; email?: string | null } | null>;
+  getServiceClient?: () => SupabaseClient;
+  isGatewayEnabled?: () => boolean;
+  getGatewayMode?: () => 'disabled' | 'sandbox' | 'live';
+  getBaseUrl?: () => string | null;
+  getAdminToken?: () => string | null;
+  fetchImpl?: typeof fetch;
+  buildAdapter?: (
+    runtime: Awaited<ReturnType<typeof resolveHostelYoupiRuntimeConfig>>
+  ) => YoupiPaymentGatewayAdapter;
+}
+
+export interface StudentYoupiAttemptSummary {
+  attemptNumber: number;
+  externalAttemptId: string;
+  status: string;
+  upiTrRef: string | null;
+  utr: string | null;
+  failureReason: string | null;
+  expiresAt: string | null;
+  createdAt: string | null;
+}
+
+export interface StudentYoupiOrderSummary {
+  paymentId: string;
+  feeId: string | null;
+  hostelId: string | null;
+  paymentOrderId: string | null;
+  merchantOrderId: string | null;
+  attemptId: string | null;
+  attemptNumber: number | null;
+  localStatus: string;
+  gatewayStatus: string | null;
+  settlementState: string | null;
+  reservationHeld: boolean;
+  isUncertain: boolean;
+  awaitingReconciliation: boolean;
+  canRetry: boolean;
+  canCancel: boolean;
+  isSettled: boolean;
+  amount: string;
+  amountPaise: string;
+  currency: 'INR';
+  utr: string | null;
+  upiTrRef: string | null;
+  failureReason: string | null;
+  expiresAt: string | null;
+  observedAt: string | null;
+  reconciledAt: string | null;
+  lastError: string | null;
+  createdAt: string | null;
+  attempts: StudentYoupiAttemptSummary[];
+}
+
+export interface OwnerYoupiTransactionSummary {
+  paymentId: string;
+  feeId: string | null;
+  hostelId: string | null;
+  hostelName: string | null;
+  studentId: string;
+  studentName: string;
+  studentEmail: string | null;
+  roomNumber: string | null;
+  billingPeriod: string | null;
+  paymentOrderId: string | null;
+  merchantOrderId: string | null;
+  attemptId: string | null;
+  attemptNumber: number | null;
+  localStatus: string;
+  gatewayStatus: string | null;
+  settlementState: string | null;
+  reservationHeld: boolean;
+  isUncertain: boolean;
+  awaitingReconciliation: boolean;
+  isManualReview: boolean;
+  amount: string;
+  amountPaise: string;
+  currency: 'INR';
+  utr: string | null;
+  upiTrRef: string | null;
+  externalMerchantId: string | null;
+  externalReceivingAccountId: string | null;
+  clientChannel: string | null;
+  expiresAt: string | null;
+  observedAt: string | null;
+  reconciledAt: string | null;
+  lastError: string | null;
+  createdAt: string | null;
+  notes: string | null;
+  attempts: StudentYoupiAttemptSummary[];
+  recentAuditEvents: Array<{
+    action: string;
+    actorType: string;
+    previousStatus: string | null;
+    nextStatus: string | null;
+    createdAt: string | null;
+  }>;
+}
+
+function isMissingStage31SchemaError(err: { code?: string | null; message?: string | null } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  if (code === '42P01' || code === '42703' || code === 'PGRST204' || code === 'PGRST205') {
+    return true;
+  }
+  const msg = String(err.message || '').toLowerCase();
+  return msg.includes('does not exist') || msg.includes('could not find');
+}
+
+function handleUiRouteError(err: unknown): NextResponse | null {
+  if (err instanceof PaymentServiceConfigError) {
+    console.error('[YouPI:UI:ConfigError]', err.message);
+    return NextResponse.json(
+      { error: 'Server payment gateway configuration error', code: 'CONFIG_ERROR' },
+      { status: 500 }
+    );
+  }
+  if (err instanceof MerchantMappingError) {
+    return NextResponse.json({ error: err.message, code: err.code }, { status: err.statusCode });
+  }
+  return null;
+}
+
+async function resolveStudentIdentityContext(
+  serviceClient: SupabaseClient,
+  authUserId: string
+): Promise<{ candidateStudentIds: string[]; hostelIds: string[] }> {
+  const { data: profile } = await serviceClient
+    .from('profiles')
+    .select('id, user_id')
+    .eq('user_id', authUserId)
+    .maybeSingle();
+
+  const profileKeys = Array.from(new Set([profile?.id, authUserId].filter((v): v is string => Boolean(v))));
+  const candidateStudentSet = new Set<string>();
+  if (profile?.id) candidateStudentSet.add(profile.id);
+  candidateStudentSet.add(authUserId);
+
+  if (profileKeys.length > 0) {
+    const { data: studentRows } = await serviceClient
+      .from('students')
+      .select('id, profile_id')
+      .in('profile_id', profileKeys);
+    for (const s of (studentRows || []) as Array<{ id?: string | null }>) {
+      if (s?.id) candidateStudentSet.add(s.id);
+    }
+  }
+
+  const candidateStudentIds = Array.from(candidateStudentSet);
+  const hostelSet = new Set<string>();
+
+  if (candidateStudentIds.length > 0) {
+    const { data: allocs } = await serviceClient
+      .from('room_allocations')
+      .select('hostel_id, status, active, created_at')
+      .in('student_id', candidateStudentIds)
+      .order('created_at', { ascending: false });
+    for (const a of (allocs || []) as Array<{
+      hostel_id?: string | null;
+      status?: string | null;
+      active?: boolean | null;
+    }>) {
+      if (
+        a?.hostel_id &&
+        (a.active === true ||
+          ['active', 'pending_deposit', 'approved'].includes(String(a.status || '').toLowerCase()))
+      ) {
+        hostelSet.add(a.hostel_id);
+      }
+    }
+    if (hostelSet.size === 0) {
+      for (const a of (allocs || []) as Array<{ hostel_id?: string | null }>) {
+        if (a?.hostel_id) hostelSet.add(a.hostel_id);
+      }
+    }
+
+    const { data: stuFees } = await serviceClient
+      .from('student_fees')
+      .select('hostel_id')
+      .in('student_id', candidateStudentIds);
+    for (const f of (stuFees || []) as Array<{ hostel_id?: string | null }>) {
+      if (f?.hostel_id) hostelSet.add(f.hostel_id);
+    }
+  }
+
+  return {
+    candidateStudentIds,
+    hostelIds: Array.from(hostelSet),
+  };
+}
+
+async function checkHostelYoupiActive(
+  serviceClient: SupabaseClient,
+  hostelId: string
+): Promise<{ active: boolean; schemaReady: boolean }> {
+  const { data: accData, error: accErr } = await serviceClient
+    .from('payment_gateway_hostel_accounts')
+    .select('id, gateway_merchant_id, is_active')
+    .eq('hostel_id', hostelId)
+    .eq('provider', 'youpi')
+    .eq('is_active', true)
+    .limit(1)
+    .maybeSingle();
+
+  if (accErr) {
+    if (isMissingStage31SchemaError(accErr)) {
+      return { active: false, schemaReady: false };
+    }
+    throw new Error(accErr.message || 'Failed to inspect hostel payment configuration');
+  }
+
+  if (!accData) {
+    return { active: false, schemaReady: true };
+  }
+
+  const acc = accData as unknown as { gateway_merchant_id: string };
+  const { data: merchData, error: merchErr } = await serviceClient
+    .from('payment_gateway_merchants')
+    .select('id, is_active, api_key_encrypted, webhook_secret_encrypted')
+    .eq('id', acc.gateway_merchant_id)
+    .maybeSingle();
+
+  if (merchErr) {
+    if (isMissingStage31SchemaError(merchErr)) {
+      return { active: false, schemaReady: false };
+    }
+    throw new Error(merchErr.message || 'Failed to inspect merchant status');
+  }
+
+  const merch = merchData as unknown as {
+    is_active?: boolean;
+    api_key_encrypted?: string | null;
+    webhook_secret_encrypted?: string | null;
+  } | null;
+
+  return {
+    active: Boolean(merch?.is_active && merch?.api_key_encrypted && merch?.webhook_secret_encrypted),
+    schemaReady: true,
+  };
+}
+
+function buildPositivePaiseString(row: {
+  amount_paise?: number | string | null;
+  amount?: number | string | null;
+  amount_paid?: number | string | null;
+}): string {
+  if (row.amount_paise !== undefined && row.amount_paise !== null && String(row.amount_paise).trim() !== '') {
+    try {
+      const p = BigInt(row.amount_paise);
+      if (p > 0n) return p.toString();
+    } catch {
+      // fall back to rupee parse
+    }
+  }
+  const rupeesPaise =
+    (row.amount !== undefined && row.amount !== null ? rupeesToPaiseBigInt(row.amount) : null) ??
+    (row.amount_paid !== undefined && row.amount_paid !== null ? rupeesToPaiseBigInt(row.amount_paid) : null);
+  return rupeesPaise && rupeesPaise > 0n ? rupeesPaise.toString() : '0';
+}
+
+function mapAttemptRow(a: Record<string, unknown>): StudentYoupiAttemptSummary {
+  return {
+    attemptNumber: Number(a.attempt_number || 1),
+    externalAttemptId: String(a.external_attempt_id || ''),
+    status: String(a.status || 'PENDING'),
+    upiTrRef: (a.upi_tr_ref as string | null) ?? null,
+    utr: (a.utr as string | null) ?? null,
+    failureReason: (a.failure_reason as string | null) ?? null,
+    expiresAt: (a.expires_at as string | null) ?? null,
+    createdAt: (a.created_at as string | null) ?? null,
+  };
+}
+
+/**
+ * GET /api/payments/youpi/config?hostelId=<optional-uuid>
+ * Non-secret gateway capability flags for authenticated StayKosh web/mobile UI.
+ */
+export async function handleYoupiConfigGet(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    const enabled = (deps.isGatewayEnabled ?? isPaymentGatewayEnabled)();
+    const mode = (deps.getGatewayMode ?? resolvePaymentGatewayMode)();
+    const baseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
+    const adminToken = (deps.getAdminToken ?? resolveYoupiAdminToken)();
+    const provider = getConfiguredPaymentGatewayProvider();
+    const encryptionConfigured = Boolean(process.env.PAYMENT_CREDENTIALS_ENCRYPTION_KEY?.trim());
+
+    const hostelIdParam = new URL(req.url).searchParams.get('hostelId')?.trim() || '';
+    let hostelConfigured: boolean | null = null;
+    let schemaReady = true;
+
+    if (hostelIdParam) {
+      if (!UUID_RE.test(hostelIdParam)) {
+        return NextResponse.json({ error: 'Invalid hostelId query parameter' }, { status: 400 });
+      }
+      const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+      const { data: hostel } = await serviceClient
+        .from('hostels')
+        .select('id, owner_id')
+        .eq('id', hostelIdParam)
+        .maybeSingle();
+
+      if (!hostel) {
+        return NextResponse.json({ error: 'Hostel not found' }, { status: 404 });
+      }
+
+      const isOwner = hostel.owner_id === authUser.id;
+      let isStudentInHostel = false;
+      if (!isOwner) {
+        const identity = await resolveStudentIdentityContext(serviceClient, authUser.id);
+        isStudentInHostel = identity.hostelIds.includes(hostelIdParam);
+      }
+
+      if (!isOwner && !isStudentInHostel) {
+        return NextResponse.json({ error: 'Forbidden: Hostel access denied' }, { status: 403 });
+      }
+
+      const check = await checkHostelYoupiActive(serviceClient, hostelIdParam);
+      hostelConfigured = check.active;
+      schemaReady = check.schemaReady;
+    }
+
+    return NextResponse.json({
+      enabled,
+      provider,
+      mode,
+      youpiConfigured: enabled && Boolean(baseUrl),
+      encryptionConfigured,
+      statementImportConfigured: enabled && Boolean(baseUrl) && Boolean(adminToken),
+      hostelConfigured,
+      schemaReady,
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:config:GET] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error checking gateway configuration' }, { status: 500 });
+  }
+}
+
+/**
+ * GET /api/payments/youpi/student-orders?feeId=<optional-uuid>&hostelId=<optional-uuid>
+ * Authenticated student view of their own YouPI gateway orders, attempts, and hostel gateway availability.
+ */
+export async function handleYoupiStudentOrdersGet(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    const url = new URL(req.url);
+    const feeIdParam = url.searchParams.get('feeId')?.trim() || '';
+    const hostelIdParam = url.searchParams.get('hostelId')?.trim() || '';
+
+    if (feeIdParam && !UUID_RE.test(feeIdParam)) {
+      return NextResponse.json({ error: 'Invalid feeId query parameter' }, { status: 400 });
+    }
+    if (hostelIdParam && !UUID_RE.test(hostelIdParam)) {
+      return NextResponse.json({ error: 'Invalid hostelId query parameter' }, { status: 400 });
+    }
+
+    const enabled = (deps.isGatewayEnabled ?? isPaymentGatewayEnabled)();
+    const baseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
+    const mode = (deps.getGatewayMode ?? resolvePaymentGatewayMode)();
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+
+    const identity = await resolveStudentIdentityContext(serviceClient, authUser.id);
+    if (identity.candidateStudentIds.length === 0) {
+      return NextResponse.json({
+        gatewayEnabled: enabled,
+        mode,
+        youpiConfigured: enabled && Boolean(baseUrl),
+        hostelReady: false,
+        schemaReady: true,
+        orders: [],
+      });
+    }
+
+    // Fetch student's own fees to enforce strict ownership
+    const { data: studentFeesData } = await serviceClient
+      .from('student_fees')
+      .select('id, student_id, hostel_id, month_year')
+      .in('student_id', identity.candidateStudentIds);
+
+    const ownedFees = (studentFeesData || []) as Array<{
+      id: string;
+      student_id: string;
+      hostel_id: string | null;
+      month_year: string | null;
+    }>;
+    const ownedFeeIds = new Set(ownedFees.map((f) => f.id));
+
+    if (feeIdParam && !ownedFeeIds.has(feeIdParam)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Requested fee does not belong to your student account' },
+        { status: 403 }
+      );
+    }
+    if (hostelIdParam && !identity.hostelIds.includes(hostelIdParam)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Requested hostel is not linked to your student account' },
+        { status: 403 }
+      );
+    }
+
+    const targetHostelId =
+      hostelIdParam ||
+      (feeIdParam ? ownedFees.find((f) => f.id === feeIdParam)?.hostel_id || null : null) ||
+      identity.hostelIds[0] ||
+      null;
+
+    let hostelReady = false;
+    let schemaReady = true;
+    if (targetHostelId) {
+      const check = await checkHostelYoupiActive(serviceClient, targetHostelId);
+      hostelReady = check.active;
+      schemaReady = check.schemaReady;
+    }
+
+    if (!schemaReady) {
+      return NextResponse.json({
+        gatewayEnabled: enabled,
+        mode,
+        youpiConfigured: enabled && Boolean(baseUrl),
+        hostelReady: false,
+        schemaReady: false,
+        orders: [],
+      });
+    }
+
+    const STUDENT_PAYMENT_COLS =
+      'id, student_fees_id, fee_id, student_id, hostel_id, amount, amount_paid, amount_paise, payment_mode, gateway_provider, gateway_order_id, reference_number, gateway_attempt_id, gateway_attempt_number, gateway_upi_tr_ref, gateway_utr, gateway_payment_id, gateway_status, gateway_settlement_state, gateway_reservation_held, gateway_is_uncertain, gateway_expires_at, gateway_observed_at, gateway_reconciled_at, gateway_last_error, status, payment_status, created_at';
+
+    const { data: rawPayments, error: payErr } = await serviceClient
+      .from('payments')
+      .select(STUDENT_PAYMENT_COLS)
+      .in('student_id', identity.candidateStudentIds)
+      .eq('payment_mode', 'gateway')
+      .eq('gateway_provider', 'youpi')
+      .order('created_at', { ascending: false });
+
+    if (payErr) {
+      if (isMissingStage31SchemaError(payErr)) {
+        return NextResponse.json({
+          gatewayEnabled: enabled,
+          mode,
+          youpiConfigured: enabled && Boolean(baseUrl),
+          hostelReady: false,
+          schemaReady: false,
+          orders: [],
+        });
+      }
+      throw new Error(payErr.message || 'Failed to load student YouPI payment orders');
+    }
+
+    let rows = (rawPayments || []) as Array<Record<string, unknown>>;
+    if (feeIdParam) {
+      rows = rows.filter((r) => r.student_fees_id === feeIdParam || r.fee_id === feeIdParam);
+    }
+
+    const paymentIds = rows.map((r) => String(r.id)).filter(Boolean);
+    const attemptsByPaymentId = new Map<string, StudentYoupiAttemptSummary[]>();
+
+    if (paymentIds.length > 0) {
+      const { data: attemptRows, error: attErr } = await serviceClient
+        .from('payment_gateway_attempts')
+        .select('payment_id, attempt_number, external_attempt_id, status, upi_tr_ref, utr, failure_reason, expires_at, created_at')
+        .in('payment_id', paymentIds)
+        .order('attempt_number', { ascending: false });
+
+      if (!attErr && attemptRows) {
+        for (const a of attemptRows as Array<Record<string, unknown>>) {
+          const pid = String(a.payment_id || '');
+          if (!pid) continue;
+          const list = attemptsByPaymentId.get(pid) || [];
+          list.push(mapAttemptRow(a));
+          attemptsByPaymentId.set(pid, list);
+        }
+      }
+    }
+
+    const orders: StudentYoupiOrderSummary[] = rows.map((row) => {
+      const gwStatus = (row.gateway_status as string | null) ?? null;
+      const settlementState = (row.gateway_settlement_state as string | null) ?? null;
+      const mapped = mapYoupiStatusToStaykoshState(
+        normalizeYoupiStatus(gwStatus) ?? 'PENDING',
+        settlementState,
+        row.gateway_reservation_held as boolean | null
+      );
+      const paiseStr = buildPositivePaiseString(row);
+      const paymentId = String(row.id);
+      const attempts = attemptsByPaymentId.get(paymentId) || [];
+      const latestAttempt = attempts[0] || null;
+      const reservationHeld =
+        typeof row.gateway_reservation_held === 'boolean'
+          ? row.gateway_reservation_held
+          : mapped.reservationHeld;
+      const isUncertain =
+        typeof row.gateway_is_uncertain === 'boolean'
+          ? row.gateway_is_uncertain
+          : mapped.isUncertain;
+      const isSettled =
+        gwStatus === 'RECONCILED' &&
+        (row.status === 'completed' || row.status === 'verified');
+
+      return {
+        paymentId,
+        feeId: ((row.student_fees_id || row.fee_id) as string | null) ?? null,
+        hostelId: (row.hostel_id as string | null) ?? null,
+        paymentOrderId: (row.gateway_order_id as string | null) ?? null,
+        merchantOrderId: (row.reference_number as string | null) ?? null,
+        attemptId: (row.gateway_attempt_id as string | null) ?? latestAttempt?.externalAttemptId ?? null,
+        attemptNumber:
+          typeof row.gateway_attempt_number === 'number'
+            ? row.gateway_attempt_number
+            : latestAttempt?.attemptNumber ?? null,
+        localStatus: String(row.payment_status || row.status || mapped.localStatus),
+        gatewayStatus: gwStatus,
+        settlementState,
+        reservationHeld,
+        isUncertain,
+        awaitingReconciliation: isHoldOrUncertainYoupiStatus(gwStatus),
+        canRetry: !isUncertain && !reservationHeld && isYoupiRetryPermittedStatus(gwStatus),
+        canCancel:
+          !isUncertain &&
+          !reservationHeld &&
+          (gwStatus === 'INITIATED' || gwStatus === 'PENDING'),
+        isSettled,
+        amount: paiseBigIntToFixedRupeesString(BigInt(paiseStr)),
+        amountPaise: paiseStr,
+        currency: 'INR',
+        utr: (row.gateway_utr as string | null) ?? (row.gateway_payment_id as string | null) ?? null,
+        upiTrRef: (row.gateway_upi_tr_ref as string | null) ?? latestAttempt?.upiTrRef ?? null,
+        failureReason: latestAttempt?.failureReason ?? (row.gateway_last_error as string | null) ?? null,
+        expiresAt: (row.gateway_expires_at as string | null) ?? null,
+        observedAt: (row.gateway_observed_at as string | null) ?? null,
+        reconciledAt: (row.gateway_reconciled_at as string | null) ?? null,
+        lastError: (row.gateway_last_error as string | null) ?? null,
+        createdAt: (row.created_at as string | null) ?? null,
+        attempts,
+      };
+    });
+
+    return NextResponse.json({
+      gatewayEnabled: enabled,
+      mode,
+      youpiConfigured: enabled && Boolean(baseUrl),
+      hostelReady,
+      schemaReady: true,
+      orders,
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:student-orders:GET] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error loading YouPI orders' }, { status: 500 });
+  }
+}
+
+/**
+ * GET /api/owner/payments/youpi-transactions?hostelId=<uuid|all>&status=<filter>
+ * Owner view of YouPI gateway ledger, attempts, manual-review holds, refunds, and redacted mappings.
+ */
+export async function handleOwnerYoupiTransactionsGet(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    const url = new URL(req.url);
+    const hostelIdParam = url.searchParams.get('hostelId')?.trim() || 'all';
+    const statusFilter = url.searchParams.get('status')?.trim().toUpperCase() || 'ALL';
+
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const enabled = (deps.isGatewayEnabled ?? isPaymentGatewayEnabled)();
+    const baseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
+    const adminToken = (deps.getAdminToken ?? resolveYoupiAdminToken)();
+
+    const { data: ownerHostelsData, error: hostelsErr } = await serviceClient
+      .from('hostels')
+      .select('id, name, owner_id')
+      .eq('owner_id', authUser.id);
+
+    if (hostelsErr) {
+      throw new Error(hostelsErr.message || 'Failed to load owner hostels');
+    }
+
+    const ownerHostels = (ownerHostelsData || []) as Array<{ id: string; name: string; owner_id: string }>;
+    const hostelNameMap = new Map(ownerHostels.map((h) => [h.id, h.name]));
+    const ownedHostelIds = new Set(ownerHostels.map((h) => h.id));
+
+    let targetHostelIds: string[];
+    if (hostelIdParam && hostelIdParam !== 'all') {
+      if (!UUID_RE.test(hostelIdParam)) {
+        return NextResponse.json({ error: 'Invalid hostelId query parameter' }, { status: 400 });
+      }
+      if (!ownedHostelIds.has(hostelIdParam)) {
+        const { data: existsRow } = await serviceClient
+          .from('hostels')
+          .select('id')
+          .eq('id', hostelIdParam)
+          .maybeSingle();
+        return NextResponse.json(
+          { error: existsRow ? 'Forbidden: You do not own this hostel' : 'Hostel not found' },
+          { status: existsRow ? 403 : 404 }
+        );
+      }
+      targetHostelIds = [hostelIdParam];
+    } else {
+      targetHostelIds = ownerHostels.map((h) => h.id);
+    }
+
+    const emptySummary = {
+      totalGatewayOrders: 0,
+      openPendingCount: 0,
+      uncertainHoldCount: 0,
+      manualReviewCount: 0,
+      reconciledCount: 0,
+      refundCount: 0,
+      failedExpiredCancelledCount: 0,
+      reconciledTotalPaise: '0',
+      reconciledTotalRupees: '0.00',
+      pendingOrHeldTotalPaise: '0',
+      pendingOrHeldTotalRupees: '0.00',
+    };
+
+    if (targetHostelIds.length === 0) {
+      return NextResponse.json({
+        gatewayEnabled: enabled,
+        youpiConfigured: enabled && Boolean(baseUrl),
+        statementImportConfigured: enabled && Boolean(baseUrl) && Boolean(adminToken),
+        schemaReady: true,
+        hostelMappings: [] as RedactedHostelYoupiMapping[],
+        summary: emptySummary,
+        transactions: [] as OwnerYoupiTransactionSummary[],
+      });
+    }
+
+    const hostelMappings: RedactedHostelYoupiMapping[] = [];
+    for (const hid of targetHostelIds) {
+      try {
+        const m = await getOwnerYoupiHostelMappingStatus(serviceClient, authUser.id, hid);
+        hostelMappings.push(m);
+      } catch (err) {
+        if (!(err instanceof MerchantMappingError) || err.statusCode >= 500) {
+          throw err;
+        }
+      }
+    }
+
+    const OWNER_PAYMENT_COLS =
+      `${PAYMENT_SELECT_COLS}, gateway_observed_at, gateway_reconciled_at, gateway_last_error, notes, created_at`;
+
+    const { data: rawPayments, error: payErr } = await serviceClient
+      .from('payments')
+      .select(OWNER_PAYMENT_COLS)
+      .in('hostel_id', targetHostelIds)
+      .eq('payment_mode', 'gateway')
+      .eq('gateway_provider', 'youpi')
+      .order('created_at', { ascending: false });
+
+    if (payErr) {
+      if (isMissingStage31SchemaError(payErr)) {
+        return NextResponse.json({
+          gatewayEnabled: enabled,
+          youpiConfigured: enabled && Boolean(baseUrl),
+          statementImportConfigured: enabled && Boolean(baseUrl) && Boolean(adminToken),
+          schemaReady: false,
+          hostelMappings,
+          summary: emptySummary,
+          transactions: [],
+        });
+      }
+      throw new Error(payErr.message || 'Failed to load owner YouPI transactions');
+    }
+
+    const rows = (rawPayments || []) as Array<Record<string, unknown>>;
+    const feeIds = Array.from(
+      new Set(rows.map((r) => (r.student_fees_id || r.fee_id) as string | null).filter((v): v is string => Boolean(v)))
+    );
+    const studentIds = Array.from(
+      new Set(rows.map((r) => r.student_id as string | null).filter((v): v is string => Boolean(v)))
+    );
+    const allocIds = Array.from(
+      new Set(rows.map((r) => r.allocation_id as string | null).filter((v): v is string => Boolean(v)))
+    );
+    const paymentIds = rows.map((r) => String(r.id)).filter(Boolean);
+
+    const feesMap = new Map<string, { month_year?: string | null; due_date?: string | null }>();
+    if (feeIds.length > 0) {
+      const { data: feesData } = await serviceClient
+        .from('student_fees')
+        .select('id, month_year, due_date')
+        .in('id', feeIds);
+      for (const f of (feesData || []) as Array<{ id: string; month_year?: string | null; due_date?: string | null }>) {
+        feesMap.set(f.id, f);
+      }
+    }
+
+    const studentsMap = new Map<string, { full_name?: string | null; email?: string | null }>();
+    if (studentIds.length > 0) {
+      // Important invariant: never select non-existent `students.phone_number`
+      const { data: stuData } = await serviceClient
+        .from('students')
+        .select('id, profile_id, profiles(full_name, email)')
+        .in('id', studentIds);
+      for (const s of (stuData || []) as Array<Record<string, unknown>>) {
+        const rawProf = s.profiles as
+          | { full_name?: string | null; email?: string | null }
+          | Array<{ full_name?: string | null; email?: string | null }>
+          | null;
+        const prof = Array.isArray(rawProf) ? rawProf[0] : rawProf;
+        studentsMap.set(String(s.id), {
+          full_name: prof?.full_name ?? null,
+          email: prof?.email ?? null,
+        });
+      }
+    }
+
+    const allocsMap = new Map<string, { student_name?: string | null; student_email?: string | null; room_number?: string | null }>();
+    if (allocIds.length > 0) {
+      const { data: allocData } = await serviceClient
+        .from('room_allocations')
+        .select('id, student_name, student_email, rooms(room_number)')
+        .in('id', allocIds);
+      for (const a of (allocData || []) as Array<Record<string, unknown>>) {
+        const rawRoom = a.rooms as { room_number?: string | null } | Array<{ room_number?: string | null }> | null;
+        const room = Array.isArray(rawRoom) ? rawRoom[0] : rawRoom;
+        allocsMap.set(String(a.id), {
+          student_name: (a.student_name as string | null) ?? null,
+          student_email: (a.student_email as string | null) ?? null,
+          room_number: room?.room_number ?? null,
+        });
+      }
+    }
+
+    const attemptsByPayment = new Map<string, StudentYoupiAttemptSummary[]>();
+    if (paymentIds.length > 0) {
+      const { data: attemptRows } = await serviceClient
+        .from('payment_gateway_attempts')
+        .select('payment_id, attempt_number, external_attempt_id, status, upi_tr_ref, utr, failure_reason, expires_at, created_at')
+        .in('payment_id', paymentIds)
+        .order('attempt_number', { ascending: false });
+      for (const a of (attemptRows || []) as Array<Record<string, unknown>>) {
+        const pid = String(a.payment_id || '');
+        if (!pid) continue;
+        const list = attemptsByPayment.get(pid) || [];
+        list.push(mapAttemptRow(a));
+        attemptsByPayment.set(pid, list);
+      }
+    }
+
+    const auditsByPayment = new Map<
+      string,
+      Array<{
+        action: string;
+        actorType: string;
+        previousStatus: string | null;
+        nextStatus: string | null;
+        createdAt: string | null;
+      }>
+    >();
+    if (paymentIds.length > 0) {
+      const { data: auditRows } = await serviceClient
+        .from('payment_gateway_audit_logs')
+        .select('payment_id, actor_type, action, previous_status, next_status, created_at')
+        .in('payment_id', paymentIds)
+        .order('created_at', { ascending: false });
+      for (const log of (auditRows || []) as Array<Record<string, unknown>>) {
+        const pid = String(log.payment_id || '');
+        if (!pid) continue;
+        const list = auditsByPayment.get(pid) || [];
+        if (list.length < 5) {
+          list.push({
+            action: String(log.action || ''),
+            actorType: String(log.actor_type || 'SYSTEM'),
+            previousStatus: (log.previous_status as string | null) ?? null,
+            nextStatus: (log.next_status as string | null) ?? null,
+            createdAt: (log.created_at as string | null) ?? null,
+          });
+          auditsByPayment.set(pid, list);
+        }
+      }
+    }
+
+    let openPendingCount = 0;
+    let uncertainHoldCount = 0;
+    let manualReviewCount = 0;
+    let reconciledCount = 0;
+    let refundCount = 0;
+    let failedExpiredCancelledCount = 0;
+    let reconciledTotalPaise = 0n;
+    let pendingOrHeldTotalPaise = 0n;
+
+    const allTransactions: OwnerYoupiTransactionSummary[] = rows.map((row) => {
+      const paymentId = String(row.id);
+      const feeId = ((row.student_fees_id || row.fee_id) as string | null) ?? null;
+      const hostelId = (row.hostel_id as string | null) ?? null;
+      const allocId = (row.allocation_id as string | null) ?? null;
+      const studentId = String(row.student_id || '');
+      const gwStatus = (row.gateway_status as string | null) ?? null;
+      const settlementState = (row.gateway_settlement_state as string | null) ?? null;
+      const paiseStr = buildPositivePaiseString(row);
+      const paiseBig = BigInt(paiseStr);
+      const mapped = mapYoupiStatusToStaykoshState(
+        normalizeYoupiStatus(gwStatus) ?? 'PENDING',
+        settlementState,
+        row.gateway_reservation_held as boolean | null
+      );
+      const reservationHeld =
+        typeof row.gateway_reservation_held === 'boolean'
+          ? row.gateway_reservation_held
+          : mapped.reservationHeld;
+      const isUncertain =
+        typeof row.gateway_is_uncertain === 'boolean'
+          ? row.gateway_is_uncertain
+          : mapped.isUncertain;
+      const isManualReview = gwStatus === 'MANUAL_REVIEW';
+
+      if (gwStatus === 'RECONCILED') {
+        reconciledCount += 1;
+        reconciledTotalPaise += paiseBig;
+      } else if (gwStatus === 'MANUAL_REVIEW') {
+        manualReviewCount += 1;
+        pendingOrHeldTotalPaise += paiseBig;
+      } else if (gwStatus === 'REFUND_PENDING' || gwStatus === 'REFUNDED') {
+        refundCount += 1;
+      } else if (gwStatus === 'PROCESSING' || gwStatus === 'PENDING_VERIFICATION' || gwStatus === 'OBSERVED_SUCCESS') {
+        uncertainHoldCount += 1;
+        pendingOrHeldTotalPaise += paiseBig;
+      } else if (gwStatus === 'FAILED' || gwStatus === 'EXPIRED' || gwStatus === 'CANCELLED') {
+        failedExpiredCancelledCount += 1;
+      } else {
+        openPendingCount += 1;
+        pendingOrHeldTotalPaise += paiseBig;
+      }
+
+      const feeMeta = feeId ? feesMap.get(feeId) : undefined;
+      const stuMeta = studentsMap.get(studentId);
+      const allocMeta = allocId ? allocsMap.get(allocId) : undefined;
+      const attempts = attemptsByPayment.get(paymentId) || [];
+      const latestAttempt = attempts[0] || null;
+
+      return {
+        paymentId,
+        feeId,
+        hostelId,
+        hostelName: hostelId ? hostelNameMap.get(hostelId) ?? null : null,
+        studentId,
+        studentName: stuMeta?.full_name || allocMeta?.student_name || 'Student',
+        studentEmail: stuMeta?.email || allocMeta?.student_email || null,
+        roomNumber: allocMeta?.room_number || null,
+        billingPeriod: feeMeta?.month_year || null,
+        paymentOrderId: (row.gateway_order_id as string | null) ?? null,
+        merchantOrderId: (row.reference_number as string | null) ?? null,
+        attemptId: (row.gateway_attempt_id as string | null) ?? latestAttempt?.externalAttemptId ?? null,
+        attemptNumber:
+          typeof row.gateway_attempt_number === 'number'
+            ? row.gateway_attempt_number
+            : latestAttempt?.attemptNumber ?? null,
+        localStatus: String(row.payment_status || row.status || mapped.localStatus),
+        gatewayStatus: gwStatus,
+        settlementState,
+        reservationHeld,
+        isUncertain,
+        awaitingReconciliation: isHoldOrUncertainYoupiStatus(gwStatus),
+        isManualReview,
+        amount: paiseBigIntToFixedRupeesString(paiseBig),
+        amountPaise: paiseStr,
+        currency: 'INR',
+        utr: (row.gateway_utr as string | null) ?? (row.gateway_payment_id as string | null) ?? null,
+        upiTrRef: (row.gateway_upi_tr_ref as string | null) ?? latestAttempt?.upiTrRef ?? null,
+        externalMerchantId: (row.external_merchant_id as string | null) ?? null,
+        externalReceivingAccountId: (row.external_receiving_account_id as string | null) ?? null,
+        clientChannel: (row.client_channel as string | null) ?? null,
+        expiresAt: (row.gateway_expires_at as string | null) ?? null,
+        observedAt: (row.gateway_observed_at as string | null) ?? null,
+        reconciledAt: (row.gateway_reconciled_at as string | null) ?? null,
+        lastError: (row.gateway_last_error as string | null) ?? null,
+        createdAt: (row.created_at as string | null) ?? null,
+        notes: (row.notes as string | null) ?? null,
+        attempts,
+        recentAuditEvents: auditsByPayment.get(paymentId) || [],
+      };
+    });
+
+    const filteredTransactions = allTransactions.filter((t) => {
+      if (statusFilter === 'ALL') return true;
+      if (statusFilter === 'UNCERTAIN') {
+        return ['PROCESSING', 'PENDING_VERIFICATION', 'OBSERVED_SUCCESS'].includes(t.gatewayStatus || '');
+      }
+      if (statusFilter === 'REFUND') {
+        return t.gatewayStatus === 'REFUND_PENDING' || t.gatewayStatus === 'REFUNDED';
+      }
+      if (statusFilter === 'FAILED_EXPIRED') {
+        return ['FAILED', 'EXPIRED', 'CANCELLED'].includes(t.gatewayStatus || '');
+      }
+      return t.gatewayStatus === statusFilter;
+    });
+
+    return NextResponse.json({
+      gatewayEnabled: enabled,
+      youpiConfigured: enabled && Boolean(baseUrl),
+      statementImportConfigured: enabled && Boolean(baseUrl) && Boolean(adminToken),
+      schemaReady: true,
+      hostelMappings,
+      summary: {
+        totalGatewayOrders: allTransactions.length,
+        openPendingCount,
+        uncertainHoldCount,
+        manualReviewCount,
+        reconciledCount,
+        refundCount,
+        failedExpiredCancelledCount,
+        reconciledTotalPaise: reconciledTotalPaise.toString(),
+        reconciledTotalRupees: paiseBigIntToFixedRupeesString(reconciledTotalPaise),
+        pendingOrHeldTotalPaise: pendingOrHeldTotalPaise.toString(),
+        pendingOrHeldTotalRupees: paiseBigIntToFixedRupeesString(pendingOrHeldTotalPaise),
+      },
+      transactions: filteredTransactions,
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:owner-transactions:GET] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error loading gateway transactions' }, { status: 500 });
+  }
+}
+
+/**
+ * POST /api/owner/payments/youpi-statements/import
+ * Owner-authenticated, strictly hostel-scoped CSV bank statement reconciliation proxy -> YouPI-PG `/api/v2/admin/statements/import`.
+ * Never trusts client-supplied merchantId or receivingAccountId; resolves them strictly from verified owner hostel mapping.
+ */
+export async function handleOwnerYoupiStatementImportPost(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const gatewayEnabled = (deps.isGatewayEnabled ?? isPaymentGatewayEnabled)();
+    if (!gatewayEnabled) {
+      return NextResponse.json(
+        { error: 'Online payment gateway is currently disabled.', code: 'GATEWAY_DISABLED' },
+        { status: 503 }
+      );
+    }
+
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+    }
+
+    const hostelId = typeof body?.hostelId === 'string' ? body.hostelId.trim() : '';
+    const csvText = typeof body?.csvText === 'string' ? body.csvText : '';
+
+    if (!UUID_RE.test(hostelId)) {
+      return NextResponse.json({ error: 'Valid hostelId UUID is required' }, { status: 400 });
+    }
+    if (!csvText.trim()) {
+      return NextResponse.json({ error: 'Bank statement CSV content cannot be empty' }, { status: 400 });
+    }
+    if (Buffer.byteLength(csvText, 'utf8') > MAX_STATEMENT_CSV_BYTES) {
+      return NextResponse.json(
+        { error: 'Bank statement CSV exceeds maximum 2 MiB batch size', code: 'STATEMENT_TOO_LARGE' },
+        { status: 400 }
+      );
+    }
+
+    const rawBaseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
+    if (!rawBaseUrl) {
+      return NextResponse.json(
+        { error: 'YouPI payment gateway base URL is not configured', code: 'YOUPI_BASE_URL_MISSING' },
+        { status: 503 }
+      );
+    }
+    const allowInsecureHttp = process.env.YOUPI_ALLOW_INSECURE_HTTP?.trim().toLowerCase() === 'true';
+    const baseUrl = validateYoupiBaseUrl(rawBaseUrl, allowInsecureHttp);
+    if (!baseUrl) {
+      return NextResponse.json(
+        { error: 'YouPI payment gateway base URL must use HTTPS in production', code: 'YOUPI_BASE_URL_INVALID' },
+        { status: 503 }
+      );
+    }
+
+    const adminToken = (deps.getAdminToken ?? resolveYoupiAdminToken)();
+    if (!adminToken) {
+      return NextResponse.json(
+        {
+          error:
+            'Bank statement import via StayKosh requires server-side YOUPI_PG_ADMIN_TOKEN configuration. Use the YouPI-PG operator console or wait for automated webhook settlement.',
+          code: 'STATEMENT_IMPORT_NOT_CONFIGURED',
+        },
+        { status: 503 }
+      );
+    }
+
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const { data: hostel, error: hostelErr } = await serviceClient
+      .from('hostels')
+      .select('id, owner_id, name')
+      .eq('id', hostelId)
+      .maybeSingle();
+
+    if (hostelErr) {
+      throw new Error(hostelErr.message || 'Failed to verify hostel ownership');
+    }
+    if (!hostel) {
+      return NextResponse.json({ error: 'Hostel not found' }, { status: 404 });
+    }
+    if (hostel.owner_id !== authUser.id) {
+      return NextResponse.json(
+        { error: 'Forbidden: Only the hostel owner may import statements for this hostel', code: 'FORBIDDEN_HOSTEL_ACCESS' },
+        { status: 403 }
+      );
+    }
+
+    const { data: accountRow, error: accErr } = await serviceClient
+      .from('payment_gateway_hostel_accounts')
+      .select('id, hostel_id, owner_id, external_merchant_id, external_receiving_account_id, is_active')
+      .eq('hostel_id', hostelId)
+      .eq('owner_id', authUser.id)
+      .eq('provider', 'youpi')
+      .order('is_active', { ascending: false })
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (accErr) {
+      if (isMissingStage31SchemaError(accErr)) {
+        return NextResponse.json(
+          { error: 'Stage 3.1 payment gateway database schema is not yet applied.', code: 'SCHEMA_NOT_READY' },
+          { status: 503 }
+        );
+      }
+      throw new Error(accErr.message || 'Failed to look up hostel receiving account mapping');
+    }
+
+    if (!accountRow) {
+      return NextResponse.json(
+        { error: 'No YouPI merchant mapping configured for this hostel', code: 'HOSTEL_YOUPI_NOT_CONFIGURED' },
+        { status: 404 }
+      );
+    }
+
+    const mapping = accountRow as unknown as {
+      external_merchant_id: string;
+      external_receiving_account_id: string;
+      is_active: boolean;
+    };
+
+    // Reject client spoofing if client sent mismatched merchantId or receivingAccountId
+    if (
+      (typeof body.merchantId === 'string' && body.merchantId.trim() && body.merchantId.trim() !== mapping.external_merchant_id) ||
+      (typeof body.receivingAccountId === 'string' &&
+        body.receivingAccountId.trim() &&
+        body.receivingAccountId.trim() !== mapping.external_receiving_account_id)
+    ) {
+      return NextResponse.json(
+        {
+          error: 'Forbidden: Statement import target must match this hostel’s verified merchant mapping.',
+          code: 'CROSS_MERCHANT_STATEMENT_FORBIDDEN',
+        },
+        { status: 403 }
+      );
+    }
+
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}/api/v2/admin/statements/import`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify({
+          merchantId: mapping.external_merchant_id,
+          receivingAccountId: mapping.external_receiving_account_id,
+          csvText,
+          actorId: `staykosh-owner:${authUser.id}`,
+        }),
+      });
+    } catch (fetchErr: unknown) {
+      const isTimeout =
+        fetchErr instanceof Error &&
+        (fetchErr.name === 'TimeoutError' || fetchErr.name === 'AbortError');
+      return NextResponse.json(
+        {
+          error: isTimeout
+            ? 'YouPI bank statement reconciliation request timed out; please retry or check gateway health.'
+            : 'Unable to reach YouPI bank statement reconciliation endpoint.',
+          code: isTimeout ? 'STATEMENT_IMPORT_TIMEOUT' : 'STATEMENT_IMPORT_UPSTREAM_UNAVAILABLE',
+        },
+        { status: isTimeout ? 504 : 502 }
+      );
+    }
+
+    let parsedBody: Record<string, unknown> = {};
+    try {
+      const rawResp = await response.text();
+      if (rawResp) {
+        const parsed = JSON.parse(rawResp);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedBody = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      return NextResponse.json(
+        {
+          error: 'Received malformed response from YouPI statement reconciliation endpoint.',
+          code: 'STATEMENT_IMPORT_MALFORMED_RESPONSE',
+        },
+        { status: 502 }
+      );
+    }
+    if (!response.ok) {
+      return NextResponse.json(
+        {
+          error:
+            (typeof parsedBody.error === 'string' && parsedBody.error) ||
+            'Bank statement import rejected by YouPI-PG',
+          code: (typeof parsedBody.code === 'string' && parsedBody.code) || 'STATEMENT_IMPORT_REJECTED',
+          details: parsedBody.details ?? undefined,
+        },
+        { status: response.status >= 400 && response.status < 500 ? response.status : response.status === 503 ? 503 : 502 }
+      );
+    }
+
+    // Immediately sync affected/reconciled orders for this hostel into StayKosh ledger idempotently
+    const batchLines = Array.isArray(parsedBody.lines)
+      ? (parsedBody.lines as Array<{ outcome?: string; paymentOrderId?: string | null }>)
+      : [];
+    const reconciledExternalOrderIds = Array.from(
+      new Set(
+        batchLines
+          .filter((l) => l.outcome === 'RECONCILED' && typeof l.paymentOrderId === 'string' && l.paymentOrderId)
+          .map((l) => String(l.paymentOrderId))
+      )
+    );
+
+    let syncedOrdersCount = 0;
+    let settledCount = 0;
+    const settledOrderIds: string[] = [];
+
+    // Resolve runtime merchant credentials when hostel is active, OR inspect non-settled payments cleanly
+    let adapter: YoupiPaymentGatewayAdapter | null = null;
+    try {
+      const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, hostelId);
+      adapter = deps.buildAdapter
+        ? deps.buildAdapter(runtime)
+        : new YoupiPaymentGatewayAdapter({
+            baseUrl,
+            merchantId: runtime.externalMerchantId,
+            apiKey: runtime.apiKey,
+            webhookSecret: runtime.webhookSecret,
+            previousWebhookSecrets: runtime.previousWebhookSecrets,
+            fetchImpl,
+          });
+    } catch (rtErr) {
+      if (!(rtErr instanceof MerchantMappingError) || rtErr.code !== 'MERCHANT_MAPPING_INACTIVE') {
+        throw rtErr;
+      }
+    }
+
+    if (adapter && reconciledExternalOrderIds.length > 0) {
+      const { data: localPayments } = await serviceClient
+        .from('payments')
+        .select(PAYMENT_SELECT_COLS)
+        .eq('hostel_id', hostelId)
+        .eq('payment_mode', 'gateway')
+        .eq('gateway_provider', 'youpi')
+        .in('gateway_order_id', reconciledExternalOrderIds);
+
+      for (const localRow of (localPayments || []) as unknown as StoredGatewayPaymentRow[]) {
+        if (!localRow.gateway_order_id) continue;
+        const statusRes = await adapter.getOrderStatusV2(localRow.gateway_order_id);
+        if (statusRes.accepted && statusRes.order) {
+          const outcome = await syncStaykoshOrderFromYoupiDto(
+            serviceClient,
+            localRow,
+            statusRes.order,
+            'STATUS_SYNC'
+          );
+          syncedOrdersCount += 1;
+          if (outcome.settled) {
+            settledCount += 1;
+            settledOrderIds.push(localRow.gateway_order_id);
+          }
+        }
+      }
+    }
+
+    return NextResponse.json({
+      imported: true,
+      hostelId,
+      batch: {
+        importId: parsedBody.importId ?? null,
+        idempotentReplay: Boolean(parsedBody.idempotentReplay),
+        totalRows: Number(parsedBody.totalRows ?? 0),
+        acceptedRows: Number(parsedBody.acceptedRows ?? 0),
+        rejectedRows: Number(parsedBody.rejectedRows ?? 0),
+        reconciled: Number(parsedBody.reconciled ?? 0),
+        duplicates: Number(parsedBody.duplicates ?? 0),
+        conflicts: Number(parsedBody.conflicts ?? 0),
+        unmatched: Number(parsedBody.unmatched ?? 0),
+        ignored: Number(parsedBody.ignored ?? 0),
+      },
+      syncedOrdersCount,
+      settledCount,
+      settledOrderIds,
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:statement-import:POST] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error importing bank statement CSV' }, { status: 500 });
+  }
+}
