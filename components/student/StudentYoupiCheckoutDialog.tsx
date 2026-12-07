@@ -49,6 +49,8 @@ export interface ActiveCheckoutOrderState {
   upiTrRef: string | null;
   payeeName: string | null;
   checkoutUrl: string | null;
+  externalProvider?: string | null;
+  providerPaymentLinks?: Record<string, string> | null;
   utr: string | null;
   failureReason: string | null;
   expiresAt: string | null;
@@ -162,6 +164,14 @@ function mergeOrderResponse(
       json.checkoutUrl !== undefined
         ? (json.checkoutUrl as string | null)
         : prev?.checkoutUrl ?? null,
+    externalProvider:
+      typeof json.externalProvider === 'string'
+        ? json.externalProvider
+        : prev?.externalProvider ?? null,
+    providerPaymentLinks:
+      json.providerPaymentLinks && typeof json.providerPaymentLinks === 'object'
+        ? (json.providerPaymentLinks as Record<string, string>)
+        : prev?.providerPaymentLinks ?? null,
     utr: (json.utr as string | null) ?? prev?.utr ?? null,
     failureReason: (json.failureReason as string | null) ?? prev?.failureReason ?? null,
     expiresAt: (json.expiresAt as string | null) ?? prev?.expiresAt ?? null,
@@ -753,6 +763,26 @@ export function StudentYoupiCheckoutDialog({
                         </button>
                       )}
                     </div>
+                    {order.providerPaymentLinks && (
+                      <div className="w-full flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                        {(['gpay', 'phonepe', 'paytm', 'bhim'] as const)
+                          .filter((k) => Boolean(order.providerPaymentLinks?.[k]))
+                          .map((appKey) => (
+                            <a
+                              key={appKey}
+                              href={order.providerPaymentLinks?.[appKey]}
+                              className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold uppercase text-slate-700"
+                            >
+                              {appKey}
+                            </a>
+                          ))}
+                      </div>
+                    )}
+                    {order.externalProvider === 'CASHFREE_PG' && (
+                      <p className="text-[10px] font-medium text-emerald-700">
+                        Processed via RBI-authorized Payment Aggregator (Cashfree PG) — automatic UTR verification active.
+                      </p>
+                    )}
                   </>
                 ) : (
                   <div className="py-3 text-slate-600 space-y-2">

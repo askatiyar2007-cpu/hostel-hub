@@ -91,6 +91,8 @@ export interface YoupiOrderViewDto {
   upiUri: string | null;
   payeeName: string | null;
   checkoutUrl: string | null;
+  externalProvider?: string | null;
+  providerPaymentLinks?: Record<string, string> | null;
   idempotentReplay?: boolean;
   activeAttempt: YoupiAttemptDto | null;
   attemptsCount: number;
@@ -309,6 +311,11 @@ export function validateAndNormalizeYoupiOrderDto(
       null,
     payeeName: typeof data.payeeName === 'string' ? data.payeeName : null,
     checkoutUrl: typeof data.checkoutUrl === 'string' ? data.checkoutUrl : null,
+    externalProvider: typeof data.externalProvider === 'string' ? data.externalProvider : null,
+    providerPaymentLinks:
+      data.providerPaymentLinks && typeof data.providerPaymentLinks === 'object' && !Array.isArray(data.providerPaymentLinks)
+        ? (data.providerPaymentLinks as Record<string, string>)
+        : null,
     idempotentReplay: Boolean(data.idempotentReplay),
     activeAttempt,
     attemptsCount: Number(data.attemptsCount ?? attemptHistory?.length ?? (activeAttempt ? 1 : 0)),
@@ -891,6 +898,172 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
       `/api/v2/payments/orders/${encodeURIComponent(params.paymentOrderId)}/cancel`,
       { reason: params.reason || 'CANCELLED_BY_STUDENT' }
     );
+  }
+
+  async syncOrderWithProviderV2(paymentOrderId: string): Promise<{
+    ok: boolean;
+    httpStatus: number;
+    settled?: boolean;
+    conflict?: boolean;
+    error?: string;
+    order?: YoupiOrderViewDto;
+  }> {
+    if (!this.isEnabled() || !this.baseUrl || !this.merchantId) {
+      return { ok: false, httpStatus: 503, error: 'YouPI payment gateway adapter is unconfigured.' };
+    }
+    try {
+      const response = await this.fetchImpl(
+        `${this.baseUrl}/api/v2/payments/orders/${encodeURIComponent(paymentOrderId)}/sync`,
+        {
+          method: 'POST',
+          headers: this.buildMerchantHeaders(),
+          signal: AbortSignal.timeout(this.timeoutMs),
+          body: JSON.stringify({ merchantId: this.merchantId }),
+        }
+      );
+      const payload = await readResponseJsonBounded(response).catch(() => ({} as Record<string, unknown>));
+      if (!response.ok) {
+        return {
+          ok: false,
+          httpStatus: response.status,
+          conflict: response.status === 409 || Boolean(payload.conflict),
+          error: typeof payload.error === 'string' ? payload.error : `Sync failed (${response.status})`,
+        };
+      }
+      const orderObj =
+        payload.order && typeof payload.order === 'object'
+          ? validateAndNormalizeYoupiOrderDto(payload.order as Record<string, unknown>, this.merchantId)
+          : undefined;
+      return {
+        ok: true,
+        httpStatus: response.status,
+        settled: Boolean(payload.settled),
+        conflict: Boolean(payload.conflict),
+        order: orderObj,
+      };
+    } catch {
+      return { ok: false, httpStatus: 504, error: 'Network error syncing order with payment provider.' };
+    }
+  }
+
+  async getReceivingAccountV2(receivingAccountId: string): Promise<{
+    ok: boolean;
+    httpStatus: number;
+    receivingAccount?: Record<string, unknown>;
+    error?: string;
+  }> {
+    return this.merchantRequest('GET', `/api/v2/merchant/receiving-accounts/${encodeURIComponent(receivingAccountId)}`, 'receivingAccount');
+  }
+
+  async updateReceivingAccountV2(
+    receivingAccountId: string,
+    patch: {
+      paymentMode?: 'DIRECT_UPI' | 'CASHFREE_PG';
+      providerEnvironment?: 'SANDBOX' | 'LIVE';
+      providerConfig?: Record<string, unknown>;
+      providerCredentials?: Record<string, string> | null;
+      mergeProviderConfig?: boolean;
+      vpa?: string;
+      payeeName?: string;
+    }
+  ): Promise<{ ok: boolean; httpStatus: number; receivingAccount?: Record<string, unknown>; error?: string }> {
+    return this.merchantRequest(
+      'PATCH',
+      `/api/v2/merchant/receiving-accounts/${encodeURIComponent(receivingAccountId)}`,
+      'receivingAccount',
+      patch as Record<string, unknown>
+    );
+  }
+
+  async getGmailObserverStatusV2(receivingAccountId: string) {
+    return this.merchantRequest(
+      'GET',
+      `/api/v2/merchant/observers/gmail/status?receivingAccountId=${encodeURIComponent(receivingAccountId)}`
+    );
+  }
+
+  async startGmailOAuthV2(receivingAccountId: string, returnUrl?: string) {
+    return this.merchantRequest('POST', '/api/v2/merchant/observers/gmail/oauth/start', undefined, {
+      receivingAccountId,
+      ...(returnUrl ? { returnUrl } : {}),
+    });
+  }
+
+  async pollGmailObserverV2(receivingAccountId: string) {
+    return this.merchantRequest('POST', '/api/v2/merchant/observers/gmail/poll', undefined, {
+      receivingAccountId,
+    });
+  }
+
+  async disconnectGmailObserverV2(receivingAccountId: string, reason = 'OWNER_DISCONNECTED') {
+    return this.merchantRequest('POST', '/api/v2/merchant/observers/gmail/disconnect', undefined, {
+      receivingAccountId,
+      reason,
+    });
+  }
+
+  async createAndroidPairTokenV2(
+    receivingAccountId: string,
+    allowedCaptureMode: 'NOTIFICATION_LISTENER' | 'SIDELOAD_SMS' = 'NOTIFICATION_LISTENER'
+  ) {
+    return this.merchantRequest('POST', '/api/v2/merchant/observers/android/pair-token', undefined, {
+      receivingAccountId,
+      allowedCaptureMode,
+    });
+  }
+
+  async listAndroidDevicesV2(receivingAccountId: string) {
+    return this.merchantRequest(
+      'GET',
+      `/api/v2/merchant/observers/android/devices?receivingAccountId=${encodeURIComponent(receivingAccountId)}`
+    );
+  }
+
+  async revokeAndroidDeviceV2(deviceId: string, reason = 'OWNER_REVOKED') {
+    return this.merchantRequest(
+      'POST',
+      `/api/v2/merchant/observers/android/devices/${encodeURIComponent(deviceId)}/revoke`,
+      undefined,
+      { reason }
+    );
+  }
+
+  private async merchantRequest(
+    method: 'GET' | 'POST' | 'PATCH',
+    path: string,
+    extractKey?: string,
+    bodyObj?: Record<string, unknown>
+  ): Promise<{ ok: boolean; httpStatus: number; data?: Record<string, unknown>; receivingAccount?: Record<string, unknown>; error?: string }> {
+    if (!this.baseUrl || !this.merchantId) {
+      return { ok: false, httpStatus: 503, error: 'YouPI base URL or merchantId is unconfigured.' };
+    }
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers: this.buildMerchantHeaders(),
+        signal: AbortSignal.timeout(this.timeoutMs),
+        ...(bodyObj !== undefined ? { body: JSON.stringify(bodyObj) } : {}),
+      });
+      const payload = await readResponseJsonBounded(response).catch(() => ({} as Record<string, unknown>));
+      if (!response.ok) {
+        return {
+          ok: false,
+          httpStatus: response.status,
+          data: payload,
+          error: typeof payload.error === 'string' ? payload.error : `YouPI returned HTTP ${response.status}`,
+        };
+      }
+      return {
+        ok: true,
+        httpStatus: response.status,
+        data: payload,
+        ...(extractKey && payload[extractKey] && typeof payload[extractKey] === 'object'
+          ? { [extractKey]: payload[extractKey] as Record<string, unknown> }
+          : {}),
+      };
+    } catch {
+      return { ok: false, httpStatus: 504, error: 'Unable to reach YouPI-PG service.' };
+    }
   }
 
   private async postOrderAction(

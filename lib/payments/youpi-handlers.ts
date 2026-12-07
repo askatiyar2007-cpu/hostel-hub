@@ -335,6 +335,8 @@ function buildClientOrderResponse(params: {
     upiTrRef: params.youpiOrder.activeAttempt?.upiTrRef || null,
     payeeName: params.youpiOrder.payeeName,
     checkoutUrl: params.youpiOrder.checkoutUrl,
+    ...(params.youpiOrder.externalProvider ? { externalProvider: params.youpiOrder.externalProvider } : {}),
+    ...(params.youpiOrder.providerPaymentLinks ? { providerPaymentLinks: params.youpiOrder.providerPaymentLinks } : {}),
     expiresAt: params.youpiOrder.expiresAt,
     idempotentReplay: params.idempotentReplay,
   };
@@ -1090,7 +1092,9 @@ export async function handleYoupiGetOrderStatus(
     if (wantsSync && gatewayEnabled && baseUrl && stored.hostel_id && stored.gateway_provider === 'youpi') {
       let runtime: HostelYoupiRuntimeConfig | null = null;
       try {
-        runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id);
+        runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id, {
+          allowInactiveAccount: true,
+        });
       } catch (runtimeErr) {
         if (
           !(runtimeErr instanceof MerchantMappingError) ||
@@ -1102,10 +1106,22 @@ export async function handleYoupiGetOrderStatus(
       }
       if (runtime) {
         const adapter = (deps.buildAdapter ?? ((r) => makeDefaultAdapter(r, baseUrl)))(runtime);
-        const lookup =
+        let lookup =
           stored.gateway_order_id && stored.gateway_order_id !== stored.reference_number
             ? await adapter.getOrderStatusV2(stored.gateway_order_id)
             : await adapter.getOrderStatusByMerchantOrderV2(stored.reference_number || stored.id);
+
+        if (
+          lookup.accepted &&
+          lookup.order &&
+          lookup.order.externalProvider === 'CASHFREE_PG' &&
+          lookup.order.status !== 'RECONCILED'
+        ) {
+          const syncRes = await adapter.syncOrderWithProviderV2(lookup.order.paymentOrderId);
+          if (syncRes.ok && syncRes.order) {
+            lookup = { ...lookup, order: syncRes.order };
+          }
+        }
 
         if (lookup.accepted && lookup.order) {
           const syncOutcome = await syncStaykoshOrderFromYoupiDto(
@@ -1140,6 +1156,8 @@ export async function handleYoupiGetOrderStatus(
             utr: syncOutcome.utr || lookup.order.activeAttempt?.utr || stored.gateway_utr || null,
             failureReason: lookup.order.activeAttempt?.failureReason || stored.gateway_last_error || null,
             checkoutUrl: lookup.order.checkoutUrl,
+            ...(lookup.order.externalProvider ? { externalProvider: lookup.order.externalProvider } : {}),
+            ...(lookup.order.providerPaymentLinks ? { providerPaymentLinks: lookup.order.providerPaymentLinks } : {}),
             expiresAt: lookup.order.expiresAt,
             reconciledAt: lookup.order.reconciledAt,
           });
@@ -1271,7 +1289,9 @@ export async function handleYoupiCustomerSubmitted(
       req.headers.get('x-client-channel') || (body.clientChannel as string | undefined) || stored.client_channel
     );
 
-    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id);
+    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id, {
+      allowInactiveAccount: true,
+    });
     const adapter = (deps.buildAdapter ?? ((r) => makeDefaultAdapter(r, baseUrl)))(runtime);
     const recovery = await resolveExternalYoupiOrderId(adapter, stored);
 
@@ -1436,7 +1456,9 @@ export async function handleYoupiRetryOrder(
       req.headers.get('idempotency-key')?.trim() ||
       `sk_retry_${stored.id.slice(0, 8)}_${Date.now()}_${randomBytes(3).toString('hex')}`;
 
-    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id);
+    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id, {
+      allowInactiveAccount: true,
+    });
     const adapter = (deps.buildAdapter ?? ((r) => makeDefaultAdapter(r, baseUrl)))(runtime);
     const recovery = await resolveExternalYoupiOrderId(adapter, stored);
     if (!recovery.externalOrderId) {
@@ -1552,7 +1574,9 @@ export async function handleYoupiCancelOrder(
     }
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id);
+    const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id, {
+      allowInactiveAccount: true,
+    });
     const adapter = (deps.buildAdapter ?? ((r) => makeDefaultAdapter(r, baseUrl)))(runtime);
     const recovery = await resolveExternalYoupiOrderId(adapter, stored);
     if (!recovery.externalOrderId) {

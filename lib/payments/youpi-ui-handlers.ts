@@ -1275,3 +1275,266 @@ export async function handleOwnerYoupiStatementImportPost(
     return NextResponse.json({ error: 'Internal server error importing bank statement CSV' }, { status: 500 });
   }
 }
+
+async function resolveOwnerYoupiObserverContext(
+  serviceClient: SupabaseClient,
+  ownerUserId: string,
+  hostelId: string,
+  deps: YoupiUiRouteDeps
+) {
+  const { data: hostel, error: hostelErr } = await serviceClient
+    .from('hostels')
+    .select('id, owner_id, name')
+    .eq('id', hostelId)
+    .maybeSingle();
+
+  if (hostelErr) throw new Error(hostelErr.message || 'Failed to verify hostel ownership');
+  if (!hostel) {
+    return { errorResponse: NextResponse.json({ error: 'Hostel not found' }, { status: 404 }) };
+  }
+  if (hostel.owner_id !== ownerUserId) {
+    return {
+      errorResponse: NextResponse.json({ error: 'Forbidden: Hostel ownership mismatch' }, { status: 403 }),
+    };
+  }
+
+  const rawBaseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
+  const allowInsecureHttp = process.env.YOUPI_ALLOW_INSECURE_HTTP?.trim().toLowerCase() === 'true';
+  const baseUrl = rawBaseUrl ? validateYoupiBaseUrl(rawBaseUrl, allowInsecureHttp) : null;
+
+  let runtime;
+  try {
+    runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, hostelId, { allowInactiveAccount: true });
+  } catch (err) {
+    if (err instanceof MerchantMappingError && err.statusCode === 503) {
+      return {
+        hostel,
+        baseUrl,
+        runtime: null,
+        adapter: null,
+        mappingMissingReason: err.message,
+      };
+    }
+    throw err;
+  }
+
+  const adapter = baseUrl
+    ? new YoupiPaymentGatewayAdapter({
+        baseUrl,
+        merchantId: runtime.externalMerchantId,
+        apiKey: runtime.apiKey,
+        webhookSecret: runtime.webhookSecret,
+        previousWebhookSecrets: runtime.previousWebhookSecrets,
+        fetchImpl: deps.fetchImpl,
+      })
+    : null;
+
+  return { hostel, baseUrl, runtime, adapter, mappingMissingReason: null };
+}
+
+/**
+ * GET /api/owner/payments/youpi-observers?hostelId=<uuid>
+ * Returns server-side YouPI-PG receiving account mode (DIRECT_UPI | CASHFREE_PG),
+ * Central Gmail OAuth observer connection status, and Android Companion paired devices.
+ */
+export async function handleOwnerYoupiObserversGet(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+    const hostelId = new URL(req.url).searchParams.get('hostelId')?.trim() || '';
+    if (!UUID_RE.test(hostelId)) {
+      return NextResponse.json({ error: 'Valid hostelId query parameter is required' }, { status: 400 });
+    }
+
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
+    if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
+
+    if (!ctx.runtime || !ctx.adapter) {
+      return NextResponse.json({
+        hostelId,
+        mapped: Boolean(ctx.runtime),
+        youpiConfigured: Boolean(ctx.baseUrl),
+        upstreamReachable: false,
+        message: ctx.mappingMissingReason || 'YouPI-PG backend URL is not configured on StayKosh server.',
+        receivingAccount: null,
+        gmail: null,
+        android: null,
+      });
+    }
+
+    const raId = ctx.runtime.externalReceivingAccountId;
+    const [raRes, gmailRes, androidRes] = await Promise.all([
+      ctx.adapter.getReceivingAccountV2(raId),
+      ctx.adapter.getGmailObserverStatusV2(raId),
+      ctx.adapter.listAndroidDevicesV2(raId),
+    ]);
+
+    return NextResponse.json({
+      hostelId,
+      mapped: true,
+      youpiConfigured: true,
+      upstreamReachable: Boolean(raRes.ok || gmailRes.ok || androidRes.ok),
+      receivingAccount: raRes.ok ? raRes.receivingAccount ?? null : null,
+      gmail: gmailRes.ok ? gmailRes.data ?? null : null,
+      android: androidRes.ok ? androidRes.data ?? null : null,
+      errors: {
+        receivingAccount: raRes.ok ? null : raRes.error || null,
+        gmail: gmailRes.ok ? null : gmailRes.error || null,
+        android: androidRes.ok ? null : androidRes.error || null,
+      },
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:observers:GET] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error inspecting observers' }, { status: 500 });
+  }
+}
+
+/**
+ * POST /api/owner/payments/youpi-observers
+ * Authenticated owner actions against YouPI-PG V2 (update Cashfree PG mode/Easy Split config,
+ * start/poll/disconnect Gmail OAuth observer, issue/revoke Android companion device tokens).
+ */
+export async function handleOwnerYoupiObserversPost(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+    }
+
+    const hostelId = typeof body.hostelId === 'string' ? body.hostelId.trim() : '';
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    if (!UUID_RE.test(hostelId) || !action) {
+      return NextResponse.json({ error: 'hostelId (UUID) and action are required' }, { status: 400 });
+    }
+
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
+    if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
+
+    if (!ctx.runtime || !ctx.adapter) {
+      return NextResponse.json(
+        { error: ctx.mappingMissingReason || 'YouPI-PG backend is not configured for this hostel' },
+        { status: 503 }
+      );
+    }
+
+    const raId = ctx.runtime.externalReceivingAccountId;
+
+    if (action === 'update_provider') {
+      const paymentMode = body.paymentMode === 'CASHFREE_PG' ? 'CASHFREE_PG' : 'DIRECT_UPI';
+      const providerEnvironment = body.providerEnvironment === 'LIVE' ? 'LIVE' : 'SANDBOX';
+      const providerConfig: Record<string, unknown> = {};
+      if (typeof body.splitVendorId === 'string') providerConfig.splitVendorId = body.splitVendorId.trim();
+      if (typeof body.splitPercentage === 'number' && Number.isFinite(body.splitPercentage)) {
+        providerConfig.splitPercentage = body.splitPercentage;
+      }
+      if (typeof body.splitType === 'string') providerConfig.splitType = body.splitType;
+
+      let providerCredentials: Record<string, string> | null | undefined;
+      if (body.clearProviderCredentials === true) {
+        providerCredentials = null;
+      } else {
+        const clientId = typeof body.cashfreeClientId === 'string' ? body.cashfreeClientId.trim() : '';
+        const clientSecret = typeof body.cashfreeClientSecret === 'string' ? body.cashfreeClientSecret.trim() : '';
+        const webhookSecret = typeof body.cashfreeWebhookSecret === 'string' ? body.cashfreeWebhookSecret.trim() : '';
+        if (clientId || clientSecret || webhookSecret) {
+          providerCredentials = {
+            ...(clientId ? { clientId } : {}),
+            ...(clientSecret ? { clientSecret } : {}),
+            ...(webhookSecret ? { webhookSecret } : {}),
+          };
+        }
+      }
+
+      const res = await ctx.adapter.updateReceivingAccountV2(raId, {
+        paymentMode,
+        providerEnvironment,
+        providerConfig,
+        mergeProviderConfig: true,
+        ...(providerCredentials !== undefined ? { providerCredentials } : {}),
+      });
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Failed to update provider configuration' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({ ok: true, receivingAccount: res.receivingAccount ?? null });
+    }
+
+    if (action === 'gmail_oauth_start') {
+      const origin = new URL(req.url).origin;
+      const returnUrl = typeof body.returnUrl === 'string' && body.returnUrl.trim()
+        ? body.returnUrl.trim()
+        : `${origin}/dashboard/owner/payments`;
+      const res = await ctx.adapter.startGmailOAuthV2(raId, returnUrl);
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Unable to start Gmail OAuth consent', ...(res.data || {}) }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({ ok: true, ...(res.data || {}) });
+    }
+
+    if (action === 'gmail_poll') {
+      const res = await ctx.adapter.pollGmailObserverV2(raId);
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Unable to poll Gmail observer' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({ ok: true, ...(res.data || {}) });
+    }
+
+    if (action === 'gmail_disconnect') {
+      const res = await ctx.adapter.disconnectGmailObserverV2(raId, 'OWNER_DISCONNECTED_FROM_STAYKOSH');
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Unable to disconnect Gmail observer' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({ ok: true, ...(res.data || {}) });
+    }
+
+    if (action === 'android_pair_token') {
+      const captureMode = body.allowedCaptureMode === 'SIDELOAD_SMS' ? 'SIDELOAD_SMS' : 'NOTIFICATION_LISTENER';
+      const res = await ctx.adapter.createAndroidPairTokenV2(raId, captureMode);
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Unable to generate Android pairing token' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({
+        ok: true,
+        baseUrl: ctx.baseUrl,
+        ...(res.data || {}),
+      });
+    }
+
+    if (action === 'android_revoke_device') {
+      const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+      if (!deviceId) {
+        return NextResponse.json({ error: 'deviceId is required' }, { status: 400 });
+      }
+      const res = await ctx.adapter.revokeAndroidDeviceV2(deviceId, 'OWNER_REVOKED_FROM_STAYKOSH');
+      if (!res.ok) {
+        return NextResponse.json({ error: res.error || 'Unable to revoke Android device' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      }
+      return NextResponse.json({ ok: true, ...(res.data || {}) });
+    }
+
+    return NextResponse.json({ error: `Unsupported observer action: ${action}` }, { status: 400 });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:observers:POST] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error processing observer action' }, { status: 500 });
+  }
+}

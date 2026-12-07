@@ -106,7 +106,8 @@ interface HostelAccountRow {
  */
 export async function resolveHostelYoupiRuntimeConfig(
   serviceClient: SupabaseClient,
-  hostelId: string
+  hostelId: string,
+  options: { allowInactiveAccount?: boolean } = {}
 ): Promise<HostelYoupiRuntimeConfig> {
   const cleanHostelId = hostelId?.trim();
   if (!cleanHostelId) {
@@ -126,12 +127,20 @@ export async function resolveHostelYoupiRuntimeConfig(
     throw new MerchantMappingError('Associated hostel not found', 404, 'HOSTEL_NOT_FOUND');
   }
 
-  const { data: accountRow, error: accErr } = await serviceClient
+  let accQuery = serviceClient
     .from('payment_gateway_hostel_accounts')
     .select('*')
     .eq('hostel_id', cleanHostelId)
-    .eq('provider', 'youpi')
-    .eq('is_active', true)
+    .eq('provider', 'youpi');
+
+  if (!options.allowInactiveAccount) {
+    accQuery = accQuery.eq('is_active', true);
+  }
+
+  const { data: accountRow, error: accErr } = await accQuery
+    .order('is_active', { ascending: false })
+    .order('updated_at', { ascending: false })
+    .limit(1)
     .maybeSingle();
 
   if (accErr) {
@@ -177,7 +186,7 @@ export async function resolveHostelYoupiRuntimeConfig(
   }
 
   const merchant = merchantRow as unknown as MerchantRow;
-  if (!merchant.is_active) {
+  if (!options.allowInactiveAccount && !merchant.is_active) {
     throw new MerchantMappingError(
       'Hostel YouPI merchant account is suspended or inactive.',
       503,

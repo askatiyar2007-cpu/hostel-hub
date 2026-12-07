@@ -859,6 +859,29 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
           );
         }
 
+        if (url.startsWith('/api/owner/payments/youpi-observers')) {
+          return new Response(
+            JSON.stringify({
+              hostelId: HOSTEL_A,
+              mapped: true,
+              youpiConfigured: true,
+              upstreamReachable: true,
+              receivingAccount: {
+                paymentMode: 'DIRECT_UPI',
+                providerEnvironment: 'SANDBOX',
+                providerConfig: {},
+                hasProviderCredentials: false,
+              },
+              gmail: {
+                oauthConfigured: true,
+                connection: { oauthStatus: 'DISCONNECTED', emailsObservedCount: 0 },
+              },
+              android: { devices: [] },
+            }),
+            { status: 200 }
+          );
+        }
+
         if (url.startsWith('/api/owner/payments/youpi-mapping') && method === 'GET') {
           return new Response(
             JSON.stringify({
@@ -935,9 +958,9 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       // Secret inputs remain empty; real credentials NEVER leak into DOM
       expect(container.innerHTML).not.toContain(API_KEY_A);
       expect(container.innerHTML).not.toContain(WH_SECRET_A);
-      expect(screen.getByText(/Central Gmail OAuth Observer/i)).toBeTruthy();
-      expect(screen.getByText(/Not In V2 Yet/i)).toBeTruthy();
-      expect(screen.getByText(/never asks for or stores Gmail passwords/i)).toBeTruthy();
+      expect(screen.getByText(/Central Gmail OAuth V2/i)).toBeTruthy();
+      expect(screen.getByText(/Google Verification Disclosure/i)).toBeTruthy();
+      expect(screen.getByText(/zero passwords/i)).toBeTruthy();
 
       // Save mapping without touching secret inputs -> omits blank apiKey/webhookSecret from payload
       fireEvent.click(screen.getByRole('button', { name: /Save YouPI Hostel Mapping/i }));

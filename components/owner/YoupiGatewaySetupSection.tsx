@@ -14,6 +14,9 @@ import {
   MailWarning,
   Smartphone,
   FileSpreadsheet,
+  ExternalLink,
+  Trash2,
+  QrCode,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '@/lib/auth/context';
@@ -94,6 +97,48 @@ export function YoupiGatewaySetupSection({
   const [webhookSecret, setWebhookSecret] = useState('');
   const [isActive, setIsActive] = useState(true);
 
+  // Payment Aggregator & Observer V2 state (hosted securely in YouPI-PG V2)
+  const [paymentMode, setPaymentMode] = useState<'DIRECT_UPI' | 'CASHFREE_PG'>('DIRECT_UPI');
+  const [providerEnv, setProviderEnv] = useState<'SANDBOX' | 'LIVE'>('SANDBOX');
+  const [splitVendorId, setSplitVendorId] = useState('');
+  const [splitPercentage, setSplitPercentage] = useState('100');
+  const [cashfreeClientId, setCashfreeClientId] = useState('');
+  const [cashfreeClientSecret, setCashfreeClientSecret] = useState('');
+  const [cashfreeWebhookSecret, setCashfreeWebhookSecret] = useState('');
+  const [hasProviderCredentials, setHasProviderCredentials] = useState(false);
+  const [observerUpstreamOk, setObserverUpstreamOk] = useState(false);
+  const [gmailState, setGmailState] = useState<{
+    oauthConfigured?: boolean;
+    connection?: {
+      oauthStatus?: string;
+      connectedEmail?: string | null;
+      lastPolledAt?: string | null;
+      emailsObservedCount?: number;
+      lastError?: string | null;
+    } | null;
+    disclosures?: { complianceNote?: string };
+  } | null>(null);
+  const [androidDevices, setAndroidDevices] = useState<
+    Array<{
+      id: string;
+      deviceName: string;
+      captureMode: string;
+      appFlavor: string;
+      isActive: boolean;
+      lastHeartbeatAt?: string | null;
+      messagesObservedCount?: number;
+    }>
+  >([]);
+  const [androidCaptureMode, setAndroidCaptureMode] = useState<'NOTIFICATION_LISTENER' | 'SIDELOAD_SMS'>('NOTIFICATION_LISTENER');
+  const [pairingInfo, setPairingInfo] = useState<{
+    pairToken?: string;
+    allowedCaptureMode?: string;
+    consentText?: string;
+    expiresAt?: string;
+    baseUrl?: string | null;
+  } | null>(null);
+  const [observerBusy, setObserverBusy] = useState<string | null>(null);
+
   const hostelUpiMethods = paymentMethods.filter(
     (m) =>
       m.hostel_id === selectedHostelId &&
@@ -146,6 +191,62 @@ export function YoupiGatewaySetupSection({
       setIsActive(nextMap?.hostelAccountId ? nextMap.isActive : true);
       setApiKey('');
       setWebhookSecret('');
+
+      if (nextMap?.configured) {
+        const obsRes = await fetch(
+          `/api/owner/payments/youpi-observers?hostelId=${encodeURIComponent(selectedHostelId)}`,
+          { credentials: 'same-origin' }
+        ).catch(() => null);
+        if (obsRes && obsRes.ok) {
+          const obsJson = (await obsRes.json().catch(() => null)) as {
+            upstreamReachable?: boolean;
+            receivingAccount?: {
+              paymentMode?: 'DIRECT_UPI' | 'CASHFREE_PG';
+              providerEnvironment?: 'SANDBOX' | 'LIVE';
+              providerConfig?: { splitVendorId?: string; splitPercentage?: number };
+              hasProviderCredentials?: boolean;
+            } | null;
+            gmail?: {
+              oauthConfigured?: boolean;
+              connection?: {
+                oauthStatus?: string;
+                connectedEmail?: string | null;
+                lastPolledAt?: string | null;
+                emailsObservedCount?: number;
+                lastError?: string | null;
+              } | null;
+              disclosures?: { complianceNote?: string };
+            } | null;
+            android?: {
+              devices?: Array<{
+                id: string;
+                deviceName: string;
+                captureMode: string;
+                appFlavor: string;
+                isActive: boolean;
+                lastHeartbeatAt?: string | null;
+                messagesObservedCount?: number;
+              }>;
+            } | null;
+          } | null;
+          if (obsJson) {
+            setObserverUpstreamOk(Boolean(obsJson.upstreamReachable));
+            if (obsJson.receivingAccount) {
+              setPaymentMode(obsJson.receivingAccount.paymentMode === 'CASHFREE_PG' ? 'CASHFREE_PG' : 'DIRECT_UPI');
+              setProviderEnv(obsJson.receivingAccount.providerEnvironment === 'LIVE' ? 'LIVE' : 'SANDBOX');
+              setSplitVendorId(obsJson.receivingAccount.providerConfig?.splitVendorId || '');
+              setSplitPercentage(
+                obsJson.receivingAccount.providerConfig?.splitPercentage !== undefined
+                  ? String(obsJson.receivingAccount.providerConfig.splitPercentage)
+                  : '100'
+              );
+              setHasProviderCredentials(Boolean(obsJson.receivingAccount.hasProviderCredentials));
+            }
+            setGmailState(obsJson.gmail ?? null);
+            setAndroidDevices(Array.isArray(obsJson.android?.devices) ? obsJson.android.devices : []);
+          }
+        }
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to load YouPI gateway settings';
       setLoadError(msg);
@@ -278,6 +379,99 @@ export function YoupiGatewaySetupSection({
       toast.error(err instanceof Error ? err.message : 'Unable to toggle status');
     } finally {
       setTogglingActive(false);
+    }
+  };
+
+  const runObserverAction = async (action: string, extra: Record<string, unknown> = {}) => {
+    if (!selectedHostelId) return null;
+    setObserverBusy(action);
+    try {
+      const res = await fetch('/api/owner/payments/youpi-observers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ hostelId: selectedHostelId, action, ...extra }),
+      });
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error((typeof json.error === 'string' && json.error) || `Action ${action} failed`);
+      }
+      return json;
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Observer operation failed');
+      return null;
+    } finally {
+      setObserverBusy(null);
+    }
+  };
+
+  const handleSaveProviderConfig = async () => {
+    const pctNum = Number(splitPercentage);
+    const json = await runObserverAction('update_provider', {
+      paymentMode,
+      providerEnvironment: providerEnv,
+      splitVendorId,
+      splitPercentage: Number.isFinite(pctNum) && pctNum > 0 && pctNum <= 100 ? pctNum : 100,
+      ...(cashfreeClientId.trim() ? { cashfreeClientId: cashfreeClientId.trim() } : {}),
+      ...(cashfreeClientSecret.trim() ? { cashfreeClientSecret: cashfreeClientSecret.trim() } : {}),
+      ...(cashfreeWebhookSecret.trim() ? { cashfreeWebhookSecret: cashfreeWebhookSecret.trim() } : {}),
+    });
+    if (json) {
+      setCashfreeClientId('');
+      setCashfreeClientSecret('');
+      setCashfreeWebhookSecret('');
+      toast.success(`Payment mode saved (${paymentMode}).`);
+      await loadGatewayState();
+    }
+  };
+
+  const handleStartGmailOAuth = async () => {
+    const json = await runObserverAction('gmail_oauth_start', {
+      returnUrl: typeof window !== 'undefined' ? window.location.href.split('?')[0] : undefined,
+    });
+    const authUrl = typeof json?.authorizationUrl === 'string' ? json.authorizationUrl : '';
+    if (authUrl && typeof window !== 'undefined') {
+      window.location.assign(authUrl);
+    }
+  };
+
+  const handlePollGmail = async () => {
+    const json = await runObserverAction('gmail_poll');
+    if (json) {
+      toast.success(`Gmail polled: ${Number(json.observedCount ?? 0)} provisional payment signals recorded.`);
+      await loadGatewayState();
+    }
+  };
+
+  const handleDisconnectGmail = async () => {
+    const json = await runObserverAction('gmail_disconnect');
+    if (json) {
+      toast.success('Gmail observer disconnected and OAuth token revoked.');
+      await loadGatewayState();
+    }
+  };
+
+  const handleCreateAndroidPairToken = async () => {
+    const json = await runObserverAction('android_pair_token', {
+      allowedCaptureMode: androidCaptureMode,
+    });
+    if (json && typeof json.pairToken === 'string') {
+      setPairingInfo({
+        pairToken: json.pairToken,
+        allowedCaptureMode: String(json.allowedCaptureMode || androidCaptureMode),
+        consentText: typeof json.consentText === 'string' ? json.consentText : undefined,
+        expiresAt: typeof json.expiresAt === 'string' ? json.expiresAt : undefined,
+        baseUrl: typeof json.baseUrl === 'string' ? json.baseUrl : null,
+      });
+      toast.success('Single-use Android companion pairing token generated (valid 10 minutes).');
+    }
+  };
+
+  const handleRevokeAndroidDevice = async (deviceId: string) => {
+    const json = await runObserverAction('android_revoke_device', { deviceId });
+    if (json) {
+      toast.success('Android companion device revoked immediately.');
+      await loadGatewayState();
     }
   };
 
@@ -619,64 +813,288 @@ export function YoupiGatewaySetupSection({
         )}
       </div>
 
-      {/* Explicit Observer & Reconciliation Capabilities Card (Honest Limitations & Security Disclosure) */}
-      <div className="bg-card rounded-2xl border border-border p-6 shadow-sm space-y-4">
-        <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+      {/* Payment Aggregator (Cashfree PG) + Automated Observer V2 Controls */}
+      <div className="bg-card rounded-2xl border border-border p-6 shadow-sm space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-border pb-3">
           <div>
             <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
-              <MailWarning size={16} className="text-amber-600" />
-              Bank Verification & Automated Observer Roadmap (Consent & Limitations)
+              <FileSpreadsheet size={16} className="text-emerald-600" />
+              Payment Aggregator Mode & Automated Observers (V2)
             </h3>
             <p className="text-xs text-muted-foreground mt-1">
-              Authoritative settlement requires confirmed bank verification. StayKosh never asks for or stores Gmail passwords or banking credentials.
+              Switch between Direct UPI (bank CSV + provisional observers) or RBI-authorized Cashfree PG (webhook + S2S verified auto-settlement). Observers alone NEVER mark rent invoices paid.
             </p>
           </div>
-          <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700 shrink-0">
-            Explicit Disclosure
+          <span
+            className={`text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${
+              observerUpstreamOk
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300'
+            }`}
+          >
+            {observerUpstreamOk ? 'YouPI-PG V2 Synced' : 'Configure Merchant First / Offline'}
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="p-3.5 rounded-xl border border-emerald-200/80 bg-emerald-50/40 dark:border-emerald-900/50 dark:bg-emerald-950/20 space-y-1.5">
+        {/* 1. Payment Mode & Cashfree PG / Easy Split */}
+        {mapping?.configured && (
+          <div className="p-4 rounded-xl border border-border bg-zinc-50/60 dark:bg-zinc-900/30 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold text-foreground">Settlement Rail Mode (Per Receiving Account)</h4>
+                <p className="text-[11px] text-muted-foreground">
+                  {paymentMode === 'CASHFREE_PG'
+                    ? 'Cashfree PG 2025-01-01 issues UPI app links & auto-settles after webhook HMAC + S2S API verification.'
+                    : 'Direct UPI generates zero-fee intent QR links and settles via Bank Statement CSV import.'}
+                </p>
+              </div>
+              <select
+                value={paymentMode}
+                onChange={(e) => setPaymentMode(e.target.value === 'CASHFREE_PG' ? 'CASHFREE_PG' : 'DIRECT_UPI')}
+                aria-label="Settlement Rail Mode"
+                className="h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-semibold"
+              >
+                <option value="DIRECT_UPI">DIRECT_UPI (Zero-Fee + Bank CSV)</option>
+                <option value="CASHFREE_PG">CASHFREE_PG (RBI PA + Easy Split)</option>
+              </select>
+            </div>
+
+            {paymentMode === 'CASHFREE_PG' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border text-xs">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">PA Environment</label>
+                  <select
+                    value={providerEnv}
+                    onChange={(e) => setProviderEnv(e.target.value === 'LIVE' ? 'LIVE' : 'SANDBOX')}
+                    className="w-full h-8 px-2 border border-border rounded-lg bg-card text-xs"
+                  >
+                    <option value="SANDBOX">SANDBOX</option>
+                    <option value="LIVE">LIVE (Real INR)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Easy Split Vendor ID</label>
+                  <input
+                    type="text"
+                    value={splitVendorId}
+                    onChange={(e) => setSplitVendorId(e.target.value)}
+                    placeholder="hostel_vendor_01 (optional)"
+                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Vendor Split %</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={splitPercentage}
+                    onChange={(e) => setSplitPercentage(e.target.value)}
+                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">
+                    Cashfree Client ID {hasProviderCredentials ? '(On File)' : '(Optional Override)'}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={cashfreeClientId}
+                    onChange={(e) => setCashfreeClientId(e.target.value)}
+                    placeholder={hasProviderCredentials ? 'Encrypted on YouPI server' : 'Uses platform env if blank'}
+                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Cashfree Client Secret</label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={cashfreeClientSecret}
+                    onChange={(e) => setCashfreeClientSecret(e.target.value)}
+                    placeholder={hasProviderCredentials ? 'Encrypted on file' : 'Enter to override'}
+                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Cashfree Webhook Secret</label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={cashfreeWebhookSecret}
+                    onChange={(e) => setCashfreeWebhookSecret(e.target.value)}
+                    placeholder="Defaults to client secret"
+                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={handleSaveProviderConfig}
+                disabled={observerBusy !== null || !observerUpstreamOk}
+                className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {observerBusy === 'update_provider' ? 'Saving Mode...' : 'Save Settlement Mode'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 2. Observers Grid: CSV / Central Gmail OAuth / Android Companion */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className="p-4 rounded-xl border border-emerald-200/80 bg-emerald-50/40 dark:border-emerald-900/50 dark:bg-emerald-950/20 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
                 <FileSpreadsheet size={14} /> CSV Bank Statement Sync
               </span>
               <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                Available
+                Authoritative
               </span>
             </div>
-            <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90">
-              Upload bank statement CSVs in <strong>Owner Payments</strong> to match UTRs to exact integer paise amounts and mark rent invoices <code>paid</code>.
+            <p className="text-[11px] text-emerald-900/90 dark:text-emerald-300/90">
+              Upload HDFC/SBI/ICICI/Axis CSV statements in <strong>YouPI Ledger & CSV Sync</strong> below to authoritatively match UTRs to exact paise and settle rent invoices.
             </p>
           </div>
 
-          <div className="p-3.5 rounded-xl border border-amber-200/80 bg-amber-50/40 dark:border-amber-900/50 dark:bg-amber-950/20 space-y-1.5">
+          <div className="p-4 rounded-xl border border-border bg-zinc-50/60 dark:bg-zinc-900/30 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
-                <MailWarning size={14} /> Central Gmail OAuth Observer
+              <span className="font-bold text-foreground flex items-center gap-1.5">
+                <MailWarning size={14} className="text-amber-600" /> Central Gmail OAuth V2
               </span>
-              <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900">
-                Not In V2 Yet
+              <span
+                className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                  gmailState?.connection?.oauthStatus === 'CONNECTED'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-900'
+                }`}
+              >
+                {gmailState?.connection?.oauthStatus || 'DISCONNECTED'}
               </span>
             </div>
-            <p className="text-[11px] text-amber-900/90 dark:text-amber-300/90">
-              Future opt-in will use central Google OAuth with explicit revocable consent (read-only bank alerts, zero passwords). Gmail signals produce provisional <code>OBSERVED_SUCCESS</code> holds only.
+            <p className="text-[11px] text-muted-foreground">
+              Read-only bank credit email alerts (zero passwords).{' '}
+              {gmailState?.connection?.connectedEmail
+                ? `Connected: ${gmailState.connection.connectedEmail} (${gmailState.connection.emailsObservedCount || 0} alerts).`
+                : 'Produces provisional OBSERVED_SUCCESS holds only.'}
             </p>
+            <p className="text-[10px] text-amber-800 dark:text-amber-300">
+              Google Verification Disclosure: `gmail.readonly` is a Restricted scope requiring Google OAuth Verification + CASA assessment for general public rollout.
+            </p>
+            {mapping?.configured && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {gmailState?.connection?.oauthStatus === 'CONNECTED' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handlePollGmail}
+                      disabled={observerBusy !== null}
+                      className="h-7 px-2.5 rounded border border-border bg-card text-[11px] font-semibold hover:bg-zinc-100"
+                    >
+                      Poll Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDisconnectGmail}
+                      disabled={observerBusy !== null}
+                      className="h-7 px-2.5 rounded border border-rose-300 bg-rose-50 text-rose-800 text-[11px] font-semibold"
+                    >
+                      Revoke OAuth
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartGmailOAuth}
+                    disabled={observerBusy !== null || !observerUpstreamOk || !gmailState?.oauthConfigured}
+                    className="h-7 px-2.5 rounded bg-primary text-primary-foreground text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <ExternalLink size={11} />{' '}
+                    {gmailState?.oauthConfigured ? 'Connect Gmail' : 'OAuth Env Not Set'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-900/40 space-y-1.5">
+          <div className="p-4 rounded-xl border border-border bg-zinc-50/60 dark:bg-zinc-900/30 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900 dark:text-slate-200 flex items-center gap-1.5">
-                <Smartphone size={14} /> Android SMS Companion
+              <span className="font-bold text-foreground flex items-center gap-1.5">
+                <Smartphone size={14} className="text-sky-600" /> Android Companion V2
               </span>
-              <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
-                Mobile Only / Pending
+              <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-sky-100 text-sky-900">
+                {androidDevices.filter((d) => d.isActive).length} Paired
               </span>
             </div>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400">
-              Web browsers cannot access SMS alerts. Dedicated Android SMS forwarding requires separate user permission and a scoped observer service token.
+            <p className="text-[11px] text-muted-foreground">
+              Play-safe build uses <code>NotificationListenerService</code> on allowlisted UPI/bank packages (zero SMS permissions). SMS capture requires the separate sideload APK.
             </p>
+            {mapping?.configured && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={androidCaptureMode}
+                    onChange={(e) =>
+                      setAndroidCaptureMode(e.target.value === 'SIDELOAD_SMS' ? 'SIDELOAD_SMS' : 'NOTIFICATION_LISTENER')
+                    }
+                    className="h-7 px-2 rounded border border-border bg-card text-[11px] flex-1"
+                  >
+                    <option value="NOTIFICATION_LISTENER">Play-Safe Notifications</option>
+                    <option value="SIDELOAD_SMS">Sideload SMS APK</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleCreateAndroidPairToken}
+                    disabled={observerBusy !== null || !observerUpstreamOk}
+                    className="h-7 px-2.5 rounded bg-slate-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <QrCode size={11} /> Pair Token
+                  </button>
+                </div>
+
+                {pairingInfo?.pairToken && (
+                  <div className="p-2 rounded border border-sky-200 bg-sky-50/70 text-[10px] space-y-1 font-mono break-all text-sky-950">
+                    <div>
+                      <strong>Single-Use Pair Token:</strong> {pairingInfo.pairToken}
+                    </div>
+                    <div>
+                      <strong>Mode:</strong> {pairingInfo.allowedCaptureMode}
+                    </div>
+                  </div>
+                )}
+
+                {androidDevices.length > 0 && (
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {androidDevices.map((dev) => (
+                      <div
+                        key={dev.id}
+                        className="flex items-center justify-between gap-2 p-1.5 rounded border border-border bg-card text-[10px]"
+                      >
+                        <div className="truncate">
+                          <span className="font-semibold">{dev.deviceName}</span>{' '}
+                          <span className="text-muted-foreground">({dev.captureMode})</span>
+                        </div>
+                        {dev.isActive ? (
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeAndroidDevice(dev.id)}
+                            disabled={observerBusy !== null}
+                            className="text-rose-700 hover:underline inline-flex items-center gap-0.5 shrink-0"
+                          >
+                            <Trash2 size={10} /> Revoke
+                          </button>
+                        ) : (
+                          <span className="text-muted-foreground shrink-0">Revoked</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
