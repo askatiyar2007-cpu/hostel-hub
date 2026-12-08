@@ -2,11 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getPaymentServiceClient, PaymentServiceConfigError } from './service-client';
-import { validateYoupiBaseUrl } from './youpi-adapter';
+import { validateYoupiBaseUrl, YoupiPaymentGatewayAdapter } from './youpi-adapter';
 import { resolveYoupiAdminToken, resolveYoupiBaseUrl } from './youpi-config';
 import {
+  getOwnerYoupiHostelMappingStatus,
   MerchantMappingError,
   recordYoupiConfigAuditLog,
+  resolveHostelYoupiRuntimeConfig,
   upsertOwnerYoupiHostelMapping,
   validateOptionalUpiVpa,
 } from './youpi-merchant-store';
@@ -87,25 +89,6 @@ export async function handleAdminYoupiProvisionPost(
       return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
     }
 
-    const hostelId = typeof body.hostelId === 'string' ? body.hostelId.trim() : '';
-    const requestedOwnerId = typeof body.ownerUserId === 'string' ? body.ownerUserId.trim() : '';
-    const payeeVpa = validateOptionalUpiVpa(typeof body.payeeVpa === 'string' ? body.payeeVpa : null);
-    const payeeName = typeof body.payeeName === 'string' ? body.payeeName.trim() : '';
-    const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'Primary Rent UPI';
-    const rawEnv = typeof body.environment === 'string' ? body.environment.trim().toUpperCase() : 'LIVE';
-    const environment: 'LIVE' | 'TEST' | 'SANDBOX' =
-      rawEnv === 'TEST' || rawEnv === 'SANDBOX' ? rawEnv : 'LIVE';
-
-    if (!UUID_RE.test(hostelId)) {
-      return NextResponse.json({ error: 'Valid hostelId UUID is required' }, { status: 400 });
-    }
-    if (!payeeVpa) {
-      return NextResponse.json(
-        { error: 'Valid receiving UPI VPA (payeeVpa) is required' },
-        { status: 400 }
-      );
-    }
-
     const rawBaseUrl = (deps.getBaseUrl ?? resolveYoupiBaseUrl)();
     const allowHttp = process.env.YOUPI_ALLOW_INSECURE_HTTP?.trim().toLowerCase() === 'true';
     const baseUrl = rawBaseUrl ? validateYoupiBaseUrl(rawBaseUrl, allowHttp) : null;
@@ -122,6 +105,83 @@ export async function handleAdminYoupiProvisionPost(
         { error: 'Server-side YOUPI_PG_ADMIN_TOKEN is not configured', code: 'YOUPI_ADMIN_TOKEN_MISSING' },
         { status: 503 }
       );
+    }
+
+    const fetchFn = deps.fetchImpl ?? fetch;
+
+    // Read-only platform-admin diagnostics against YouPI-PG V2 (never exposes tokens or DSNs)
+    if (body.action === 'verify_ops') {
+      const adminHeaders = { Authorization: `Bearer ${adminToken}` };
+      const [liveRes, readyRes, opsRes, merchListRes] = await Promise.all([
+        fetchFn(`${baseUrl}/api/v2/health/live`, { signal: AbortSignal.timeout(25_000) }).catch(() => null),
+        fetchFn(`${baseUrl}/api/v2/health/ready`, { signal: AbortSignal.timeout(25_000) }).catch(() => null),
+        fetchFn(`${baseUrl}/api/v2/ops/metrics`, {
+          headers: adminHeaders,
+          signal: AbortSignal.timeout(25_000),
+        }).catch(() => null),
+        fetchFn(`${baseUrl}/api/v2/admin/merchants?limit=50`, {
+          headers: adminHeaders,
+          signal: AbortSignal.timeout(25_000),
+        }).catch(() => null),
+      ]);
+
+      let drainResult: Record<string, unknown> | null = null;
+      if (body.drainOutbox === true) {
+        const drainRes = await fetchFn(`${baseUrl}/api/v2/jobs/drain`, {
+          method: 'POST',
+          headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(25_000),
+          body: JSON.stringify({ maxJobs: 10, skipGmailPoll: true }),
+        }).catch(() => null);
+        if (drainRes) {
+          drainResult = {
+            httpStatus: drainRes.status,
+            ok: drainRes.ok,
+            body: await drainRes.json().catch(() => null),
+          };
+        }
+      }
+
+      const liveJson = liveRes ? await liveRes.json().catch(() => null) : null;
+      const readyJson = readyRes ? await readyRes.json().catch(() => null) : null;
+      const opsJson = opsRes ? await opsRes.json().catch(() => null) : null;
+      const merchListJson = (merchListRes ? await merchListRes.json().catch(() => null) : null) as {
+        count?: number;
+        merchants?: Array<{ id?: string; name?: string; status?: string; webhookUrl?: string | null }>;
+      } | null;
+
+      return NextResponse.json({
+        ok: Boolean(liveRes?.ok && readyRes?.ok && opsRes?.ok),
+        healthLive: liveRes ? { httpStatus: liveRes.status, ...((liveJson as Record<string, unknown>) || {}) } : null,
+        healthReady: readyRes ? { httpStatus: readyRes.status, ...((readyJson as Record<string, unknown>) || {}) } : null,
+        opsMetrics: opsRes ? { httpStatus: opsRes.status, ...((opsJson as Record<string, unknown>) || {}) } : null,
+        merchantsSummary: merchListRes
+          ? {
+              httpStatus: merchListRes.status,
+              count: merchListJson?.count ?? (merchListJson?.merchants?.length || 0),
+              merchants: (merchListJson?.merchants || []).map((m) => ({
+                id: m.id,
+                name: m.name,
+                status: m.status,
+                hasWebhookUrl: Boolean(m.webhookUrl),
+              })),
+            }
+          : null,
+        ...(drainResult ? { drainResult } : {}),
+      });
+    }
+
+    const hostelId = typeof body.hostelId === 'string' ? body.hostelId.trim() : '';
+    const requestedOwnerId = typeof body.ownerUserId === 'string' ? body.ownerUserId.trim() : '';
+    const rawPayeeVpa = validateOptionalUpiVpa(typeof body.payeeVpa === 'string' ? body.payeeVpa : null);
+    const payeeName = typeof body.payeeName === 'string' ? body.payeeName.trim() : '';
+    const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'Primary Rent UPI';
+    const rawEnv = typeof body.environment === 'string' ? body.environment.trim().toUpperCase() : 'LIVE';
+    const environment: 'LIVE' | 'TEST' | 'SANDBOX' =
+      rawEnv === 'TEST' || rawEnv === 'SANDBOX' ? rawEnv : 'LIVE';
+
+    if (!UUID_RE.test(hostelId)) {
+      return NextResponse.json({ error: 'Valid hostelId UUID is required' }, { status: 400 });
     }
 
     const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
@@ -144,7 +204,88 @@ export async function handleAdminYoupiProvisionPost(
       );
     }
 
-    const fetchFn = deps.fetchImpl ?? fetch;
+    // Never invent a UPI ID: if payeeVpa is omitted, resolve unambiguously from owner's active payment_methods
+    let payeeVpa = rawPayeeVpa;
+    if (!payeeVpa) {
+      const { data: upiMethods } = await serviceClient
+        .from('payment_methods')
+        .select('id, upi_id, account_holder_name')
+        .eq('hostel_id', hostel.id)
+        .eq('owner_id', hostel.owner_id)
+        .eq('payment_type', 'upi')
+        .eq('is_active', true);
+
+      const distinctVpas = Array.from(
+        new Set(
+          (Array.isArray(upiMethods) ? upiMethods : [])
+            .map((pm: { upi_id?: string | null }) => validateOptionalUpiVpa(pm.upi_id))
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      if (distinctVpas.length !== 1) {
+        return NextResponse.json(
+          {
+            error:
+              distinctVpas.length === 0
+                ? 'Valid receiving UPI VPA (payeeVpa) is required; none found in active hostel payment methods.'
+                : 'Multiple active manual UPI IDs exist for this hostel; specify exact payeeVpa explicitly.',
+            code: 'VERIFIED_UPI_ID_REQUIRED',
+          },
+          { status: 400 }
+        );
+      }
+      payeeVpa = distinctVpas[0];
+    }
+
+    // Idempotent duplicate provisioning guard per hostel
+    const existingMapping = await getOwnerYoupiHostelMappingStatus(serviceClient, hostel.owner_id, hostel.id);
+    if (existingMapping.configured && existingMapping.externalReceivingAccountId) {
+      const existingVpa = (existingMapping.payeeVpa || '').trim().toLowerCase();
+      if (existingVpa === payeeVpa) {
+        let liveVerification: Record<string, unknown> | null = null;
+        if (body.verifyLive === true) {
+          const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, hostel.id);
+          const adapter = new YoupiPaymentGatewayAdapter({
+            baseUrl,
+            merchantId: runtime.externalMerchantId,
+            apiKey: runtime.apiKey,
+            timeoutMs: 25_000,
+            fetchImpl: fetchFn,
+          });
+          const [meRes, raRes] = await Promise.all([
+            adapter.getMerchantMeV2(),
+            adapter.getReceivingAccountV2(runtime.externalReceivingAccountId),
+          ]);
+          liveVerification = {
+            merchantOk: meRes.ok,
+            receivingAccountOk: raRes.ok,
+            receivingAccountVpa: raRes.receivingAccount?.vpa ?? null,
+            receivingAccountActive: raRes.receivingAccount?.isActive ?? null,
+          };
+        }
+        return NextResponse.json(
+          {
+            provisioned: true,
+            idempotentReplay: true,
+            reusedMerchant: true,
+            reusedReceivingAccount: true,
+            mapping: existingMapping,
+            ...(liveVerification ? { liveVerification } : {}),
+          },
+          { status: 200 }
+        );
+      }
+
+      return NextResponse.json(
+        {
+          error: `Hostel already has an active YouPI receiving account (${existingVpa || 'configured'}) with a different UPI VPA.`,
+          code: 'HOSTEL_ALREADY_PROVISIONED',
+          existingPayeeVpa: existingMapping.payeeVpa,
+        },
+        { status: 409 }
+      );
+    }
+
     const effectivePayeeName = payeeName || String(hostel.name || 'StayKosh Hostel');
 
     // Check if owner already has an active YouPI merchant so sibling hostels share merchant cleanly
@@ -180,7 +321,7 @@ export async function handleAdminYoupiProvisionPost(
             'Content-Type': 'application/json',
             Authorization: `Bearer ${adminToken}`,
           },
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(25_000),
           body: JSON.stringify({
             label,
             vpa: payeeVpa,
@@ -215,7 +356,7 @@ export async function handleAdminYoupiProvisionPost(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(25_000),
         body: JSON.stringify({
           name: effectivePayeeName,
           email: typeof body.email === 'string' && body.email.trim() ? body.email.trim() : null,
@@ -291,11 +432,36 @@ export async function handleAdminYoupiProvisionPost(
       },
     });
 
+    let liveVerification: Record<string, unknown> | null = null;
+    if (body.verifyLive === true) {
+      const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, hostel.id);
+      const adapter = new YoupiPaymentGatewayAdapter({
+        baseUrl,
+        merchantId: runtime.externalMerchantId,
+        apiKey: runtime.apiKey,
+        timeoutMs: 25_000,
+        fetchImpl: fetchFn,
+      });
+      const [meRes, raRes] = await Promise.all([
+        adapter.getMerchantMeV2(),
+        adapter.getReceivingAccountV2(runtime.externalReceivingAccountId),
+      ]);
+      liveVerification = {
+        merchantOk: meRes.ok,
+        receivingAccountOk: raRes.ok,
+        receivingAccountVpa: raRes.receivingAccount?.vpa ?? null,
+        receivingAccountActive: raRes.receivingAccount?.isActive ?? null,
+      };
+    }
+
     return NextResponse.json(
       {
         provisioned: true,
+        idempotentReplay: false,
         reusedMerchant,
+        reusedReceivingAccount: false,
         mapping,
+        ...(liveVerification ? { liveVerification } : {}),
       },
       { status: 201 }
     );

@@ -54,6 +54,7 @@ vi.mock('@/lib/auth/context', () => ({
 
 interface MockDbState {
   hostels: Array<Record<string, unknown>>;
+  payment_methods: Array<Record<string, unknown>>;
   payment_gateway_merchants: Array<Record<string, unknown>>;
   payment_gateway_hostel_accounts: Array<Record<string, unknown>>;
   payment_gateway_audit_logs: Array<Record<string, unknown>>;
@@ -75,6 +76,7 @@ function createInitialDb(): MockDbState {
       { id: HOSTEL_A2, owner_id: OWNER_A, name: 'Sunrise Annex' },
       { id: HOSTEL_B1, owner_id: OWNER_B, name: 'Crescent Residency' },
     ],
+    payment_methods: [],
     payment_gateway_merchants: [],
     payment_gateway_hostel_accounts: [],
     payment_gateway_audit_logs: [],
@@ -824,13 +826,50 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
         auth: new Headers(init?.headers).get('authorization'),
       });
 
+      if (url.endsWith('/api/v2/health/live')) {
+        return new Response(
+          JSON.stringify({ status: 'alive', outboxWorker: { workerId: 'worker-test' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/v2/health/ready')) {
+        return new Response(
+          JSON.stringify({ status: 'ready', database: { ok: true, dialect: 'postgres' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/v2/ops/metrics')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', rateLimiter: { backendName: 'redis_rest_shared' }, outbox: { runsTotal: 2 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/api/v2/admin/merchants?limit=')) {
+        return new Response(
+          JSON.stringify({ count: 1, merchants: [{ id: 'merch_prov_01', name: 'Sunrise Boys Hostel', status: 'ACTIVE', webhookUrl: 'https://staykosh-phi.vercel.app/api/payments/youpi/webhook' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/v2/jobs/drain')) {
+        return new Response(
+          JSON.stringify({ ok: true, summary: { claimed: 0, completed: 0 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
       if (url.endsWith('/api/v2/admin/merchants')) {
+        const metaOwner = (body.metadata as { staykoshOwnerId?: string } | undefined)?.staykoshOwnerId;
+        const isOwnerB = metaOwner === OWNER_B;
         return new Response(
           JSON.stringify({
-            merchant: { id: 'merch_prov_01', name: 'Sunrise Boys Hostel' },
-            receivingAccount: { id: 'ra_prov_01', vpa: body.receivingAccount && (body.receivingAccount as { vpa?: string }).vpa },
-            credential: { apiKey: 'yp_live_prov0001.secretvalue1234567890abcdef' },
-            webhookSecret: 'whsec_issued_provision_secret_01_1234567890',
+            merchant: { id: isOwnerB ? 'merch_prov_b1' : 'merch_prov_01', name: body.name || 'Hostel' },
+            receivingAccount: { id: isOwnerB ? 'ra_prov_b1' : 'ra_prov_01', vpa: body.receivingAccount && (body.receivingAccount as { vpa?: string }).vpa },
+            credential: { apiKey: isOwnerB ? 'yp_live_provB001.secretvalue1234567890abcdef' : 'yp_live_prov0001.secretvalue1234567890abcdef' },
+            webhookSecret: isOwnerB ? 'whsec_issued_provision_secret_b1_1234567890' : 'whsec_issued_provision_secret_01_1234567890',
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } }
         );
@@ -903,6 +942,105 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     expect(prov2Json.mapping.externalMerchantId).toBe('merch_prov_01');
     expect(prov2Json.mapping.externalReceivingAccountId).toBe('ra_prov_02');
     expect(db.payment_gateway_audit_logs.filter((l) => l.action === 'ADMIN_PROVISION_YOUPI_HOSTEL')).toHaveLength(2);
+
+    // Duplicate provisioning of HOSTEL_A1 with same UPI is idempotent (no new YouPI API calls!)
+    const callCountBeforeReplay = upstreamCalls.length;
+    const provReplay = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A1,
+          payeeVpa: 'sunrise.rent@okicici',
+          environment: 'LIVE',
+        }),
+      }),
+      {
+        getServiceClient: () => client,
+        fetchImpl: mockFetch,
+      }
+    );
+    expect(provReplay.status).toBe(200);
+    const provReplayJson = await provReplay.json();
+    expect(provReplayJson.idempotentReplay).toBe(true);
+    expect(provReplayJson.reusedReceivingAccount).toBe(true);
+    expect(upstreamCalls).toHaveLength(callCountBeforeReplay);
+
+    // Provisioning HOSTEL_A1 with a conflicting different VPA returns 409
+    const conflictVpaRes = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A1,
+          payeeVpa: 'different.vpa@okicici',
+        }),
+      }),
+      {
+        getServiceClient: () => client,
+        fetchImpl: mockFetch,
+      }
+    );
+    expect(conflictVpaRes.status).toBe(409);
+
+    // Auto-lookup verified UPI from payment_methods for HOSTEL_B1 (different owner) without inventing one
+    db.payment_methods.push({
+      id: 'pm-owner-b',
+      hostel_id: HOSTEL_B1,
+      owner_id: OWNER_B,
+      payment_type: 'upi',
+      upi_id: 'crescent.owner@ybl',
+      is_active: true,
+    });
+    const provB = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({
+          hostelId: HOSTEL_B1,
+          environment: 'LIVE',
+        }),
+      }),
+      {
+        getServiceClient: () => client,
+        fetchImpl: mockFetch,
+      }
+    );
+    expect(provB.status).toBe(201);
+    const provBJson = await provB.json();
+    expect(provBJson.mapping.payeeVpa).toBe('crescent.owner@ybl');
+    expect(provBJson.mapping.externalMerchantId).toBe('merch_prov_b1');
+
+    // Read-only platform-admin ops check verifies YouPI-PG health, Redis, outbox, and merchants without exposing secrets
+    const opsRes = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({ action: 'verify_ops', drainOutbox: true }),
+      }),
+      {
+        getServiceClient: () => client,
+        fetchImpl: mockFetch,
+      }
+    );
+    expect(opsRes.status).toBe(200);
+    const opsJson = await opsRes.json();
+    expect(opsJson.ok).toBe(true);
+    expect(opsJson.opsMetrics.rateLimiter.backendName).toBe('redis_rest_shared');
+    expect(opsJson.drainResult.ok).toBe(true);
+    expect(JSON.stringify(opsJson)).not.toContain(TEST_YOUPI_ADMIN_TOKEN);
   });
 
   it('7. Student Pay Online eligibility reflects hostel mapping while PAYMENT_GATEWAY_ENABLED=false keeps payments blocked', async () => {
