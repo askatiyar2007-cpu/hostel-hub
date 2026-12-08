@@ -8,6 +8,12 @@ import { Button } from '@/components/ui/button';
 import { supabase } from '@/lib/supabase/client';
 import { Profile } from '@/types/database';
 import { QueryClientContext } from '@tanstack/react-query';
+import {
+  beginGlobalSignOut,
+  endGlobalSignOut,
+  isGlobalSignOutInFlight,
+  navigateHardOnce,
+} from '@/lib/auth/navigation';
 
 export type AccountCompletionStep = 'role' | 'password' | 'student_onboarding' | 'complete';
 
@@ -46,6 +52,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   
   // Resilient synchronization and in-flight deduplication refs
   const inFlightSyncRef = React.useRef<Promise<void> | null>(null);
+  const isSigningOutRef = React.useRef<boolean>(false);
   const accountStateFailureCountRef = React.useRef<number>(0);
   const lastAccountStateFailureTimeRef = React.useRef<number>(0);
 
@@ -196,6 +203,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } = supabase.auth.onAuthStateChange((event) => {
       // On explicit auth events, reset failure counters so fresh sign-ins always sync cleanly
       if (event === 'SIGNED_IN' || event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
+        isSigningOutRef.current = false;
+        endGlobalSignOut();
         accountStateFailureCountRef.current = 0;
         lastAccountStateFailureTimeRef.current = 0;
         void synchronize();
@@ -207,6 +216,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setLoading(false);
         accountStateFailureCountRef.current = 0;
         lastAccountStateFailureTimeRef.current = 0;
+        // If handleActualSignOut triggered this local signOut, let it finish clearing
+        // cookies/storage and perform the single authoritative redirect.
+        if (isSigningOutRef.current || isGlobalSignOutInFlight()) {
+          return;
+        }
         const currentPath = typeof window !== 'undefined' ? window.location.pathname : '';
         if (
           currentPath.startsWith('/owner') ||
@@ -214,7 +228,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           currentPath.startsWith('/parent') ||
           currentPath.startsWith('/admin')
         ) {
-          window.location.replace('/auth/login');
+          navigateHardOnce('/auth/login', 'replace');
         }
       } else {
         void synchronize();
@@ -239,6 +253,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         pathname.startsWith('/admin');
 
       if (isProtected) {
+        if (isSigningOutRef.current || isGlobalSignOutInFlight()) {
+          return;
+        }
         // Immediate session verification for protected routes on page restoration (bfcache or back/forward navigation)
         void supabase.auth.getSession().then(({ data, error: bfError }) => {
           const session = data?.session;
@@ -249,7 +266,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setUser(null);
             setProfile(null);
             setLoading(false);
-            window.location.replace('/auth/login');
+            if (!isGlobalSignOutInFlight()) {
+              navigateHardOnce('/auth/login', 'replace');
+            }
             return;
           }
           if (event.persisted) {
@@ -258,7 +277,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
           void synchronize();
         }).catch(() => {
-          window.location.replace('/auth/login');
+          if (!isGlobalSignOutInFlight()) {
+            navigateHardOnce('/auth/login', 'replace');
+          }
         });
       } else {
         if (event.persisted) {
@@ -287,6 +308,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const handleActualSignOut = async (): Promise<void> => {
+    if (isSigningOutRef.current && isGlobalSignOutInFlight()) {
+      return;
+    }
+    isSigningOutRef.current = true;
+    beginGlobalSignOut();
     setLoggingOut(true);
     const currentUserId = user?.id;
 
@@ -390,9 +416,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setShowLogoutConfirm(false);
       setLoggingOut(false);
 
-      // 7. Hard redirect to /auth/login to guarantee all in-memory closures, timers, and bfcache are reset
+      // 7. Single authoritative hard redirect to /auth/login after all cleanup completes
+      isSigningOutRef.current = false;
       if (typeof window !== 'undefined') {
-        window.location.replace('/auth/login');
+        navigateHardOnce('/auth/login', 'replace');
       } else {
         router.replace('/auth/login');
       }

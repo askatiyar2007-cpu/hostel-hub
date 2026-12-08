@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/lib/auth/context';
 import { dashboardPathForRole } from '@/lib/auth/dashboard';
+import { navigateHardOnce } from '@/lib/auth/navigation';
 import { supabase } from '@/lib/supabase/client';
 import { toast } from 'sonner';
 import { AuthMessage } from '@/components/auth-message';
@@ -75,6 +76,7 @@ function AuthContent() {
 
   const verifyInFlightRef = useRef(false);
   const googleRedirectInFlightRef = useRef(false);
+  const hasRedirectedRef = useRef(false);
 
   // Resend countdown timer
   useEffect(() => {
@@ -143,9 +145,8 @@ function AuthContent() {
     if (accountCompletionStep === 'complete' && profile.role) {
       const destination = dashboardPathForRole(profile.role);
       if (destination) {
-        if (typeof window !== 'undefined' && window.location?.assign) {
-          window.location.assign(destination);
-        }
+        if (hasRedirectedRef.current) return;
+        hasRedirectedRef.current = true;
         router.push(destination);
       }
     }
@@ -198,11 +199,12 @@ function AuthContent() {
 
   // Handle Login submission
   const handleLoginSubmit = async (email: string, pass: string, rememberMe: boolean) => {
+    if (hasRedirectedRef.current) return;
     setAuthMessage(null);
     setLoading(true);
     try {
       if (typeof window !== 'undefined') {
-        localStorage.setItem('hostelhub_remember_me', rememberMe ? 'true' : 'false');
+        try { window.localStorage?.setItem('hostelhub_remember_me', rememberMe ? 'true' : 'false'); } catch {}
       }
       const { data, error } = await supabase.auth.signInWithPassword({
         email,
@@ -228,11 +230,16 @@ function AuthContent() {
         userRole = emailProfile?.role;
       }
 
+
+      // Mark redirected BEFORE refreshAuthState so the mount effect does not fire a competing router.push
+      hasRedirectedRef.current = true;
       await refreshAuthState();
-      const destination = userRole ? dashboardPathForRole(userRole) || '/auth/select-role' : '/auth/select-role';
+
       toast.success('Welcome back!');
-      window.location.assign(destination);
+      const destination = userRole ? dashboardPathForRole(userRole) || '/auth/select-role' : '/auth/select-role';
+      navigateHardOnce(destination, 'assign');
     } catch (error) {
+      hasRedirectedRef.current = false;
       toast.error(error instanceof Error ? error.message : 'Login failed');
     } finally {
       setLoading(false);
@@ -267,7 +274,7 @@ function AuthContent() {
       }
 
       googleRedirectInFlightRef.current = true;
-      window.location.assign(data.url);
+      navigateHardOnce(data.url, 'assign');
     } catch {
       toast.error('Google sign-in could not be started. Please try again.');
       setGoogleLoading(false);
@@ -386,6 +393,9 @@ function AuthContent() {
         return;
       }
 
+
+      // Mark redirected BEFORE refreshAuthState so the mount effect does not fire a competing router.push
+      hasRedirectedRef.current = true;
       await refreshAuthState();
       router.push(onboardingDestinationForStep[next]);
     } catch {

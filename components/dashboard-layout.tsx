@@ -33,6 +33,7 @@ import {
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/lib/auth/context';
+import { isGlobalSignOutInFlight, navigateHardOnce } from '@/lib/auth/navigation';
 import { supabase } from '@/lib/supabase/client';
 import { UserRole } from '@/types/database';
 
@@ -144,13 +145,16 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   // Revalidate session on pageshow (bfcache) or history navigation (popstate)
   useEffect(() => {
     const handleRevalidation = async () => {
+      if (isGlobalSignOutInFlight()) return;
       try {
         const { data: { session } } = await supabase.auth.getSession();
-        if (!session) {
-          window.location.replace('/auth/login');
+        if (!session && !isGlobalSignOutInFlight()) {
+          navigateHardOnce('/auth/login', 'replace');
         }
       } catch {
-        window.location.replace('/auth/login');
+        if (!isGlobalSignOutInFlight()) {
+          navigateHardOnce('/auth/login', 'replace');
+        }
       }
     };
     window.addEventListener('pageshow', handleRevalidation);
@@ -167,19 +171,17 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   // selected a role but never set a password) must NEVER access the dashboard.
   // The saved role is only temporary onboarding progress and grants NO access.
   useEffect(() => {
-    if (loading) return;
+    if (loading || isGlobalSignOutInFlight()) return;
 
     if (!user || !profile) {
-      window.location.replace('/auth/login');
+      navigateHardOnce('/auth/login', 'replace');
       return;
     }
 
     // Check password_set FIRST, before any other completion checks.
     if (password_set === false) {
-      console.log('[DashboardLayout] Detected incomplete account (password_set=false), signing out');
-      void signOut().then(() => {
-        router.push('/auth/login');
-      });
+      console.log('[DashboardLayout] Detected incomplete account (password_set=false), redirecting to login');
+      navigateHardOnce('/auth/login', 'replace');
       return;
     }
 

@@ -32,6 +32,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { useAuth } from '@/lib/auth/context';
+import { isGlobalSignOutInFlight, navigateHardOnce } from '@/lib/auth/navigation';
 import { useTheme } from '@/lib/theme-context';
 import { useQuery } from '@tanstack/react-query';
 import { supabase } from '@/lib/supabase/client';
@@ -141,13 +142,16 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
   // Revalidate session on pageshow (bfcache) or history navigation (popstate)
   useEffect(() => {
     const handleRevalidation = async () => {
+      if (isGlobalSignOutInFlight()) return;
       try {
         const { data: { session } } = await supabase.auth.getSession();
-        if (!session) {
-          window.location.replace('/auth/login');
+        if (!session && !isGlobalSignOutInFlight()) {
+          navigateHardOnce('/auth/login', 'replace');
         }
       } catch {
-        window.location.replace('/auth/login');
+        if (!isGlobalSignOutInFlight()) {
+          navigateHardOnce('/auth/login', 'replace');
+        }
       }
     };
     window.addEventListener('pageshow', handleRevalidation);
@@ -160,18 +164,16 @@ export function StudentShell({ children }: { children: React.ReactNode }) {
 
   // Authentication guard
   useEffect(() => {
-    if (loading) return;
+    if (loading || isGlobalSignOutInFlight()) return;
 
     if (!user || !profile) {
-      window.location.replace('/auth/login');
+      navigateHardOnce('/auth/login', 'replace');
       return;
     }
 
     if (password_set === false) {
-      console.log('[StudentShell] Detected incomplete account (password_set=false), signing out');
-      void signOut().then(() => {
-        router.push('/auth/login');
-      });
+      console.log('[StudentShell] Detected incomplete account (password_set=false), redirecting to login');
+      navigateHardOnce('/auth/login', 'replace');
       return;
     }
 

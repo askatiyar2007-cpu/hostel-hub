@@ -35,6 +35,7 @@ export default function PublicHomePage() {
   const { profile, loading, accountCompletionStep, password_set } = useAuth();
   const router = useRouter();
   const [mobileAuthPayload, setMobileAuthPayload] = useState<string | null>(null);
+  const hasRedirectedRef = useRef(false);
   const shouldReduceMotion = useReducedMotion();
   const [isMobile, setIsMobile] = useState(false);
 
@@ -112,25 +113,29 @@ export default function PublicHomePage() {
 
   // Authentication redirection logic
   useEffect(() => {
-    if (loading || !profile) return;
+    if (loading || !profile || hasRedirectedRef.current) return;
 
     if (password_set === false) {
+      hasRedirectedRef.current = true;
       router.push('/auth/login');
       return;
     }
 
     if (accountCompletionStep === 'role') {
+      hasRedirectedRef.current = true;
       router.push('/auth/select-role');
       return;
     }
 
     if (accountCompletionStep === 'password' || accountCompletionStep === 'student_onboarding') {
+      hasRedirectedRef.current = true;
       router.push('/auth/setup-password');
       return;
     }
 
     if (accountCompletionStep === 'complete') {
       const path = dashboardPathForRole(profile.role);
+      hasRedirectedRef.current = true;
       if (path) {
         router.push(path);
       } else {

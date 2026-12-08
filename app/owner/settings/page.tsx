@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '@/lib/auth/context';
+import { isGlobalSignOutInFlight, navigateHardOnce } from '@/lib/auth/navigation';
 import { useTheme } from '@/lib/theme-context';
 import { supabase } from '@/lib/supabase/client';
 import { 
@@ -135,8 +136,8 @@ export default function OwnerSettingsPage() {
 
   // Defensive redirect if not authenticated
   useEffect(() => {
-    if (!loading && (!user || !profile)) {
-      window.location.replace('/auth/login');
+    if (!loading && (!user || !profile) && !isGlobalSignOutInFlight()) {
+      navigateHardOnce('/auth/login', 'replace');
     }
   }, [loading, user, profile]);
 

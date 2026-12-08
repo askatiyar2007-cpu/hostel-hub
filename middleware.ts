@@ -42,53 +42,6 @@ export async function middleware(req: NextRequest) {
     return NextResponse.next();
   }
 
-  const hasValidHeaders = typeof Headers !== 'undefined' && req.headers instanceof Headers;
-  let response = hasValidHeaders
-    ? NextResponse.next({
-        request: {
-          headers: req.headers,
-        },
-      })
-    : NextResponse.next();
-
-  const supabase = createServerClient(
-    supabaseUrl,
-    supabaseKey,
-    {
-      cookies: {
-        getAll() {
-          return req.cookies.getAll()
-        },
-        setAll(cookiesToSet: { name: string; value: string; options: CookieOptions }[]) {
-          cookiesToSet.forEach(({ name, value }) => req.cookies.set(name, value))
-          response = hasValidHeaders
-            ? NextResponse.next({
-                request: {
-                  headers: req.headers,
-                },
-              })
-            : NextResponse.next();
-          cookiesToSet.forEach(({ name, value, options }) =>
-            response.cookies.set(name, value, options)
-          )
-        },
-      },
-    }
-  )
-
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser()
-
-  if (authError && (authError.message?.includes('Refresh Token') || (authError as any).code === 'refresh_token_not_found')) {
-    req.cookies.getAll().forEach(cookie => {
-      if (cookie.name.startsWith('sb-') && cookie.name.includes('-auth-token')) {
-        response.cookies.delete(cookie.name);
-      }
-    });
-  }
-
   const pathname = req.nextUrl.pathname
 
   // Exact public paths that must only match strictly
@@ -116,8 +69,63 @@ export async function middleware(req: NextRequest) {
     publicExactPaths.includes(pathname) ||
     publicPrefixPaths.some(path => pathname === path || pathname.startsWith(path + '/'))
 
+  // Skip Supabase network session verification on public and auth-entry paths so
+  // login/logout/browsing transitions never stall or trigger Edge token churn.
   if (isPublicPath) {
-    return response
+    return NextResponse.next();
+  }
+
+  const hasValidHeaders = Boolean(req.headers && typeof req.headers.get === 'function');
+  const isPrefetch =
+    hasValidHeaders &&
+    (req.headers.get('next-router-prefetch') === '1' ||
+      req.headers.get('purpose') === 'prefetch' ||
+      (req.headers.get('sec-purpose') || '').toLowerCase().includes('prefetch'));
+
+  let response = NextResponse.next();
+
+  const supabase = createServerClient(
+    supabaseUrl,
+    supabaseKey,
+    {
+      cookies: {
+        getAll() {
+          return req.cookies.getAll()
+        },
+        setAll(cookiesToSet: { name: string; value: string; options: CookieOptions }[]) {
+          const filtered = isPrefetch
+            ? cookiesToSet.filter(({ value, options }) => Boolean(value) && options?.maxAge !== 0)
+            : cookiesToSet;
+          if (filtered.length === 0) {
+            return;
+          }
+          filtered.forEach(({ name, value }) => req.cookies.set(name, value))
+          response = hasValidHeaders
+            ? NextResponse.next({
+                request: {
+                  headers: new Headers(req.headers),
+                },
+              })
+            : NextResponse.next();
+          filtered.forEach(({ name, value, options }) =>
+            response.cookies.set(name, value, options)
+          )
+        },
+      },
+    }
+  )
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser()
+
+  if (!isPrefetch && authError && (authError.message?.includes('Refresh Token') || (authError as any).code === 'refresh_token_not_found')) {
+    req.cookies.getAll().forEach(cookie => {
+      if (cookie.name.startsWith('sb-') && cookie.name.includes('-auth-token')) {
+        response.cookies.delete(cookie.name);
+      }
+    });
   }
 
   // Protected routes require authentication
