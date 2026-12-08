@@ -946,6 +946,15 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
     }
   }
 
+  async getMerchantMeV2(): Promise<{
+    ok: boolean;
+    httpStatus: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> {
+    return this.merchantRequest('GET', '/api/v2/merchant/me');
+  }
+
   async getReceivingAccountV2(receivingAccountId: string): Promise<{
     ok: boolean;
     httpStatus: number;

@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { supabase } from '@/lib/supabase/client';
 import { useAuth } from '@/lib/auth/context';
+import Link from 'next/link';
 import { 
   CreditCard,
   Search,
@@ -15,7 +16,8 @@ import {
   X,
   Users,
   FileText,
-  ExternalLink
+  ExternalLink,
+  Smartphone
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
@@ -703,7 +705,13 @@ export default function OwnerPaymentsDashboard() {
             Track student rents, verify online transfer receipts, and manage pending dues.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <Link
+            href="/owner/settings/payment-methods#youpi-gateway"
+            className="border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-2xs transition"
+          >
+            <Smartphone size={14} /> Online UPI Gateway – YouPI-PG
+          </Link>
           <button
             onClick={handleExportCSV}
             disabled={!!fetchError || filteredFees.length === 0}

@@ -12,7 +12,8 @@ import {
   Bed,
   Clock,
   CheckCircle,
-  Loader2
+  Loader2,
+  Smartphone
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -369,6 +370,19 @@ export default function OwnerDashboard() {
                     <span className="text-xs font-semibold truncate">View Resident Students</span>
                   </div>
                   <ArrowRight className="h-3.5 w-3.5 text-purple-600 dark:text-purple-300 shrink-0 group-hover:translate-x-0.5 transition-transform mr-1" />
+                </Link>
+
+                <Link
+                  href="/owner/settings/payment-methods#youpi-gateway"
+                  className="w-full p-2.5 rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/30 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/50 active:scale-[0.99] transition-all flex items-center justify-between group cursor-pointer text-slate-800 dark:text-slate-100"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="h-7 w-7 rounded-lg bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                      <Smartphone className="h-4 w-4" />
+                    </div>
+                    <span className="text-xs font-semibold truncate">Online UPI Gateway – YouPI-PG</span>
+                  </div>
+                  <ArrowRight className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-300 shrink-0 group-hover:translate-x-0.5 transition-transform mr-1" />
                 </Link>
               </div>
             </div>

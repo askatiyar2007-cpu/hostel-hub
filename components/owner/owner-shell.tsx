@@ -27,7 +27,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Sun,
-  Moon
+  Moon,
+  Smartphone
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -82,6 +83,7 @@ const ownerNavItems: NavItem[] = [
   },
   { name: 'Announcements', href: '/owner/announcements', icon: Bell, group: 'OPERATIONS' },
   { name: 'Payments', href: '/owner/payments', icon: CreditCard, group: 'OPERATIONS' },
+  { name: 'Online UPI Gateway', href: '/owner/settings/payment-methods#youpi-gateway', icon: Smartphone, group: 'OPERATIONS' },
   { name: 'Billing', href: '/owner/billing', icon: ReceiptIndianRupee, group: 'OPERATIONS' },
   { name: 'Complaints', href: '/owner/complaints', icon: MessageSquare, group: 'OPERATIONS' },
   
@@ -115,7 +117,8 @@ function NavContent({ isCollapsed, pathname, isElectricityOpen, setIsElectricity
                 {groupItems.map((item) => {
                   const hasChildren = 'children' in item && item.children && item.children.length > 0;
                   const isChildActive = hasChildren && item.children?.some(child => pathname === child.href || pathname?.startsWith(child.href + '/'));
-                  const isActive = (!hasChildren && (pathname === item.href || pathname?.startsWith(item.href + '/'))) || isChildActive;
+                  const itemPath = item.href.split('#')[0];
+                  const isActive = (!hasChildren && (pathname === itemPath || pathname?.startsWith(itemPath + '/'))) || isChildActive;
                   
                   if (hasChildren) {
                     const isOpen = item.name === 'Electricity' ? isElectricityOpen : false;

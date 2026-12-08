@@ -20,6 +20,49 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '@/lib/auth/context';
+import { supabase } from '@/lib/supabase/client';
+
+const UPI_VPA_RE = /^[a-z0-9._-]{2,256}@[a-z0-9.-]{2,64}$/i;
+
+async function getOwnerAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extra };
+  try {
+    const res = await supabase?.auth?.getSession?.();
+    const token = res?.data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Fallback cleanly to cookie credentials in browser/test environments
+  }
+  return headers;
+}
+
+interface YoupiVerificationResult {
+  verified: boolean;
+  checkedAt: string;
+  hostelReady: boolean;
+  gatewayEnabled: boolean;
+  summary: string;
+  checks?: {
+    mappingPresent?: boolean;
+    upstreamReachable?: boolean;
+    merchantActive?: boolean;
+    receivingAccountActive?: boolean;
+    vpaMatches?: boolean;
+    webhookConfigured?: boolean;
+  };
+  receivingAccount?: {
+    id: string;
+    vpa: string | null;
+    payeeName: string | null;
+    isActive: boolean;
+    paymentMode: string;
+    providerEnvironment: string;
+  } | null;
+  warnings?: string[];
+  error?: string;
+}
 
 interface HostelOption {
   id: string;
@@ -84,6 +127,8 @@ export function YoupiGatewaySetupSection({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [togglingActive, setTogglingActive] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verification, setVerification] = useState<YoupiVerificationResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Form fields (secrets NEVER prefilled from backend; blank means unchanged on update)
@@ -153,14 +198,17 @@ export function YoupiGatewaySetupSection({
 
     setLoading(true);
     setLoadError(null);
+    setVerification(null);
     try {
+      const authHeaders = await getOwnerAuthHeaders();
+      const getInit: RequestInit = {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...(authHeaders.Authorization ? { headers: authHeaders } : {}),
+      };
       const [cfgRes, mapRes] = await Promise.all([
-        fetch(`/api/payments/youpi/config?hostelId=${encodeURIComponent(selectedHostelId)}`, {
-          credentials: 'same-origin',
-        }),
-        fetch(`/api/owner/payments/youpi-mapping?hostelId=${encodeURIComponent(selectedHostelId)}`, {
-          credentials: 'same-origin',
-        }),
+        fetch(`/api/payments/youpi/config?hostelId=${encodeURIComponent(selectedHostelId)}`, getInit),
+        fetch(`/api/owner/payments/youpi-mapping?hostelId=${encodeURIComponent(selectedHostelId)}`, getInit),
       ]);
 
       if (cfgRes && cfgRes.ok && typeof cfgRes.json === 'function') {
@@ -195,7 +243,7 @@ export function YoupiGatewaySetupSection({
       if (nextMap?.configured) {
         const obsRes = await fetch(
           `/api/owner/payments/youpi-observers?hostelId=${encodeURIComponent(selectedHostelId)}`,
-          { credentials: 'same-origin' }
+          getInit
         ).catch(() => null);
         if (obsRes && obsRes.ok) {
           const obsJson = (await obsRes.json().catch(() => null)) as {
@@ -288,6 +336,11 @@ export function YoupiGatewaySetupSection({
       toast.error('Merchant API Key and Webhook Signing Secret must be distinct.');
       return;
     }
+    const cleanVpa = payeeVpa.trim();
+    if (cleanVpa && (!UPI_VPA_RE.test(cleanVpa) || cleanVpa.includes('..'))) {
+      toast.error('Invalid Receiving UPI ID format (e.g. hostel@okicici).');
+      return;
+    }
 
     const payload: Record<string, unknown> = {
       hostelId: selectedHostelId,
@@ -302,7 +355,7 @@ export function YoupiGatewaySetupSection({
     } else {
       payload.paymentMethodId = null;
     }
-    if (payeeVpa.trim()) payload.payeeVpa = payeeVpa.trim();
+    if (cleanVpa) payload.payeeVpa = cleanVpa;
     if (payeeName.trim()) payload.payeeName = payeeName.trim();
     // Only send credentials when owner explicitly enters new/rotated secrets
     if (cleanApiKey) payload.apiKey = cleanApiKey;
@@ -310,9 +363,10 @@ export function YoupiGatewaySetupSection({
 
     setSaving(true);
     try {
+      const postHeaders = await getOwnerAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/owner/payments/youpi-mapping', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: postHeaders,
         credentials: 'same-origin',
         body: JSON.stringify(payload),
       });
@@ -345,9 +399,10 @@ export function YoupiGatewaySetupSection({
     const nextState = !mapping.isActive;
     setTogglingActive(true);
     try {
+      const postHeaders = await getOwnerAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/owner/payments/youpi-mapping', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: postHeaders,
         credentials: 'same-origin',
         body: JSON.stringify({
           hostelId: selectedHostelId,
@@ -382,13 +437,65 @@ export function YoupiGatewaySetupSection({
     }
   };
 
+  const handleVerifyConfiguration = async (syncVpa = false) => {
+    if (!selectedHostelId) {
+      toast.error('Please select a hostel first.');
+      return;
+    }
+    const cleanVpa = payeeVpa.trim();
+    if (syncVpa && cleanVpa && (!UPI_VPA_RE.test(cleanVpa) || cleanVpa.includes('..'))) {
+      toast.error('Enter a valid Receiving UPI ID before syncing.');
+      return;
+    }
+
+    setVerifying(true);
+    try {
+      const postHeaders = await getOwnerAuthHeaders({ 'Content-Type': 'application/json' });
+      const res = await fetch('/api/owner/payments/youpi-verify', {
+        method: 'POST',
+        headers: postHeaders,
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          hostelId: selectedHostelId,
+          syncVpa,
+          ...(cleanVpa ? { payeeVpa: cleanVpa } : {}),
+          ...(payeeName.trim() ? { payeeName: payeeName.trim() } : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as YoupiVerificationResult;
+      if (!res.ok && !json.checks) {
+        throw new Error(json.error || `Verification failed (HTTP ${res.status})`);
+      }
+      setVerification(json);
+      if (json.verified) {
+        toast.success(json.summary || 'YouPI-PG configuration verified.');
+      } else {
+        toast.error(json.summary || json.error || 'Configuration verification incomplete.');
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify YouPI configuration';
+      toast.error(msg);
+      setVerification({
+        verified: false,
+        checkedAt: new Date().toISOString(),
+        hostelReady: Boolean(mapping?.configured),
+        gatewayEnabled: Boolean(config?.enabled),
+        summary: msg,
+        error: msg,
+      });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
   const runObserverAction = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!selectedHostelId) return null;
     setObserverBusy(action);
     try {
+      const postHeaders = await getOwnerAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/owner/payments/youpi-observers', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: postHeaders,
         credentials: 'same-origin',
         body: JSON.stringify({ hostelId: selectedHostelId, action, ...extra }),
       });
@@ -482,10 +589,10 @@ export function YoupiGatewaySetupSection({
           <div className="space-y-1">
             <h2 className="text-lg font-bold text-foreground flex items-center gap-2">
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
-              YouPI-PG V2 Online UPI Gateway
+              Online UPI Gateway – YouPI-PG
             </h2>
             <p className="text-xs text-muted-foreground">
-              Connect each hostel to its verified YouPI-PG merchant & receiving account. API keys and webhook secrets are encrypted server-side with AES-256-GCM and never returned to browsers.
+              Connect each hostel to its assigned YouPI-PG merchant &amp; receiving UPI account for student online checkout. API keys and webhook secrets are encrypted server-side with AES-256-GCM and never returned to browsers.
             </p>
           </div>
 
@@ -557,7 +664,7 @@ export function YoupiGatewaySetupSection({
             <div>
               <p className="font-bold">Server credential encryption key not configured</p>
               <p className="mt-0.5">
-                Server environment variable <code>PAYMENT_CREDENTIALS_ENCRYPTION_KEY</code> (64-hex AES-256-GCM key) must be set before saving YouPI credentials.
+                The platform server&apos;s AES-256-GCM credential encryption key must be configured by an administrator before saving YouPI credentials.
               </p>
             </div>
           </div>
@@ -590,14 +697,33 @@ export function YoupiGatewaySetupSection({
 
         {/* Current Redacted Status Banner */}
         {selectedHostelId && mapping && (
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Hostel Status</p>
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Gateway Setup Status</p>
+              <p className="mt-1 font-bold flex items-center gap-1.5">
+                {config?.enabled ? (
+                  <>
+                    <CheckCircle2 size={14} className="text-emerald-600" />
+                    <span className="text-emerald-700 dark:text-emerald-300">
+                      Enabled ({String(config.mode || 'sandbox').toUpperCase()})
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-amber-700 dark:text-amber-300">Pre-Activation (Off)</span>
+                )}
+              </p>
+              <p className="text-[10px] text-muted-foreground mt-0.5">
+                {config?.encryptionConfigured ? 'AES-256-GCM Ready' : 'Encryption Key Missing'}
+              </p>
+            </div>
+
+            <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Hostel Receiving-Account Status</p>
               <p className="mt-1 font-bold flex items-center gap-1.5">
                 {mapping.configured ? (
                   <>
                     <CheckCircle2 size={14} className="text-emerald-600" />
-                    <span className="text-emerald-700 dark:text-emerald-300">Active & Ready</span>
+                    <span className="text-emerald-700 dark:text-emerald-300">Active &amp; Ready</span>
                   </>
                 ) : mapping.hostelAccountId && !mapping.isActive ? (
                   <>
@@ -608,37 +734,135 @@ export function YoupiGatewaySetupSection({
                   <span className="text-slate-600 dark:text-slate-400">Not Configured</span>
                 )}
               </p>
-            </div>
-
-            <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Merchant Key</p>
-              <p className="mt-1 font-mono font-semibold truncate">
-                {mapping.hasApiKey ? mapping.credentialKeyId || 'Encrypted (Saved)' : 'Not Set'}
+              <p className="text-[10px] font-mono text-muted-foreground mt-0.5 truncate">
+                {mapping.externalReceivingAccountId || 'No receiving account linked'}
               </p>
             </div>
 
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Webhook Secret</p>
-              <p className="mt-1 font-semibold flex items-center gap-1">
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Receiving UPI ID</p>
+              <p className="mt-1 font-mono font-semibold truncate text-foreground">
+                {mapping.payeeVpa || 'Not Set'}
+              </p>
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate">
+                {mapping.payeeName || 'Manual UPI is separate'}
+              </p>
+            </div>
+
+            <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Merchant Connection</p>
+              <p className="mt-1 font-mono font-semibold truncate">
+                {mapping.hasApiKey ? mapping.credentialKeyId || 'Connected (Saved)' : 'Not Connected'}
+              </p>
+              <p className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1 truncate">
                 {mapping.hasWebhookSecret ? (
                   <>
-                    <Lock size={12} className="text-emerald-600" />
-                    <span>Encrypted{mapping.hasPreviousWebhookSecret ? ' (+Rotation)' : ''}</span>
+                    <Lock size={10} className="text-emerald-600 shrink-0" />
+                    <span>Webhook Secret Encrypted{mapping.hasPreviousWebhookSecret ? ' (+Rot)' : ''}</span>
                   </>
                 ) : (
-                  <span className="text-muted-foreground">Not Set</span>
+                  <span>Webhook Secret Not Set</span>
                 )}
               </p>
             </div>
 
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
-              <p className="text-[10px] font-bold uppercase text-muted-foreground">Last Updated</p>
-              <p className="mt-1 font-semibold">
-                {mapping.updatedAt ? new Date(mapping.updatedAt).toLocaleDateString() : 'Never'}
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Last Verification</p>
+              <p className="mt-1 font-semibold flex items-center gap-1">
+                {verification ? (
+                  verification.verified ? (
+                    <span className="text-emerald-700 dark:text-emerald-300">Verified</span>
+                  ) : (
+                    <span className="text-rose-700 dark:text-rose-300">Incomplete</span>
+                  )
+                ) : (
+                  <span className="text-muted-foreground">Not Verified Yet</span>
+                )}
+              </p>
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate">
+                {verification?.checkedAt
+                  ? new Date(verification.checkedAt).toLocaleString()
+                  : mapping.updatedAt
+                  ? `Saved ${new Date(mapping.updatedAt).toLocaleDateString()}`
+                  : 'Run Verify below'}
               </p>
             </div>
           </div>
         )}
+
+        {/* Verification Results Panel */}
+        {verification && (
+          <div
+            data-testid="youpi-verification-result"
+            className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+              verification.verified
+                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-900/60 dark:text-emerald-200'
+                : 'bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-900/60 dark:text-amber-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold flex items-center gap-1.5">
+                {verification.verified ? (
+                  <CheckCircle2 size={14} className="text-emerald-600" />
+                ) : (
+                  <AlertCircle size={14} className="text-amber-600" />
+                )}
+                {verification.summary}
+              </span>
+              {verification.receivingAccount?.vpa && (
+                <span className="font-mono text-[11px] bg-white/80 dark:bg-black/20 px-2 py-0.5 rounded border border-current/15">
+                  YouPI VPA: {verification.receivingAccount.vpa}
+                </span>
+              )}
+            </div>
+            {verification.checks && (
+              <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">
+                {[
+                  ['Merchant Active', verification.checks.merchantActive],
+                  ['Receiving Account Active', verification.checks.receivingAccountActive],
+                  ['UPI VPA Match', verification.checks.vpaMatches],
+                  ['Webhook Configured', verification.checks.webhookConfigured],
+                ].map(([label, ok]) => (
+                  <span
+                    key={String(label)}
+                    className={`px-2 py-0.5 rounded-full border ${
+                      ok
+                        ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
+                        : 'bg-rose-100/80 border-rose-300 text-rose-900'
+                    }`}
+                  >
+                    {ok ? '✓' : '✗'} {label}
+                  </span>
+                ))}
+              </div>
+            )}
+            {verification.warnings && verification.warnings.length > 0 && (
+              <ul className="list-disc pl-4 text-[11px] space-y-0.5">
+                {verification.warnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* Clear Owner Onboarding & Security Instructions */}
+        <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-border text-xs space-y-1.5">
+          <p className="font-bold text-foreground flex items-center gap-1.5">
+            <Info size={14} className="text-teal-600" /> How YouPI-PG Setup Works (Separate from Manual Payment Proof UPI)
+          </p>
+          <ol className="list-decimal pl-4 text-[11px] text-muted-foreground space-y-1">
+            <li>
+              <strong>Merchant Provisioning (Platform Admin):</strong> New YouPI-PG merchants and receiving accounts require restricted platform-admin provisioning (<code>/api/admin/payments/youpi-provision</code>). Platform admin tokens are never exposed to owners or browsers.
+            </li>
+            <li>
+              <strong>Connect Your Hostel:</strong> Enter your assigned <code>External Merchant ID</code>, <code>Receiving Account ID</code>, your Receiving UPI ID (VPA), and encrypted credentials below, then click <strong>Save YouPI Hostel Mapping</strong>.
+            </li>
+            <li>
+              <strong>Verify Readiness:</strong> Click <strong>Verify Configuration</strong> to test YouPI-PG merchant status, receiving-account ownership, VPA match, and webhook readiness before going live.
+            </li>
+          </ol>
+        </div>
 
         {/* Mapping Form */}
         {!selectedHostelId ? (
@@ -791,18 +1015,34 @@ export function YoupiGatewaySetupSection({
                 <span>Allow new online YouPI rent payments for this hostel</span>
               </label>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={loadGatewayState}
-                  disabled={loading || saving}
-                  className="h-9 px-3 rounded-lg border border-border text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+                  disabled={loading || saving || verifying}
+                  className="h-9 px-3 rounded-lg border border-border text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <RefreshCw size={13} className={loading ? 'animate-spin' : ''} /> Refresh
                 </button>
                 <button
+                  type="button"
+                  onClick={() => void handleVerifyConfiguration(false)}
+                  disabled={!mapping?.hostelAccountId || !mapping?.hasApiKey || verifying || loading || saving}
+                  className="h-9 px-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  {verifying ? 'Verifying...' : 'Verify Configuration'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleVerifyConfiguration(true)}
+                  disabled={!mapping?.hostelAccountId || !mapping?.hasApiKey || !payeeVpa.trim() || verifying || loading || saving}
+                  className="h-9 px-3 rounded-lg border border-primary/40 bg-primary/10 text-primary text-xs font-semibold hover:bg-primary/20 disabled:opacity-50"
+                >
+                  Verify & Sync UPI
+                </button>
+                <button
                   type="submit"
-                  disabled={saving || loading}
+                  disabled={saving || loading || verifying}
                   className="h-9 px-4 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 disabled:opacity-50"
                 >
                   {saving ? 'Encrypting & Saving...' : 'Save YouPI Hostel Mapping'}

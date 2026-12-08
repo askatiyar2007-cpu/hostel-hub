@@ -168,12 +168,36 @@ export default function PaymentMethodsPage() {
             <span className="text-foreground font-medium">Payment Methods</span>
           </div>
           <h1 className="text-3xl font-bold tracking-tight text-gray-900 dark:text-white flex items-center gap-2">
-            <CreditCard className="text-primary h-8 w-8" /> Payment Methods
+            <CreditCard className="text-primary h-8 w-8" /> Payment Methods &amp; Online UPI Gateway
           </h1>
           <p className="text-sm text-muted-foreground">
-            Configure payment details students will see when making rent and deposit payments.
+            Manage manual transfer instructions and connect each hostel&apos;s Online UPI Gateway – YouPI-PG configuration.
           </p>
         </div>
+        <a
+          href="#youpi-gateway"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-sm transition shrink-0"
+        >
+          Online UPI Gateway – YouPI-PG ↓
+        </a>
+      </div>
+
+      {/* Clear separation banner between Manual Proof UPI & Online YouPI-PG */}
+      <div className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="text-xs space-y-1">
+          <p className="font-bold text-teal-900 dark:text-teal-200">
+            Online UPI Gateway – YouPI-PG Setup
+          </p>
+          <p className="text-teal-800 dark:text-teal-300">
+            Manual UPI IDs below only display instructions for offline <strong>Submit Payment Proof</strong> uploads. To enable student <strong>Pay Online with UPI</strong> checkout, configure your hostel&apos;s YouPI-PG merchant &amp; receiving UPI account in the <strong>Online UPI Gateway – YouPI-PG</strong> section below.
+          </p>
+        </div>
+        <a
+          href="#youpi-gateway"
+          className="text-xs font-bold text-teal-800 dark:text-teal-200 underline shrink-0"
+        >
+          Go to YouPI-PG Setup ↓
+        </a>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -460,12 +484,14 @@ export default function PaymentMethodsPage() {
       </div>
 
       {/* Stage 3.2: Per-Hostel YouPI-PG V2 Gateway Setup & Observer Capabilities */}
-      <YoupiGatewaySetupSection
-        hostels={hostels ?? []}
-        selectedHostelId={selectedHostelId}
-        onSelectHostelId={setSelectedHostelId}
-        paymentMethods={paymentMethods ?? []}
-      />
+      <div id="youpi-gateway" className="scroll-mt-20">
+        <YoupiGatewaySetupSection
+          hostels={hostels ?? []}
+          selectedHostelId={selectedHostelId}
+          onSelectHostelId={setSelectedHostelId}
+          paymentMethods={paymentMethods ?? []}
+        />
+      </div>
 
       {/* QR Code Lightbox Modal */}
       {viewingQrUrl && (

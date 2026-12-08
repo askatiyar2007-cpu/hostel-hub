@@ -31,7 +31,8 @@ import {
   Mail, 
   Calendar,
   ExternalLink,
-  Clock
+  Clock,
+  Smartphone
 } from 'lucide-react';
 import { toast } from 'sonner';
 import Link from 'next/link';
@@ -158,6 +159,11 @@ export default function OwnerSettingsPage() {
   // Real database metadata for business & KYC
   const [hostels, setHostels] = useState<Array<{ id: string; name: string; status: string }>>([]);
   const [paymentMethodsCount, setPaymentMethodsCount] = useState<number>(0);
+  const [youpiSummary, setYoupiSummary] = useState<{
+    loaded: boolean;
+    enabled: boolean;
+    hostelConfigured: boolean;
+  }>({ loaded: false, enabled: false, hostelConfigured: false });
 
   // Notification preferences
   const [notifyRoomRequests, setNotifyRoomRequests] = useState(true);
@@ -219,6 +225,34 @@ export default function OwnerSettingsPage() {
             dateStyle: 'medium',
             timeStyle: 'short'
           }));
+        }
+
+        // Non-blocking check for Online UPI Gateway - YouPI-PG status
+        const firstHostelId = hostelData?.[0]?.id;
+        const cfgUrl = firstHostelId
+          ? `/api/payments/youpi/config?hostelId=${encodeURIComponent(firstHostelId)}`
+          : '/api/payments/youpi/config';
+        const cfgHeaders: Record<string, string> = {};
+        if (sessionData?.session?.access_token) {
+          cfgHeaders.Authorization = `Bearer ${sessionData.session.access_token}`;
+        }
+        const cfgRes = await fetch(cfgUrl, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: cfgHeaders,
+        }).catch(() => null);
+        if (!isCancelled && cfgRes?.ok) {
+          const cfgJson = (await cfgRes.json().catch(() => null)) as {
+            enabled?: boolean;
+            hostelConfigured?: boolean | null;
+          } | null;
+          if (cfgJson) {
+            setYoupiSummary({
+              loaded: true,
+              enabled: Boolean(cfgJson.enabled),
+              hostelConfigured: Boolean(cfgJson.hostelConfigured),
+            });
+          }
         }
       } catch (err) {
         console.error('Error fetching business settings data:', err);
@@ -533,6 +567,26 @@ export default function OwnerSettingsPage() {
                 )
               }
               href="/owner/settings/payment-methods"
+            />
+
+            {/* Online UPI Gateway - YouPI-PG */}
+            <SettingsRow
+              icon={<Smartphone size={20} />}
+              iconBg="bg-teal-50 text-teal-700 border border-teal-200/80"
+              title="Online UPI Gateway – YouPI-PG"
+              description="Connect your hostel merchant, configure receiving UPI ID & verify online checkout readiness"
+              badge={
+                youpiSummary.loaded && youpiSummary.hostelConfigured ? (
+                  <span className="inline-flex items-center text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full">
+                    {youpiSummary.enabled ? 'Connected & Live' : 'Connected (Pre-Activation)'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
+                    Setup Needed
+                  </span>
+                )
+              }
+              href="/owner/settings/payment-methods#youpi-gateway"
             />
 
             {/* Billing & Invoices */}

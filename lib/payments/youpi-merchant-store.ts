@@ -19,6 +19,48 @@ export class MerchantMappingError extends Error {
   }
 }
 
+const UPI_VPA_RE = /^[a-z0-9._-]{2,256}@[a-z0-9.-]{2,64}$/i;
+
+export function validateOptionalUpiVpa(rawVpa: string | null | undefined): string | null {
+  if (rawVpa === null || rawVpa === undefined) return null;
+  const clean = String(rawVpa).trim();
+  if (!clean) return null;
+  if (!UPI_VPA_RE.test(clean) || clean.includes('..')) {
+    throw new MerchantMappingError(
+      'Invalid Receiving UPI ID format (expected handle@bank, e.g. hostel@okicici).',
+      400,
+      'INVALID_UPI_VPA'
+    );
+  }
+  return clean.toLowerCase();
+}
+
+export async function recordYoupiConfigAuditLog(
+  serviceClient: SupabaseClient,
+  entry: {
+    hostelId: string;
+    actorType?: string;
+    action: string;
+    previousStatus?: string | null;
+    nextStatus?: string | null;
+    details?: Record<string, unknown>;
+  }
+): Promise<void> {
+  try {
+    await serviceClient.from('payment_gateway_audit_logs').insert({
+      hostel_id: entry.hostelId,
+      provider: 'youpi',
+      actor_type: entry.actorType || 'OWNER',
+      action: entry.action,
+      previous_status: entry.previousStatus ?? null,
+      next_status: entry.nextStatus ?? null,
+      details: entry.details ?? {},
+    });
+  } catch {
+    // Non-fatal fallback for lightweight mocks or schema lag
+  }
+}
+
 export interface HostelYoupiRuntimeConfig {
   hostelAccountId: string;
   hostelId: string;
@@ -382,7 +424,7 @@ export async function upsertOwnerYoupiHostelMapping(
     );
   }
 
-  let validatedVpa = input.payeeVpa?.trim() || null;
+  let validatedVpa = validateOptionalUpiVpa(input.payeeVpa);
   if (input.paymentMethodId) {
     const { data: pm, error: pmErr } = await serviceClient
       .from('payment_methods')
@@ -406,7 +448,28 @@ export async function upsertOwnerYoupiHostelMapping(
         'INVALID_PAYMENT_METHOD_TYPE'
       );
     }
-    validatedVpa = validatedVpa || pm.upi_id || null;
+    validatedVpa = validatedVpa || validateOptionalUpiVpa(pm.upi_id) || null;
+  }
+
+  // Reject duplicate binding of the same receiving account across distinct hostels
+  const { data: existingRaBindings, error: raBindErr } = await serviceClient
+    .from('payment_gateway_hostel_accounts')
+    .select('id, hostel_id, owner_id, external_receiving_account_id')
+    .eq('provider', 'youpi')
+    .eq('external_receiving_account_id', cleanExternalRaId);
+
+  if (raBindErr) {
+    throw new MerchantMappingError('Failed to inspect existing receiving account mappings', 500, 'RA_LOOKUP_FAILED');
+  }
+  const conflictBinding = (Array.isArray(existingRaBindings) ? existingRaBindings : []).find(
+    (row: Record<string, unknown>) => String(row.hostel_id || '') !== input.hostelId
+  );
+  if (conflictBinding) {
+    throw new MerchantMappingError(
+      'Conflict: externalReceivingAccountId is already bound to another hostel.',
+      409,
+      'DUPLICATE_RECEIVING_ACCOUNT_CONFLICT'
+    );
   }
 
   // Enforce strict per-owner isolation on external_merchant_id
@@ -515,6 +578,21 @@ export async function upsertOwnerYoupiHostelMapping(
     }
     throw new MerchantMappingError(msg, 500, 'HOSTEL_MAPPING_UPSERT_FAILED');
   }
+
+  await recordYoupiConfigAuditLog(serviceClient, {
+    hostelId: input.hostelId,
+    actorType: 'OWNER',
+    action: nextActive ? 'OWNER_YOUPI_MAPPING_SAVED' : 'OWNER_YOUPI_MAPPING_DEACTIVATED',
+    nextStatus: nextActive ? 'ACTIVE' : 'DEACTIVATED',
+    details: {
+      externalMerchantId: cleanExternalMerchantId,
+      externalReceivingAccountId: cleanExternalRaId,
+      credentialEnvironment: envMode,
+      hasPayeeVpa: Boolean(validatedVpa),
+      hasRotatedApiKey: Boolean(apiKeyEncrypted),
+      hasRotatedWebhookSecret: Boolean(webhookSecretEncrypted),
+    },
+  });
 
   return getOwnerYoupiHostelMappingStatus(serviceClient, input.ownerUserId, input.hostelId);
 }

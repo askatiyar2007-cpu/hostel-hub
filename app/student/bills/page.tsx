@@ -17,8 +17,7 @@ import {
   FileText,
   X,
   Loader2,
-  Zap,
-  Smartphone
+  Zap
 } from 'lucide-react';
 import Link from 'next/link';
 import { toast } from 'sonner';
@@ -48,6 +47,10 @@ import {
   isPendingOrHeldGatewayPayment,
 } from '@/lib/payments/order-state';
 import { StudentYoupiCheckoutDialog } from '@/components/student/StudentYoupiCheckoutDialog';
+import {
+  StudentYoupiPayAction,
+  type StudentYoupiAvailabilityState,
+} from '@/components/student/StudentYoupiPayAction';
 import type { StudentYoupiOrderSummary } from '@/lib/payments/youpi-ui-handlers';
 
 function formatBillingMonth(monthYear?: string, dueDate?: string): string {
@@ -136,15 +139,110 @@ export default function StudentBillsPage() {
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
 
   // Stage 3.2: Online YouPI-PG UPI Checkout & Recovery State
-  const [youpiState, setYoupiState] = useState<{
-    gatewayEnabled: boolean;
-    hostelReady: boolean;
-    ordersByFeeId: Record<string, StudentYoupiOrderSummary>;
-  }>({
+  const [youpiState, setYoupiState] = useState<StudentYoupiAvailabilityState>({
+    loading: false,
+    loaded: false,
+    error: null,
     gatewayEnabled: false,
+    youpiConfigured: false,
     hostelReady: false,
+    schemaReady: true,
     ordersByFeeId: {},
   });
+  const loadYoupiAvailability = useCallback(async (
+    hostelId: string,
+    feesForReturn?: StudentFeeRecord[]
+  ) => {
+    setYoupiState((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      const headers: Record<string, string> = {};
+      if (session?.access_token) {
+        headers.Authorization = `Bearer ${session.access_token}`;
+      }
+
+      const youpiOrdersUrl = hostelId
+        ? `/api/payments/youpi/student-orders?hostelId=${encodeURIComponent(hostelId)}`
+        : '/api/payments/youpi/student-orders';
+      const youpiRes = await fetch(youpiOrdersUrl, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+
+      const youpiJson = (await youpiRes.json().catch(() => ({}))) as {
+        gatewayEnabled?: boolean;
+        youpiConfigured?: boolean;
+        hostelReady?: boolean;
+        schemaReady?: boolean;
+        orders?: StudentYoupiOrderSummary[];
+        error?: string;
+      };
+
+      if (!youpiRes.ok) {
+        setYoupiState((prev) => ({
+          ...prev,
+          loading: false,
+          loaded: true,
+          error: youpiJson.error || `HTTP ${youpiRes.status}`,
+          gatewayEnabled: false,
+          youpiConfigured: false,
+          hostelReady: false,
+        }));
+        return;
+      }
+
+      const mapByFee: Record<string, StudentYoupiOrderSummary> = {};
+      for (const ord of youpiJson.orders || []) {
+        if (ord.feeId && !mapByFee[ord.feeId]) {
+          mapByFee[ord.feeId] = ord;
+        }
+      }
+
+      setYoupiState({
+        loading: false,
+        loaded: true,
+        error: null,
+        gatewayEnabled: Boolean(youpiJson.gatewayEnabled),
+        youpiConfigured: Boolean(youpiJson.youpiConfigured),
+        hostelReady: Boolean(youpiJson.hostelReady),
+        schemaReady: youpiJson.schemaReady !== false,
+        ordersByFeeId: mapByFee,
+      });
+
+      if (typeof window !== 'undefined' && !handledYoupiReturnRef.current && feesForReturn) {
+        const params = new URLSearchParams(window.location.search);
+        const returnOrderId = params.get('youpiOrderId');
+        const returnFeeId =
+          params.get('youpiFeeId') ||
+          (returnOrderId
+            ? (youpiJson.orders || []).find(
+                (o) => o.paymentOrderId === returnOrderId || o.merchantOrderId === returnOrderId
+              )?.feeId || null
+            : null);
+        if (returnFeeId) {
+          const matchedFee = feesForReturn.find((f) => f.id === returnFeeId);
+          if (matchedFee) {
+            handledYoupiReturnRef.current = true;
+            setSelectedFeeForYoupi(matchedFee);
+            setIsYoupiDialogOpen(true);
+          }
+        }
+      }
+    } catch (err: unknown) {
+      setYoupiState((prev) => ({
+        ...prev,
+        loading: false,
+        loaded: true,
+        error: err instanceof Error ? err.message : 'Network error checking UPI gateway status',
+        gatewayEnabled: false,
+        youpiConfigured: false,
+        hostelReady: false,
+      }));
+    }
+  }, []);
   const [selectedFeeForYoupi, setSelectedFeeForYoupi] = useState<StudentFeeRecord | null>(null);
   const [isYoupiDialogOpen, setIsYoupiDialogOpen] = useState(false);
   const handledYoupiReturnRef = React.useRef(false);
@@ -399,61 +497,23 @@ export default function StudentBillsPage() {
         });
 
         // Non-blocking Stage 3.2 fetch: load YouPI availability & student's own gateway orders
-        try {
-          const youpiOrdersUrl = alloc.hostel_id
-            ? `/api/payments/youpi/student-orders?hostelId=${encodeURIComponent(alloc.hostel_id)}`
-            : '/api/payments/youpi/student-orders';
-          const youpiRes = await fetch(
-            youpiOrdersUrl,
-            { credentials: 'same-origin' }
-          );
-          if (youpiRes.ok) {
-            const youpiJson = (await youpiRes.json()) as {
-              gatewayEnabled?: boolean;
-              youpiConfigured?: boolean;
-              hostelReady?: boolean;
-              orders?: StudentYoupiOrderSummary[];
-            };
-            const mapByFee: Record<string, StudentYoupiOrderSummary> = {};
-            for (const ord of youpiJson.orders || []) {
-              if (ord.feeId && !mapByFee[ord.feeId]) {
-                mapByFee[ord.feeId] = ord;
-              }
-            }
-            setYoupiState({
-              gatewayEnabled: Boolean(youpiJson.gatewayEnabled && youpiJson.youpiConfigured),
-              hostelReady: Boolean(youpiJson.hostelReady),
-              ordersByFeeId: mapByFee,
-            });
-
-            if (typeof window !== 'undefined' && !handledYoupiReturnRef.current) {
-              const params = new URLSearchParams(window.location.search);
-              const returnOrderId = params.get('youpiOrderId');
-              const returnFeeId =
-                params.get('youpiFeeId') ||
-                (returnOrderId
-                  ? (youpiJson.orders || []).find(
-                      (o) => o.paymentOrderId === returnOrderId || o.merchantOrderId === returnOrderId
-                    )?.feeId || null
-                  : null);
-              if (returnFeeId) {
-                const matchedFee = formattedFees.find((f) => f.id === returnFeeId);
-                if (matchedFee) {
-                  handledYoupiReturnRef.current = true;
-                  setSelectedFeeForYoupi(matchedFee);
-                  setIsYoupiDialogOpen(true);
-                }
-              }
-            }
-          }
-        } catch {
-          // Graceful fallback: keep manual proof billing operational even if online gateway endpoint unavailable
-        }
+        const resolvedHostelId =
+          alloc.hostel_id || (alloc.rooms as { hostel_id?: string | null } | null)?.hostel_id || '';
+        await loadYoupiAvailability(resolvedHostelId, formattedFees);
       } else {
         setAllocation(null);
         setPaymentMethods([]);
         setFeesData({ fees: [], total_due: 0, total_paid: 0, total_overdue: 0, overdue_count: 0, pending_count: 0 });
-        setYoupiState({ gatewayEnabled: false, hostelReady: false, ordersByFeeId: {} });
+        setYoupiState({
+          loading: false,
+          loaded: true,
+          error: null,
+          gatewayEnabled: false,
+          youpiConfigured: false,
+          hostelReady: false,
+          schemaReady: true,
+          ordersByFeeId: {},
+        });
       }
 
     } catch (err: any) {
@@ -464,7 +524,7 @@ export default function StudentBillsPage() {
     } finally {
       setLoading(false);
     }
-  }, [profile?.id, user?.id, profile?.email, user?.email]);
+  }, [profile?.id, user?.id, profile?.email, user?.email, loadYoupiAvailability]);
 
   useEffect(() => {
     fetchData();
@@ -526,9 +586,18 @@ export default function StudentBillsPage() {
     }
   };
 
+  const retryYoupiAvailability = () => {
+    const resolvedHostelId =
+      allocation?.hostel_id ||
+      (allocation?.rooms as { hostel_id?: string | null } | null)?.hostel_id ||
+      '';
+    void loadYoupiAvailability(resolvedHostelId, feesData.fees);
+  };
+
   const openYoupiCheckout = (fee: StudentFeeRecord) => {
     const effectiveStatus = fee.payment_status || fee.status;
     const remainingBalance = Number((fee.balance_due ?? Math.max(0, Number(fee.amount || 0) - Number(fee.total_paid_for_fee || 0))).toFixed(2));
+    const existingOrder = youpiState.ordersByFeeId[fee.id];
     if (fee.is_deposit) {
       toast.error('Security deposits are paid separately and are not supported in online rent checkout.');
       return;
@@ -541,8 +610,15 @@ export default function StudentBillsPage() {
       toast.info('Manual payment proof is pending owner verification for this fee.');
       return;
     }
-    if (remainingBalance <= 0 && !youpiState.ordersByFeeId[fee.id]) {
+    if (remainingBalance <= 0 && !existingOrder) {
       toast.info('This fee has no remaining rent balance.');
+      return;
+    }
+    if (
+      !existingOrder &&
+      (!youpiState.gatewayEnabled || !youpiState.youpiConfigured || !youpiState.hostelReady)
+    ) {
+      toast.error('Online UPI payment is currently unavailable for this hostel. Please submit manual payment proof.');
       return;
     }
     setSelectedFeeForYoupi(fee);
@@ -904,16 +980,14 @@ export default function StudentBillsPage() {
                       if (summaryStatus && ['pending', 'overdue', 'partially_paid'].includes(summaryStatus) && summaryRemaining > 0) {
                         return (
                           <div className="flex flex-wrap items-center gap-2">
-                            {((youpiState.gatewayEnabled && youpiState.hostelReady && !summaryFee.is_deposit) ||
-                              Boolean(summaryYoupi && summaryYoupi.canRetry)) && (
-                              <Button
-                                onClick={() => openYoupiCheckout(summaryFee)}
-                                className="bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
-                              >
-                                <Smartphone size={14} />
-                                {summaryYoupi?.canRetry ? 'Retry Online UPI' : 'Pay Online with UPI'}
-                              </Button>
-                            )}
+                            <StudentYoupiPayAction
+                              fee={summaryFee}
+                              existingOrder={summaryYoupi}
+                              availability={youpiState}
+                              variant="summary"
+                              onOpenCheckout={() => openYoupiCheckout(summaryFee)}
+                              onRetryAvailability={retryYoupiAvailability}
+                            />
                             <Button
                               onClick={() => openPaymentModal(summaryFee)}
                               className="bg-teal-600 hover:bg-teal-700 text-white font-semibold text-xs flex items-center gap-1.5 h-8 shadow-sm"
@@ -1211,17 +1285,14 @@ export default function StudentBillsPage() {
                                     </span>
                                   ) : ['pending', 'overdue', 'partially_paid'].includes(effectiveStatus || '') && remainingDue > 0 ? (
                                     <>
-                                      {((youpiState.gatewayEnabled && youpiState.hostelReady && !fee.is_deposit) ||
-                                        Boolean(feeYoupi && feeYoupi.canRetry)) && (
-                                        <Button
-                                          size="sm"
-                                          onClick={() => openYoupiCheckout(fee)}
-                                          className="text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white h-7"
-                                        >
-                                          <Smartphone size={12} className="mr-1" />
-                                          {feeYoupi?.canRetry ? 'Retry UPI' : 'Pay Online'}
-                                        </Button>
-                                      )}
+                                      <StudentYoupiPayAction
+                                        fee={fee}
+                                        existingOrder={feeYoupi}
+                                        availability={youpiState}
+                                        variant="row"
+                                        onOpenCheckout={() => openYoupiCheckout(fee)}
+                                        onRetryAvailability={retryYoupiAvailability}
+                                      />
                                       <Button
                                         size="sm"
                                         variant="outline"
@@ -1586,7 +1657,7 @@ export default function StudentBillsPage() {
           selectedFeeForYoupi ? youpiState.ordersByFeeId[selectedFeeForYoupi.id] ?? null : null
         }
         hostelReady={youpiState.hostelReady}
-        gatewayEnabled={youpiState.gatewayEnabled}
+        gatewayEnabled={Boolean(youpiState.gatewayEnabled && youpiState.youpiConfigured)}
         onPaymentStateChanged={fetchData}
       />
     </div>

@@ -19,7 +19,9 @@ import {
 import {
   getOwnerYoupiHostelMappingStatus,
   MerchantMappingError,
+  recordYoupiConfigAuditLog,
   resolveHostelYoupiRuntimeConfig,
+  validateOptionalUpiVpa,
   type RedactedHostelYoupiMapping,
 } from './youpi-merchant-store';
 import { validateYoupiBaseUrl, YoupiPaymentGatewayAdapter } from './youpi-adapter';
@@ -1536,5 +1538,217 @@ export async function handleOwnerYoupiObserversPost(
     if (handled) return handled;
     console.error('[YouPI:observers:POST] Unexpected error:', err instanceof Error ? err.message : 'unknown');
     return NextResponse.json({ error: 'Internal server error processing observer action' }, { status: 500 });
+  }
+}
+
+/**
+ * POST /api/owner/payments/youpi-verify
+ * Verifies an owner's hostel YouPI-PG merchant & receiving-account configuration live
+ * using decrypted per-owner merchant credentials server-side (never exposes keys or admin token).
+ */
+export async function handleOwnerYoupiVerifyPost(
+  req: NextRequest,
+  deps: YoupiUiRouteDeps = {}
+): Promise<NextResponse> {
+  try {
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+    }
+
+    const hostelId = typeof body.hostelId === 'string' ? body.hostelId.trim() : '';
+    if (!UUID_RE.test(hostelId)) {
+      return NextResponse.json({ error: 'Valid hostelId UUID is required' }, { status: 400 });
+    }
+
+    const syncVpa = body.syncVpa === true;
+    const requestedVpa =
+      typeof body.payeeVpa === 'string' && body.payeeVpa.trim()
+        ? validateOptionalUpiVpa(body.payeeVpa)
+        : null;
+    const requestedPayeeName =
+      typeof body.payeeName === 'string' && body.payeeName.trim() ? body.payeeName.trim() : null;
+
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
+    if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
+
+    if (!ctx.runtime) {
+      return NextResponse.json(
+        {
+          verified: false,
+          hostelId,
+          checkedAt: new Date().toISOString(),
+          error: ctx.mappingMissingReason || 'YouPI merchant mapping is not configured for this hostel.',
+          checks: {
+            mappingPresent: false,
+            upstreamReachable: Boolean(ctx.baseUrl),
+            merchantActive: false,
+            receivingAccountActive: false,
+            vpaMatches: false,
+            webhookConfigured: false,
+          },
+        },
+        { status: 400 }
+      );
+    }
+
+    if (!ctx.baseUrl || !ctx.adapter) {
+      return NextResponse.json(
+        {
+          verified: false,
+          hostelId,
+          checkedAt: new Date().toISOString(),
+          error: 'YouPI-PG backend URL is not configured on StayKosh server.',
+          checks: {
+            mappingPresent: true,
+            upstreamReachable: false,
+            merchantActive: false,
+            receivingAccountActive: false,
+            vpaMatches: false,
+            webhookConfigured: Boolean(ctx.runtime.webhookSecret),
+          },
+        },
+        { status: 503 }
+      );
+    }
+
+    const runtime = ctx.runtime;
+    const targetVpa = requestedVpa || runtime.payeeVpa;
+    const targetPayeeName = requestedPayeeName || runtime.payeeName;
+
+    let syncError: string | null = null;
+    if (syncVpa && targetVpa) {
+      const syncRes = await ctx.adapter.updateReceivingAccountV2(runtime.externalReceivingAccountId, {
+        vpa: targetVpa,
+        ...(targetPayeeName ? { payeeName: targetPayeeName } : {}),
+      });
+      if (!syncRes.ok) {
+        syncError = syncRes.error || 'Failed to sync receiving UPI ID to YouPI-PG.';
+      }
+    }
+
+    const [meRes, raRes] = await Promise.all([
+      ctx.adapter.getMerchantMeV2(),
+      ctx.adapter.getReceivingAccountV2(runtime.externalReceivingAccountId),
+    ]);
+
+    const upstreamReachable = Boolean(meRes.ok || (raRes.httpStatus !== 503 && raRes.httpStatus !== 504));
+    const merchantObj =
+      meRes.ok && meRes.data && typeof meRes.data.merchant === 'object' && meRes.data.merchant
+        ? (meRes.data.merchant as Record<string, unknown>)
+        : null;
+    const raObj = raRes.ok ? raRes.receivingAccount ?? null : null;
+
+    const merchantIdMatch =
+      !merchantObj?.id || String(merchantObj.id) === runtime.externalMerchantId;
+    const merchantActive = Boolean(
+      meRes.ok &&
+        merchantIdMatch &&
+        String(merchantObj?.status || 'ACTIVE').toUpperCase() === 'ACTIVE'
+    );
+
+    const raMerchantMatch =
+      !raObj?.merchantId || String(raObj.merchantId) === runtime.externalMerchantId;
+    const receivingAccountActive = Boolean(
+      raRes.ok && raObj && raMerchantMatch && raObj.isActive !== false
+    );
+
+    const upstreamVpa = typeof raObj?.vpa === 'string' ? raObj.vpa.trim().toLowerCase() : null;
+    const vpaMatches = Boolean(
+      upstreamVpa && (!targetVpa || upstreamVpa === targetVpa.trim().toLowerCase())
+    );
+    const webhookConfigured = Boolean(
+      runtime.webhookSecret &&
+        (merchantObj ? merchantObj.hasWebhookSecret !== false : true)
+    );
+
+    const mappingStatus = await getOwnerYoupiHostelMappingStatus(serviceClient, authUser.id, hostelId);
+    const gatewayEnabled = (deps.isGatewayEnabled ?? isPaymentGatewayEnabled)();
+    const verified = Boolean(
+      upstreamReachable &&
+        merchantActive &&
+        receivingAccountActive &&
+        vpaMatches &&
+        webhookConfigured &&
+        mappingStatus.configured &&
+        !syncError
+    );
+
+    const warnings: string[] = [];
+    if (syncError) warnings.push(syncError);
+    if (!meRes.ok) warnings.push(meRes.error || 'Unable to verify merchant API credential.');
+    if (!raRes.ok) warnings.push(raRes.error || 'Receiving account not found or belongs to another merchant.');
+    if (meRes.ok && !merchantIdMatch) warnings.push('Merchant credential mismatch detected (fail-closed).');
+    if (raRes.ok && !raMerchantMatch) warnings.push('Receiving account merchant mismatch detected.');
+    if (raRes.ok && raObj && raObj.isActive === false) warnings.push('Receiving account is inactive in YouPI-PG.');
+    if (raRes.ok && targetVpa && upstreamVpa && upstreamVpa !== targetVpa.toLowerCase()) {
+      warnings.push(`Configured UPI ID (${targetVpa}) differs from YouPI receiving account (${upstreamVpa}).`);
+    }
+    if (!gatewayEnabled) {
+      warnings.push('Platform PAYMENT_GATEWAY_ENABLED is currently false (safe pre-activation mode).');
+    }
+
+    const checkedAt = new Date().toISOString();
+    await recordYoupiConfigAuditLog(serviceClient, {
+      hostelId,
+      actorType: 'OWNER',
+      action: 'OWNER_YOUPI_CONFIG_VERIFIED',
+      nextStatus: verified ? 'VERIFIED' : 'INCOMPLETE',
+      details: {
+        verified,
+        externalMerchantId: runtime.externalMerchantId,
+        externalReceivingAccountId: runtime.externalReceivingAccountId,
+        merchantActive,
+        receivingAccountActive,
+        vpaMatches,
+        checkedAt,
+      },
+    });
+
+    return NextResponse.json({
+      verified,
+      checkedAt,
+      hostelId,
+      hostelReady: mappingStatus.configured,
+      gatewayEnabled,
+      checks: {
+        mappingPresent: true,
+        upstreamReachable,
+        merchantActive,
+        receivingAccountActive,
+        vpaMatches,
+        webhookConfigured,
+      },
+      receivingAccount: raObj
+        ? {
+            id: String(raObj.id || runtime.externalReceivingAccountId),
+            vpa: upstreamVpa,
+            payeeName: typeof raObj.payeeName === 'string' ? raObj.payeeName : runtime.payeeName,
+            isActive: raObj.isActive !== false,
+            paymentMode: typeof raObj.paymentMode === 'string' ? raObj.paymentMode : 'DIRECT_UPI',
+            providerEnvironment:
+              typeof raObj.providerEnvironment === 'string' ? raObj.providerEnvironment : 'SANDBOX',
+          }
+        : null,
+      warnings,
+      summary: verified
+        ? gatewayEnabled
+          ? 'Hostel YouPI-PG configuration verified and ready for student online UPI checkout.'
+          : 'Hostel YouPI-PG configuration verified & ready (awaiting platform PAYMENT_GATEWAY_ENABLED activation).'
+        : warnings[0] || 'YouPI-PG configuration verification incomplete.',
+    });
+  } catch (err: unknown) {
+    const handled = handleUiRouteError(err);
+    if (handled) return handled;
+    console.error('[YouPI:verify:POST] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    return NextResponse.json({ error: 'Internal server error verifying YouPI configuration' }, { status: 500 });
   }
 }
