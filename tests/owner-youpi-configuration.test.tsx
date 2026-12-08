@@ -1,10 +1,11 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { NextRequest } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Toaster } from '@/components/ui/sonner';
 import { YoupiGatewaySetupSection } from '@/components/owner/YoupiGatewaySetupSection';
 import {
   handleOwnerYoupiMappingGet,
@@ -327,6 +328,22 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
   const prevEnv = { ...process.env };
 
   beforeEach(() => {
+    if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        configurable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      });
+    }
     process.env.PAYMENT_CREDENTIALS_ENCRYPTION_KEY = TEST_ENC_KEY;
     process.env.PAYMENT_GATEWAY_ENABLED = 'false';
     process.env.YOUPI_PG_BASE_URL = 'https://youpi-pg-api-fh0c.onrender.com';
@@ -335,6 +352,7 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
   });
 
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
     process.env = { ...prevEnv };
   });
@@ -369,17 +387,13 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
               hostelId: HOSTEL_A1,
               hostelName: 'Sunrise Boys Hostel',
               configured: true,
-              hostelAccountId: 'ha-row-1',
-              externalMerchantId: 'merch_sunrise_01',
-              externalReceivingAccountId: 'ra_sunrise_01',
+              merchantConnected: true,
+              receivingAccountConnected: true,
+              paymentNotificationsConnected: true,
               paymentMethodId: null,
               payeeVpa: 'sunrisehostel@okaxis',
               payeeName: 'Sunrise Boys Hostel',
-              credentialKeyId: 'sunrise01',
               credentialEnvironment: 'LIVE',
-              hasApiKey: true,
-              hasWebhookSecret: true,
-              hasPreviousWebhookSecret: false,
               isActive: true,
               updatedAt: '2026-12-08T09:00:00.000Z',
             },
@@ -393,9 +407,10 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
           JSON.stringify({
             upstreamReachable: true,
             receivingAccount: {
+              vpa: 'sunrisehostel@okaxis',
+              payeeName: 'Sunrise Boys Hostel',
+              isActive: true,
               paymentMode: 'DIRECT_UPI',
-              providerEnvironment: 'LIVE',
-              hasProviderCredentials: false,
             },
             gmail: null,
             android: { devices: [] },
@@ -421,7 +436,6 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
               webhookConfigured: true,
             },
             receivingAccount: {
-              id: 'ra_sunrise_01',
               vpa: 'sunrisehostel@okaxis',
               payeeName: 'Sunrise Boys Hostel',
               isActive: true,
@@ -450,8 +464,11 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     expect(await screen.findByText(/Gateway Setup Status/i)).toBeInTheDocument();
     expect(screen.getByText(/Hostel Receiving-Account Status/i)).toBeInTheDocument();
     expect(screen.getByText('Receiving UPI ID')).toBeInTheDocument();
-    expect(screen.getByText(/Merchant Connection/i)).toBeInTheDocument();
+    expect(screen.getByText('Merchant Connection')).toBeInTheDocument();
     expect(screen.getByText(/Last Verification/i)).toBeInTheDocument();
+    expect(screen.getByText(/Receiving account connected/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Payment notifications connected/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('sunrisehostel@okaxis')).toBeInTheDocument();
     expect(screen.getByText(/How YouPI-PG Setup Works/i)).toBeInTheDocument();
     expect(screen.getByText(/Manual Payment Proof UPI/i)).toBeInTheDocument();
 
@@ -473,8 +490,17 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     expect(screen.getByText(/Hostel YouPI-PG configuration verified & ready/i)).toBeInTheDocument();
     expect(screen.getByText(/YouPI VPA: sunrisehostel@okaxis/i)).toBeInTheDocument();
     expect(screen.getByText(/Merchant Active/i)).toBeInTheDocument();
+    expect(screen.getByText(/Merchant verification successful/i)).toBeInTheDocument();
     expect(container.textContent).not.toContain(TEST_YOUPI_ADMIN_TOKEN);
     expect(container.textContent).not.toContain(TEST_PLATFORM_SECRET);
+    expect(container.textContent).not.toContain('merch_sunrise_01');
+    expect(container.textContent).not.toContain('ra_sunrise_01');
+    expect(container.textContent).not.toContain('External Merchant ID');
+    expect(container.textContent).not.toContain('Receiving Account ID');
+    expect(container.textContent).not.toContain('YouPI API Key');
+    expect(container.textContent).not.toContain('Webhook Signing Secret');
+    expect(container.textContent).not.toContain('/api/admin/payments/youpi-provision');
+    expect(container.textContent).not.toContain('CASHFREE_PG');
   });
 
   it('2 & 3. Enforces owner hostel isolation (403 cross-owner) and saves AES-256-GCM encrypted mapping without exposing secrets', async () => {
@@ -550,8 +576,32 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     const getJson = await getRes.json();
     expect(getRes.status).toBe(200);
     expect(getJson.mapping.hostelId).toBe(HOSTEL_A1);
-    expect(getJson.mapping.hasApiKey).toBe(true);
+    expect(getJson.mapping.merchantConnected).toBe(true);
+    expect(getJson.mapping.receivingAccountConnected).toBe(true);
+    expect(getJson.mapping.paymentNotificationsConnected).toBe(true);
+    expect(getJson.mapping.payeeVpa).toBe('sunrisehostel@okaxis');
+    expect(getJson.mapping).not.toHaveProperty('externalMerchantId');
+    expect(getJson.mapping).not.toHaveProperty('externalReceivingAccountId');
+    expect(getJson.mapping).not.toHaveProperty('credentialKeyId');
+    expect(JSON.stringify(getJson)).not.toContain('merch_sunrise_01');
+    expect(JSON.stringify(getJson)).not.toContain('ra_sunrise_01');
     expect(JSON.stringify(getJson)).not.toContain('yp_live_ownerA01.secretvalue1234567890abcdef');
+
+    // HTTP POST /api/owner/payments/youpi-mapping blocks ordinary owners from managing merchant IDs, RA IDs, or keys
+    const { POST: mappingRoutePost } = await import('@/app/api/owner/payments/youpi-mapping/route');
+    const restrictedOwnerPost = await mappingRoutePost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-mapping', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A1,
+          externalMerchantId: 'merch_sunrise_01',
+          externalReceivingAccountId: 'ra_sunrise_01',
+          apiKey: 'yp_live_ownerA01.secretvalue1234567890abcdef',
+        }),
+      })
+    );
+    expect(restrictedOwnerPost.status).toBe(403);
 
     const crossGetRes = await handleOwnerYoupiMappingGet(
       new NextRequest(
@@ -1143,5 +1193,472 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
       expect(clientSource).not.toContain('PAYMENT_GATEWAY_CREDENTIALS_KEY');
       expect(clientSource).not.toContain('student_electricity_charges');
     }
+
+    // YoupiGatewaySetupSection uses active sonner toast (mounted in app/layout.tsx), not unmounted react-hot-toast
+    expect(setupSection).toContain("from 'sonner'");
+    expect(setupSection).not.toContain("from 'react-hot-toast'");
+  });
+
+  it('10. Verify Configuration UI renders active sonner toast, loading indicator, prevents duplicate clicks, refreshes saved state, and persists across reload', async () => {
+    let verifyCompleted = false;
+    let resolveVerify!: (res: Response) => void;
+    let mappingGetCount = 0;
+    let verifyPostCount = 0;
+
+    const baseMapping = {
+      hostelId: HOSTEL_A1,
+      hostelName: 'Blue Sky',
+      configured: true,
+      merchantConnected: true,
+      receivingAccountConnected: true,
+      paymentNotificationsConnected: true,
+      paymentMethodId: null,
+      payeeVpa: 'bluesky@ybl',
+      payeeName: 'Blue Sky',
+      credentialEnvironment: 'LIVE' as const,
+      isActive: true,
+      updatedAt: '2026-12-08T14:20:24.000Z',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/payments/youpi/config') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            enabled: false,
+            provider: 'youpi',
+            mode: 'disabled',
+            youpiConfigured: true,
+            encryptionConfigured: true,
+            statementImportConfigured: true,
+            hostelConfigured: true,
+            schemaReady: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/api/owner/payments/youpi-mapping') && method === 'GET') {
+        mappingGetCount += 1;
+        return new Response(
+          JSON.stringify({
+            mapping: {
+              ...baseMapping,
+              lastVerification: verifyCompleted
+                ? {
+                    verified: true,
+                    checkedAt: '2026-12-08T14:28:06.000Z',
+                    status: 'VERIFIED',
+                    summary: 'Hostel YouPI-PG configuration verified & ready (awaiting platform PAYMENT_GATEWAY_ENABLED activation).',
+                    checks: {
+                      mappingPresent: true,
+                      upstreamReachable: true,
+                      merchantActive: true,
+                      receivingAccountActive: true,
+                      vpaMatches: true,
+                      webhookConfigured: true,
+                    },
+                  }
+                : null,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/api/owner/payments/youpi-observers') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            upstreamReachable: true,
+            receivingAccount: { paymentMode: 'DIRECT_UPI', providerEnvironment: 'LIVE' },
+            gmail: null,
+            android: { devices: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/api/owner/payments/youpi-verify') && method === 'POST') {
+        verifyPostCount += 1;
+        return new Promise<Response>((resolve) => {
+          resolveVerify = resolve;
+        });
+      }
+
+      return new Response(JSON.stringify({ error: 'Unexpected call' }), { status: 404 });
+    });
+
+    render(
+      <>
+        <Toaster position="top-right" />
+        <YoupiGatewaySetupSection
+          hostels={[{ id: HOSTEL_A1, name: 'Blue Sky' }]}
+          selectedHostelId={HOSTEL_A1}
+          paymentMethods={[]}
+        />
+      </>
+    );
+
+    const verifyBtn = await screen.findByRole('button', { name: /^Verify Configuration$/i });
+    expect(verifyBtn).toBeEnabled();
+    expect(mappingGetCount).toBe(1);
+
+    // Trigger duplicate rapid clicks before state settles
+    fireEvent.click(verifyBtn);
+    fireEvent.click(verifyBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-verification-loading')).toBeInTheDocument();
+    });
+    expect(verifyPostCount).toBe(1);
+    expect(screen.getByRole('button', { name: /Verifying\.\.\./i })).toBeDisabled();
+
+    verifyCompleted = true;
+    resolveVerify(
+      new Response(
+        JSON.stringify({
+          verified: true,
+          checkedAt: '2026-12-08T14:28:06.000Z',
+          hostelId: HOSTEL_A1,
+          hostelReady: true,
+          gatewayEnabled: false,
+          checks: {
+            mappingPresent: true,
+            upstreamReachable: true,
+            merchantActive: true,
+            receivingAccountActive: true,
+            vpaMatches: true,
+            webhookConfigured: true,
+          },
+          receivingAccount: {
+            vpa: 'bluesky@ybl',
+            payeeName: 'Blue Sky',
+            isActive: true,
+            paymentMode: 'DIRECT_UPI',
+            providerEnvironment: 'LIVE',
+          },
+          warnings: ['Platform PAYMENT_GATEWAY_ENABLED is currently false (safe pre-activation mode).'],
+          summary: 'Hostel YouPI-PG configuration verified & ready (awaiting platform PAYMENT_GATEWAY_ENABLED activation).',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const resultPanel = await screen.findByTestId('youpi-verification-result');
+    expect(resultPanel).toHaveTextContent(/Hostel YouPI-PG configuration verified & ready/i);
+    expect(resultPanel).toHaveTextContent(/YouPI VPA: bluesky@ybl/i);
+    expect(resultPanel.textContent).not.toContain('merch_blue_sky_01');
+    expect(resultPanel.textContent).not.toContain('ra_blue_sky_01');
+
+    // Active app Sonner <Toaster /> receives and renders real visible toast feedback in the DOM
+    await waitFor(() => {
+      const toastEl = document.querySelector('[data-sonner-toast]');
+      expect(toastEl?.textContent || '').toMatch(/Hostel YouPI-PG configuration verified & ready/i);
+    });
+
+    // Refreshes saved state cleanly after success
+    await waitFor(() => {
+      expect(mappingGetCount).toBe(2);
+    });
+    expect(screen.getByText(/^Verified$/i)).toBeInTheDocument();
+
+    // Re-mounting (page reload) preserves saved verification status from youpi-mapping
+    cleanup();
+    render(
+      <YoupiGatewaySetupSection
+        hostels={[{ id: HOSTEL_A1, name: 'Blue Sky' }]}
+        selectedHostelId={HOSTEL_A1}
+        paymentMethods={[]}
+      />
+    );
+    expect(await screen.findByText(/^Verified$/i)).toBeInTheDocument();
+    expect(await screen.findByTestId('youpi-verification-result')).toHaveTextContent(
+      /Hostel YouPI-PG configuration verified & ready/i
+    );
+  });
+
+  it('11. Verify Configuration UI handles HTTP 400/503 errors with checks, timeouts, and network failures cleanly', async () => {
+    let scenario: 'error_with_checks' | 'timeout' | 'network' = 'error_with_checks';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/payments/youpi/config')) {
+        return new Response(
+          JSON.stringify({ enabled: false, provider: 'youpi', mode: 'disabled', youpiConfigured: true, encryptionConfigured: true, schemaReady: true }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/owner/payments/youpi-mapping')) {
+        return new Response(
+          JSON.stringify({
+            mapping: {
+              hostelId: HOSTEL_A1,
+              configured: true,
+              merchantConnected: true,
+              receivingAccountConnected: true,
+              paymentNotificationsConnected: true,
+              payeeVpa: 'hostel@ybl',
+              payeeName: 'Hostel',
+              credentialEnvironment: 'LIVE',
+              isActive: true,
+              updatedAt: '2026-12-08T10:00:00Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/owner/payments/youpi-observers')) {
+        return new Response(JSON.stringify({ upstreamReachable: true, receivingAccount: null, gmail: null, android: { devices: [] } }), { status: 200 });
+      }
+      if (url.includes('/api/owner/payments/youpi-verify') && method === 'POST') {
+        if (scenario === 'error_with_checks') {
+          return new Response(
+            JSON.stringify({
+              verified: false,
+              checkedAt: '2026-12-08T15:00:00.000Z',
+              error: 'YouPI-PG merchant webhookUrl is missing; webhooks cannot deliver to StayKosh.',
+              checks: {
+                mappingPresent: true,
+                upstreamReachable: true,
+                merchantActive: true,
+                receivingAccountActive: true,
+                vpaMatches: true,
+                webhookConfigured: false,
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (scenario === 'timeout') {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        }
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected' }), { status: 404 });
+    });
+
+    render(
+      <YoupiGatewaySetupSection
+        hostels={[{ id: HOSTEL_A1, name: 'Blue Sky' }]}
+        selectedHostelId={HOSTEL_A1}
+        paymentMethods={[]}
+      />
+    );
+
+    const verifyBtn = await screen.findByRole('button', { name: /^Verify Configuration$/i });
+
+    // A: HTTP 400 payload with checks & error (no summary field) displays error visibly
+    fireEvent.click(verifyBtn);
+    expect(await screen.findByTestId('youpi-verification-result')).toHaveTextContent(
+      /webhookUrl is missing/i
+    );
+    expect(screen.getByText(/Incomplete/i)).toBeInTheDocument();
+
+    // B: Timeout error displays clear timeout feedback and re-enables button
+    scenario = 'timeout';
+    fireEvent.click(verifyBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-verification-result')).toHaveTextContent(/timed out/i);
+    });
+    expect(verifyBtn).toBeEnabled();
+
+    // C: Network failure displays clear network message and allows retry
+    scenario = 'network';
+    fireEvent.click(verifyBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-verification-result')).toHaveTextContent(/Network error/i);
+    });
+    expect(verifyBtn).toBeEnabled();
+  });
+
+  it('12. Backend verify checks merchant status, receiving-account ownership, VPA match, webhookUrl readiness, persists audit status safely without raw ID leaks', async () => {
+    const db = createInitialDb();
+    db.payment_gateway_merchants.push({
+      id: 'm-row-sec',
+      owner_id: OWNER_A,
+      provider: 'youpi',
+      external_merchant_id: 'merch_blue_sec',
+      api_key_encrypted: encryptMerchantSecret('yp_live_sec01.secretvalue1234567890abcdef'),
+      api_key_id: 'sec01',
+      webhook_secret_encrypted: encryptMerchantSecret('whsec_sec_secret_999_1234567890'),
+      credential_environment: 'LIVE',
+      is_active: true,
+    });
+    db.payment_gateway_hostel_accounts.push({
+      id: 'ha-row-sec',
+      merchant_id: 'm-row-sec',
+      gateway_merchant_id: 'm-row-sec',
+      hostel_id: HOSTEL_A1,
+      owner_id: OWNER_A,
+      provider: 'youpi',
+      external_merchant_id: 'merch_blue_sec',
+      external_receiving_account_id: 'ra_blue_sec',
+      payee_vpa: '9257266461@ybl',
+      payee_name: 'Blue Sky',
+      is_active: true,
+    });
+    const client = createMockSupabaseClient(db);
+
+    let mode: 'healthy' | 'bad_webhook_url' | 'wrong_owner_ra' | 'timeout' = 'bad_webhook_url';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (mode === 'timeout') {
+        throw new DOMException('timeout', 'TimeoutError');
+      }
+      if (url.endsWith('/api/v2/merchant/me')) {
+        return new Response(
+          JSON.stringify({
+            merchant: {
+              id: 'merch_blue_sec',
+              name: 'Blue Sky',
+              status: 'ACTIVE',
+              hasWebhookSecret: true,
+              webhookUrl:
+                mode === 'bad_webhook_url'
+                  ? ''
+                  : 'https://staykosh-phi.vercel.app/api/payments/youpi/webhook',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/v2/merchant/receiving-accounts/ra_blue_sec')) {
+        return new Response(
+          JSON.stringify({
+            receivingAccount: {
+              id: 'ra_blue_sec',
+              merchantId: mode === 'wrong_owner_ra' ? 'merch_other_owner' : 'merch_blue_sec',
+              vpa: '9257266461@ybl',
+              payeeName: 'Blue Sky',
+              isActive: true,
+              paymentMode: 'DIRECT_UPI',
+              providerEnvironment: 'LIVE',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    });
+
+    // Missing webhookUrl fails webhookConfigured check honestly
+    const badWhRes = await handleOwnerYoupiVerifyPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostelId: HOSTEL_A1 }),
+      }),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+        getBaseUrl: () => 'https://youpi-pg-api-fh0c.onrender.com',
+        isGatewayEnabled: () => false,
+      }
+    );
+    expect(badWhRes.status).toBe(200);
+    const badWhJson = await badWhRes.json();
+    expect(badWhJson.verified).toBe(false);
+    expect(badWhJson.checks.webhookConfigured).toBe(false);
+    expect(badWhJson.error).toMatch(/webhookUrl/i);
+
+    // Cross-merchant receiving account fails receivingAccountActive
+    mode = 'wrong_owner_ra';
+    const badRaRes = await handleOwnerYoupiVerifyPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostelId: HOSTEL_A1 }),
+      }),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+        getBaseUrl: () => 'https://youpi-pg-api-fh0c.onrender.com',
+        isGatewayEnabled: () => false,
+      }
+    );
+    const badRaJson = await badRaRes.json();
+    expect(badRaJson.verified).toBe(false);
+    expect(badRaJson.checks.receivingAccountActive).toBe(false);
+
+    // Upstream timeout returns structured HTTP 504 JSON & marks BOTH merchantActive & webhookConfigured false
+    mode = 'timeout';
+    const timeoutRes = await handleOwnerYoupiVerifyPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostelId: HOSTEL_A1 }),
+      }),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+        getBaseUrl: () => 'https://youpi-pg-api-fh0c.onrender.com',
+        isGatewayEnabled: () => false,
+      }
+    );
+    expect(timeoutRes.status).toBe(504);
+    const timeoutJson = await timeoutRes.json();
+    expect(timeoutJson.verified).toBe(false);
+    expect(timeoutJson.checks.upstreamReachable).toBe(false);
+    expect(timeoutJson.checks.merchantActive).toBe(false);
+    expect(timeoutJson.checks.webhookConfigured).toBe(false);
+
+    // Healthy verification passes cleanly without exposing secrets or unnecessary receivingAccount/merchant IDs
+    mode = 'healthy';
+    const okRes = await handleOwnerYoupiVerifyPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostelId: HOSTEL_A1 }),
+      }),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+        getBaseUrl: () => 'https://youpi-pg-api-fh0c.onrender.com',
+        isGatewayEnabled: () => false,
+      }
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = await okRes.json();
+    expect(okJson.verified).toBe(true);
+    expect(okJson.checks).toEqual({
+      mappingPresent: true,
+      upstreamReachable: true,
+      merchantActive: true,
+      receivingAccountActive: true,
+      vpaMatches: true,
+      webhookConfigured: true,
+    });
+    expect(okJson.receivingAccount).not.toHaveProperty('id');
+    expect(JSON.stringify(okJson)).not.toContain('merch_blue_sec');
+    expect(JSON.stringify(okJson)).not.toContain('ra_blue_sec');
+    expect(JSON.stringify(okJson)).not.toContain('yp_live_sec01');
+    expect(JSON.stringify(okJson)).not.toContain('whsec_sec_secret');
+
+    // Subsequent GET /api/owner/payments/youpi-mapping hydrates persisted redacted lastVerification without IDs in details
+    const mapGetRes = await handleOwnerYoupiMappingGet(
+      new NextRequest(`https://staykosh-phi.vercel.app/api/owner/payments/youpi-mapping?hostelId=${HOSTEL_A1}`),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+      }
+    );
+    expect(mapGetRes.status).toBe(200);
+    const mapGetJson = await mapGetRes.json();
+    expect(mapGetJson.mapping.lastVerification).toMatchObject({
+      verified: true,
+      status: 'VERIFIED',
+      checks: {
+        merchantActive: true,
+        receivingAccountActive: true,
+        vpaMatches: true,
+        webhookConfigured: true,
+      },
+    });
+    expect(JSON.stringify(mapGetJson.mapping.lastVerification)).not.toContain('merch_blue_sec');
+    expect(JSON.stringify(mapGetJson.mapping.lastVerification)).not.toContain('ra_blue_sec');
   });
 });

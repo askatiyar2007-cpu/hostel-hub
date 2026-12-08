@@ -77,6 +77,21 @@ export interface HostelYoupiRuntimeConfig {
   previousWebhookSecrets: string[];
 }
 
+export interface RedactedYoupiVerificationSummary {
+  verified: boolean;
+  checkedAt: string | null;
+  status: string | null;
+  summary?: string | null;
+  checks?: {
+    mappingPresent?: boolean;
+    upstreamReachable?: boolean;
+    merchantActive?: boolean;
+    receivingAccountActive?: boolean;
+    vpaMatches?: boolean;
+    webhookConfigured?: boolean;
+  };
+}
+
 export interface RedactedHostelYoupiMapping {
   hostelId: string;
   hostelName?: string | null;
@@ -94,6 +109,50 @@ export interface RedactedHostelYoupiMapping {
   hasPreviousWebhookSecret: boolean;
   isActive: boolean;
   updatedAt: string | null;
+  lastVerification?: RedactedYoupiVerificationSummary | null;
+}
+
+/**
+ * Redacted status view safe for ordinary hostel owner browsers.
+ * Excludes internal externalMerchantId, externalReceivingAccountId,
+ * credentialKeyId, API keys, webhook secrets, and provisioning IDs.
+ */
+export interface OwnerSafeHostelYoupiStatus {
+  hostelId: string;
+  hostelName?: string | null;
+  configured: boolean;
+  merchantConnected: boolean;
+  receivingAccountConnected: boolean;
+  paymentNotificationsConnected: boolean;
+  paymentMethodId: string | null;
+  payeeVpa: string | null;
+  payeeName: string | null;
+  credentialEnvironment: 'LIVE' | 'TEST' | 'SANDBOX' | null;
+  isActive: boolean;
+  updatedAt: string | null;
+  lastVerification?: RedactedYoupiVerificationSummary | null;
+}
+
+export function sanitizeMappingForOwnerUi(
+  mapping: RedactedHostelYoupiMapping
+): OwnerSafeHostelYoupiStatus {
+  return {
+    hostelId: mapping.hostelId,
+    hostelName: mapping.hostelName ?? null,
+    configured: Boolean(mapping.configured),
+    merchantConnected: Boolean(mapping.hasApiKey),
+    receivingAccountConnected: Boolean(
+      mapping.hostelAccountId && mapping.externalReceivingAccountId
+    ),
+    paymentNotificationsConnected: Boolean(mapping.hasWebhookSecret),
+    paymentMethodId: mapping.paymentMethodId ?? null,
+    payeeVpa: mapping.payeeVpa ?? null,
+    payeeName: mapping.payeeName ?? null,
+    credentialEnvironment: mapping.credentialEnvironment ?? null,
+    isActive: Boolean(mapping.isActive),
+    updatedAt: mapping.updatedAt ?? null,
+    lastVerification: mapping.lastVerification ?? null,
+  };
 }
 
 export interface UpsertOwnerYoupiMappingInput {
@@ -370,6 +429,69 @@ export async function getOwnerYoupiHostelMappingStatus(
   const hasApiKey = Boolean(merchant?.api_key_encrypted);
   const hasWebhookSecret = Boolean(merchant?.webhook_secret_encrypted);
 
+  // Best-effort read of the latest redacted owner verification result (never exposing raw IDs or secrets)
+  let lastVerification: RedactedYoupiVerificationSummary | null = null;
+  try {
+    const { data: latestAudit } = await serviceClient
+      .from('payment_gateway_audit_logs')
+      .select('next_status, details, created_at')
+      .eq('hostel_id', hostelId)
+      .eq('provider', 'youpi')
+      .eq('action', 'OWNER_YOUPI_CONFIG_VERIFIED')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (latestAudit && typeof latestAudit === 'object') {
+      const auditRow = latestAudit as {
+        next_status?: string | null;
+        details?: Record<string, unknown> | null;
+        created_at?: string | null;
+      };
+      const details =
+        auditRow.details && typeof auditRow.details === 'object' ? auditRow.details : {};
+      const verifiedFlag =
+        typeof details.verified === 'boolean'
+          ? details.verified
+          : auditRow.next_status === 'VERIFIED';
+      const checkedAt =
+        typeof details.checkedAt === 'string' && details.checkedAt.trim()
+          ? details.checkedAt
+          : typeof auditRow.created_at === 'string'
+            ? auditRow.created_at
+            : null;
+      const summaryText =
+        typeof details.summary === 'string' && details.summary.trim()
+          ? details.summary.trim()
+          : verifiedFlag
+            ? 'Previously verified against YouPI-PG.'
+            : 'Previous configuration verification incomplete.';
+
+      lastVerification = {
+        verified: verifiedFlag,
+        checkedAt,
+        status: auditRow.next_status ?? (verifiedFlag ? 'VERIFIED' : 'INCOMPLETE'),
+        summary: summaryText,
+        checks: {
+          mappingPresent: true,
+          upstreamReachable:
+            typeof details.upstreamReachable === 'boolean'
+              ? details.upstreamReachable
+              : verifiedFlag,
+          merchantActive: Boolean(details.merchantActive),
+          receivingAccountActive: Boolean(details.receivingAccountActive),
+          vpaMatches: Boolean(details.vpaMatches),
+          webhookConfigured:
+            typeof details.webhookConfigured === 'boolean'
+              ? details.webhookConfigured
+              : verifiedFlag && hasWebhookSecret,
+        },
+      };
+    }
+  } catch {
+    // Non-fatal fallback for lightweight mocks without audit log querying
+  }
+
   return {
     hostelId: hostel.id,
     hostelName: hostel.name ?? null,
@@ -387,6 +509,7 @@ export async function getOwnerYoupiHostelMappingStatus(
     hasPreviousWebhookSecret: Boolean(merchant?.webhook_secret_previous_encrypted),
     isActive: Boolean(account.is_active && (merchant?.is_active ?? false)),
     updatedAt: account.updated_at ?? null,
+    lastVerification,
   };
 }
 

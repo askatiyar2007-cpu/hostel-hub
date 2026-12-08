@@ -1,15 +1,13 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ShieldCheck,
   AlertCircle,
   CheckCircle2,
-  KeyRound,
   RefreshCw,
   Power,
   Building2,
-  Lock,
   Info,
   MailWarning,
   Smartphone,
@@ -17,8 +15,9 @@ import {
   ExternalLink,
   Trash2,
   QrCode,
+  Loader2,
 } from 'lucide-react';
-import toast from 'react-hot-toast';
+import { toast } from 'sonner';
 import { useAuth } from '@/lib/auth/context';
 import { supabase } from '@/lib/supabase/client';
 
@@ -53,7 +52,6 @@ interface YoupiVerificationResult {
     webhookConfigured?: boolean;
   };
   receivingAccount?: {
-    id: string;
     vpa: string | null;
     payeeName: string | null;
     isActive: boolean;
@@ -62,6 +60,14 @@ interface YoupiVerificationResult {
   } | null;
   warnings?: string[];
   error?: string;
+}
+
+interface RedactedYoupiVerificationSummary {
+  verified: boolean;
+  checkedAt: string | null;
+  status: string | null;
+  summary?: string | null;
+  checks?: YoupiVerificationResult['checks'];
 }
 
 interface HostelOption {
@@ -78,23 +84,20 @@ interface UpiPaymentMethodOption {
   is_active: boolean;
 }
 
-interface RedactedHostelYoupiMapping {
+interface OwnerSafeHostelYoupiStatus {
   hostelId: string;
   hostelName?: string | null;
   configured: boolean;
-  hostelAccountId: string | null;
-  externalMerchantId: string | null;
-  externalReceivingAccountId: string | null;
+  merchantConnected: boolean;
+  receivingAccountConnected: boolean;
+  paymentNotificationsConnected: boolean;
   paymentMethodId: string | null;
   payeeVpa: string | null;
   payeeName: string | null;
-  credentialKeyId: string | null;
   credentialEnvironment: 'LIVE' | 'TEST' | 'SANDBOX' | null;
-  hasApiKey: boolean;
-  hasWebhookSecret: boolean;
-  hasPreviousWebhookSecret: boolean;
   isActive: boolean;
   updatedAt: string | null;
+  lastVerification?: RedactedYoupiVerificationSummary | null;
 }
 
 interface YoupiGatewayConfigStatus {
@@ -123,34 +126,23 @@ export function YoupiGatewaySetupSection({
 }: YoupiGatewaySetupSectionProps) {
   const { user } = useAuth();
   const [config, setConfig] = useState<YoupiGatewayConfigStatus | null>(null);
-  const [mapping, setMapping] = useState<RedactedHostelYoupiMapping | null>(null);
+  const [mapping, setMapping] = useState<OwnerSafeHostelYoupiStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [togglingActive, setTogglingActive] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [verifyingSync, setVerifyingSync] = useState(false);
   const [verification, setVerification] = useState<YoupiVerificationResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const verifyInFlightRef = useRef(false);
 
-  // Form fields (secrets NEVER prefilled from backend; blank means unchanged on update)
-  const [externalMerchantId, setExternalMerchantId] = useState('');
-  const [externalReceivingAccountId, setExternalReceivingAccountId] = useState('');
-  const [credentialEnvironment, setCredentialEnvironment] = useState<'TEST' | 'SANDBOX' | 'LIVE'>('TEST');
+  // Owner-editable UPI display & status fields (merchant IDs, RA IDs, API keys, and webhook secrets are platform-admin only)
   const [linkedPaymentMethodId, setLinkedPaymentMethodId] = useState('');
   const [payeeVpa, setPayeeVpa] = useState('');
   const [payeeName, setPayeeName] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [webhookSecret, setWebhookSecret] = useState('');
   const [isActive, setIsActive] = useState(true);
 
-  // Payment Aggregator & Observer V2 state (hosted securely in YouPI-PG V2)
-  const [paymentMode, setPaymentMode] = useState<'DIRECT_UPI' | 'CASHFREE_PG'>('DIRECT_UPI');
-  const [providerEnv, setProviderEnv] = useState<'SANDBOX' | 'LIVE'>('SANDBOX');
-  const [splitVendorId, setSplitVendorId] = useState('');
-  const [splitPercentage, setSplitPercentage] = useState('100');
-  const [cashfreeClientId, setCashfreeClientId] = useState('');
-  const [cashfreeClientSecret, setCashfreeClientSecret] = useState('');
-  const [cashfreeWebhookSecret, setCashfreeWebhookSecret] = useState('');
-  const [hasProviderCredentials, setHasProviderCredentials] = useState(false);
+  // Provisional observer V2 state (Direct UPI only)
   const [observerUpstreamOk, setObserverUpstreamOk] = useState(false);
   const [gmailState, setGmailState] = useState<{
     oauthConfigured?: boolean;
@@ -190,15 +182,21 @@ export function YoupiGatewaySetupSection({
       String(m.payment_type || '').toLowerCase() === 'upi'
   );
 
-  const loadGatewayState = useCallback(async () => {
+  const loadGatewayState = useCallback(async (options?: { preserveVerification?: boolean }) => {
+    const preserveVerification = Boolean(options?.preserveVerification);
     if (!user?.id || !selectedHostelId) {
       setMapping(null);
+      if (!preserveVerification) {
+        setVerification(null);
+      }
       return;
     }
 
     setLoading(true);
     setLoadError(null);
-    setVerification(null);
+    if (!preserveVerification) {
+      setVerification(null);
+    }
     try {
       const authHeaders = await getOwnerAuthHeaders();
       const getInit: RequestInit = {
@@ -211,34 +209,57 @@ export function YoupiGatewaySetupSection({
         fetch(`/api/owner/payments/youpi-mapping?hostelId=${encodeURIComponent(selectedHostelId)}`, getInit),
       ]);
 
+      let loadedConfig: YoupiGatewayConfigStatus | null = null;
       if (cfgRes && cfgRes.ok && typeof cfgRes.json === 'function') {
-        const cfgData = (await cfgRes.json().catch(() => null)) as YoupiGatewayConfigStatus | null;
-        if (cfgData) setConfig(cfgData);
+        loadedConfig = (await cfgRes.json().catch(() => null)) as YoupiGatewayConfigStatus | null;
+        if (loadedConfig) setConfig(loadedConfig);
       }
 
       if (!mapRes || typeof mapRes.json !== 'function') {
         return;
       }
       const mapJson = (await mapRes.json().catch(() => ({}))) as {
-        mapping?: RedactedHostelYoupiMapping;
+        mapping?: OwnerSafeHostelYoupiStatus;
         error?: string;
       };
       if (!mapRes.ok) {
-        throw new Error(mapJson.error || 'Failed to inspect hostel YouPI mapping');
+        throw new Error(mapJson.error || 'Failed to inspect hostel YouPI status');
       }
 
       const nextMap = mapJson.mapping ?? null;
       setMapping(nextMap);
 
-      setExternalMerchantId(nextMap?.externalMerchantId || '');
-      setExternalReceivingAccountId(nextMap?.externalReceivingAccountId || '');
-      setCredentialEnvironment(nextMap?.credentialEnvironment || 'TEST');
+      if (!preserveVerification && nextMap?.lastVerification) {
+        setVerification({
+          verified: Boolean(nextMap.lastVerification.verified),
+          checkedAt:
+            nextMap.lastVerification.checkedAt ||
+            nextMap.updatedAt ||
+            new Date().toISOString(),
+          hostelReady: Boolean(nextMap.configured),
+          gatewayEnabled: Boolean(loadedConfig?.enabled),
+          summary:
+            nextMap.lastVerification.summary ||
+            (nextMap.lastVerification.verified
+              ? 'Merchant verification successful.'
+              : 'Previous configuration verification incomplete.'),
+          checks: nextMap.lastVerification.checks,
+          receivingAccount: nextMap.payeeVpa
+            ? {
+                vpa: nextMap.payeeVpa,
+                payeeName: nextMap.payeeName ?? null,
+                isActive: nextMap.isActive,
+                paymentMode: 'DIRECT_UPI',
+                providerEnvironment: nextMap.credentialEnvironment === 'LIVE' ? 'LIVE' : 'SANDBOX',
+              }
+            : null,
+        });
+      }
+
       setLinkedPaymentMethodId(nextMap?.paymentMethodId || '');
       setPayeeVpa(nextMap?.payeeVpa || '');
       setPayeeName(nextMap?.payeeName || '');
-      setIsActive(nextMap?.hostelAccountId ? nextMap.isActive : true);
-      setApiKey('');
-      setWebhookSecret('');
+      setIsActive(nextMap?.receivingAccountConnected ? nextMap.isActive : true);
 
       if (nextMap?.configured) {
         const obsRes = await fetch(
@@ -248,12 +269,6 @@ export function YoupiGatewaySetupSection({
         if (obsRes && obsRes.ok) {
           const obsJson = (await obsRes.json().catch(() => null)) as {
             upstreamReachable?: boolean;
-            receivingAccount?: {
-              paymentMode?: 'DIRECT_UPI' | 'CASHFREE_PG';
-              providerEnvironment?: 'SANDBOX' | 'LIVE';
-              providerConfig?: { splitVendorId?: string; splitPercentage?: number };
-              hasProviderCredentials?: boolean;
-            } | null;
             gmail?: {
               oauthConfigured?: boolean;
               connection?: {
@@ -279,17 +294,6 @@ export function YoupiGatewaySetupSection({
           } | null;
           if (obsJson) {
             setObserverUpstreamOk(Boolean(obsJson.upstreamReachable));
-            if (obsJson.receivingAccount) {
-              setPaymentMode(obsJson.receivingAccount.paymentMode === 'CASHFREE_PG' ? 'CASHFREE_PG' : 'DIRECT_UPI');
-              setProviderEnv(obsJson.receivingAccount.providerEnvironment === 'LIVE' ? 'LIVE' : 'SANDBOX');
-              setSplitVendorId(obsJson.receivingAccount.providerConfig?.splitVendorId || '');
-              setSplitPercentage(
-                obsJson.receivingAccount.providerConfig?.splitPercentage !== undefined
-                  ? String(obsJson.receivingAccount.providerConfig.splitPercentage)
-                  : '100'
-              );
-              setHasProviderCredentials(Boolean(obsJson.receivingAccount.hasProviderCredentials));
-            }
             setGmailState(obsJson.gmail ?? null);
             setAndroidDevices(Array.isArray(obsJson.android?.devices) ? obsJson.android.devices : []);
           }
@@ -304,7 +308,7 @@ export function YoupiGatewaySetupSection({
   }, [selectedHostelId, user?.id]);
 
   useEffect(() => {
-    loadGatewayState();
+    void loadGatewayState();
   }, [loadGatewayState]);
 
   const handleSaveMapping = async (e: React.FormEvent) => {
@@ -313,29 +317,11 @@ export function YoupiGatewaySetupSection({
       toast.error('Please select a hostel first.');
       return;
     }
-
-    const cleanMerchId = externalMerchantId.trim();
-    const cleanRaId = externalReceivingAccountId.trim();
-    const cleanApiKey = apiKey.trim();
-    const cleanWhSecret = webhookSecret.trim();
-
-    if (!cleanMerchId || !cleanRaId) {
-      toast.error('Merchant ID and Receiving Account ID are required.');
+    if (!mapping?.receivingAccountConnected) {
+      toast.error('Online UPI gateway must be provisioned by platform support before saving settings.');
       return;
     }
 
-    if (!mapping?.hasApiKey && !cleanApiKey) {
-      toast.error('Merchant API Key (yp_...) is required for initial merchant setup.');
-      return;
-    }
-    if (!mapping?.hasWebhookSecret && !cleanWhSecret) {
-      toast.error('Webhook Signing Secret is required for initial merchant setup.');
-      return;
-    }
-    if (cleanApiKey && cleanWhSecret && cleanApiKey === cleanWhSecret) {
-      toast.error('Merchant API Key and Webhook Signing Secret must be distinct.');
-      return;
-    }
     const cleanVpa = payeeVpa.trim();
     if (cleanVpa && (!UPI_VPA_RE.test(cleanVpa) || cleanVpa.includes('..'))) {
       toast.error('Invalid Receiving UPI ID format (e.g. hostel@okicici).');
@@ -344,22 +330,11 @@ export function YoupiGatewaySetupSection({
 
     const payload: Record<string, unknown> = {
       hostelId: selectedHostelId,
-      externalMerchantId: cleanMerchId,
-      externalReceivingAccountId: cleanRaId,
-      credentialEnvironment,
       isActive,
+      paymentMethodId: linkedPaymentMethodId || null,
     };
-
-    if (linkedPaymentMethodId) {
-      payload.paymentMethodId = linkedPaymentMethodId;
-    } else {
-      payload.paymentMethodId = null;
-    }
     if (cleanVpa) payload.payeeVpa = cleanVpa;
     if (payeeName.trim()) payload.payeeName = payeeName.trim();
-    // Only send credentials when owner explicitly enters new/rotated secrets
-    if (cleanApiKey) payload.apiKey = cleanApiKey;
-    if (cleanWhSecret) payload.webhookSecret = cleanWhSecret;
 
     setSaving(true);
     try {
@@ -371,29 +346,27 @@ export function YoupiGatewaySetupSection({
         body: JSON.stringify(payload),
       });
       const json = (await res.json().catch(() => ({}))) as {
-        mapping?: RedactedHostelYoupiMapping;
+        mapping?: OwnerSafeHostelYoupiStatus;
         error?: string;
       };
       if (!res.ok) {
-        throw new Error(json.error || 'Failed to save YouPI gateway mapping');
+        throw new Error(json.error || 'Failed to save UPI gateway settings');
       }
 
       if (json.mapping) {
         setMapping(json.mapping);
       }
-      setApiKey('');
-      setWebhookSecret('');
-      toast.success('YouPI-PG gateway mapping encrypted and saved cleanly.');
+      toast.success('Hostel UPI gateway settings saved cleanly.');
       await loadGatewayState();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save mapping');
+      toast.error(err instanceof Error ? err.message : 'Failed to save UPI settings');
     } finally {
       setSaving(false);
     }
   };
 
   const handleToggleActive = async () => {
-    if (!mapping?.hostelAccountId || !mapping.externalMerchantId || !mapping.externalReceivingAccountId) {
+    if (!mapping?.receivingAccountConnected) {
       return;
     }
     const nextState = !mapping.isActive;
@@ -406,17 +379,14 @@ export function YoupiGatewaySetupSection({
         credentials: 'same-origin',
         body: JSON.stringify({
           hostelId: selectedHostelId,
-          externalMerchantId: mapping.externalMerchantId,
-          externalReceivingAccountId: mapping.externalReceivingAccountId,
           paymentMethodId: mapping.paymentMethodId,
           payeeVpa: mapping.payeeVpa,
           payeeName: mapping.payeeName,
-          credentialEnvironment: mapping.credentialEnvironment || 'TEST',
           isActive: nextState,
         }),
       });
       const json = (await res.json().catch(() => ({}))) as {
-        mapping?: RedactedHostelYoupiMapping;
+        mapping?: OwnerSafeHostelYoupiStatus;
         error?: string;
       };
       if (!res.ok) {
@@ -438,6 +408,9 @@ export function YoupiGatewaySetupSection({
   };
 
   const handleVerifyConfiguration = async (syncVpa = false) => {
+    if (verifyInFlightRef.current) {
+      return;
+    }
     if (!selectedHostelId) {
       toast.error('Please select a hostel first.');
       return;
@@ -448,13 +421,26 @@ export function YoupiGatewaySetupSection({
       return;
     }
 
+    verifyInFlightRef.current = true;
     setVerifying(true);
+    setVerifyingSync(syncVpa);
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let didTimeout = false;
+    const timeoutId = controller
+      ? setTimeout(() => {
+          didTimeout = true;
+          controller.abort();
+        }, 25_000)
+      : null;
+
     try {
       const postHeaders = await getOwnerAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/owner/payments/youpi-verify', {
         method: 'POST',
         headers: postHeaders,
         credentials: 'same-origin',
+        ...(controller ? { signal: controller.signal } : {}),
         body: JSON.stringify({
           hostelId: selectedHostelId,
           syncVpa,
@@ -462,29 +448,97 @@ export function YoupiGatewaySetupSection({
           ...(payeeName.trim() ? { payeeName: payeeName.trim() } : {}),
         }),
       });
-      const json = (await res.json().catch(() => ({}))) as YoupiVerificationResult;
-      if (!res.ok && !json.checks) {
-        throw new Error(json.error || `Verification failed (HTTP ${res.status})`);
+
+      let json: Partial<YoupiVerificationResult> = {};
+      if (typeof res.json === 'function') {
+        json = ((await res.json().catch(() => null)) || {}) as Partial<YoupiVerificationResult>;
+      } else if (typeof res.text === 'function') {
+        const raw = await res.text().catch(() => '');
+        try {
+          json = (raw ? JSON.parse(raw) : {}) as Partial<YoupiVerificationResult>;
+        } catch {
+          json = {};
+        }
       }
-      setVerification(json);
-      if (json.verified) {
-        toast.success(json.summary || 'YouPI-PG configuration verified.');
+
+      const safeMsg =
+        (typeof json.summary === 'string' && json.summary.trim()) ||
+        (typeof json.error === 'string' && json.error.trim()) ||
+        '';
+
+      if (!res.ok && !json.checks) {
+        throw new Error(safeMsg || `Verification failed (HTTP ${res.status})`);
+      }
+
+      const normalizedResult: YoupiVerificationResult = {
+        verified: Boolean(json.verified),
+        checkedAt:
+          typeof json.checkedAt === 'string' && json.checkedAt.trim()
+            ? json.checkedAt
+            : new Date().toISOString(),
+        hostelReady: Boolean(json.hostelReady),
+        gatewayEnabled: Boolean(json.gatewayEnabled ?? config?.enabled),
+        summary:
+          safeMsg ||
+          (json.verified
+            ? 'Hostel YouPI-PG configuration verified.'
+            : 'Configuration verification incomplete.'),
+        ...(typeof json.error === 'string' && json.error.trim() ? { error: json.error.trim() } : {}),
+        ...(json.checks ? { checks: json.checks } : {}),
+        ...(json.receivingAccount !== undefined ? { receivingAccount: json.receivingAccount } : {}),
+        ...(Array.isArray(json.warnings) ? { warnings: json.warnings } : {}),
+      };
+
+      setVerification(normalizedResult);
+      if (normalizedResult.verified) {
+        toast.success(normalizedResult.summary);
+        try {
+          await loadGatewayState({ preserveVerification: true });
+        } catch {
+          // Non-fatal: keep verified result panel visible even if secondary state refresh blips
+        }
       } else {
-        toast.error(json.summary || json.error || 'Configuration verification incomplete.');
+        toast.error(normalizedResult.summary || normalizedResult.error || 'Configuration verification incomplete.');
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to verify YouPI configuration';
+      const errName =
+        typeof err === 'object' && err !== null && 'name' in err
+          ? String((err as { name?: unknown }).name || '')
+          : '';
+      const errMessage =
+        typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message?: unknown }).message || '')
+          : err instanceof Error
+            ? err.message
+            : '';
+      const isTimeout =
+        didTimeout || errName === 'TimeoutError' || errName === 'AbortError';
+      const isNetworkError =
+        !isTimeout &&
+        (err instanceof TypeError || errName === 'TypeError') &&
+        /fetch|network/i.test(errMessage);
+      const msg = isTimeout
+        ? 'Verification request timed out while contacting YouPI-PG. Please try again.'
+        : isNetworkError
+          ? 'Network error contacting StayKosh verification API. Check your connection and retry.'
+          : errMessage
+            ? errMessage
+            : 'Unable to verify YouPI configuration.';
+
       toast.error(msg);
       setVerification({
         verified: false,
         checkedAt: new Date().toISOString(),
-        hostelReady: Boolean(mapping?.configured),
+        hostelReady: false,
         gatewayEnabled: Boolean(config?.enabled),
         summary: msg,
         error: msg,
       });
     } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      verifyInFlightRef.current = false;
       setVerifying(false);
+      setVerifyingSync(false);
     }
   };
 
@@ -509,26 +563,6 @@ export function YoupiGatewaySetupSection({
       return null;
     } finally {
       setObserverBusy(null);
-    }
-  };
-
-  const handleSaveProviderConfig = async () => {
-    const pctNum = Number(splitPercentage);
-    const json = await runObserverAction('update_provider', {
-      paymentMode,
-      providerEnvironment: providerEnv,
-      splitVendorId,
-      splitPercentage: Number.isFinite(pctNum) && pctNum > 0 && pctNum <= 100 ? pctNum : 100,
-      ...(cashfreeClientId.trim() ? { cashfreeClientId: cashfreeClientId.trim() } : {}),
-      ...(cashfreeClientSecret.trim() ? { cashfreeClientSecret: cashfreeClientSecret.trim() } : {}),
-      ...(cashfreeWebhookSecret.trim() ? { cashfreeWebhookSecret: cashfreeWebhookSecret.trim() } : {}),
-    });
-    if (json) {
-      setCashfreeClientId('');
-      setCashfreeClientSecret('');
-      setCashfreeWebhookSecret('');
-      toast.success(`Payment mode saved (${paymentMode}).`);
-      await loadGatewayState();
     }
   };
 
@@ -592,7 +626,7 @@ export function YoupiGatewaySetupSection({
               Online UPI Gateway – YouPI-PG
             </h2>
             <p className="text-xs text-muted-foreground">
-              Connect each hostel to its assigned YouPI-PG merchant &amp; receiving UPI account for student online checkout. API keys and webhook secrets are encrypted server-side with AES-256-GCM and never returned to browsers.
+              Manage Direct UPI settings and verify online checkout readiness for your hostel. Gateway credentials and platform provisioning are managed securely on the server.
             </p>
           </div>
 
@@ -606,11 +640,11 @@ export function YoupiGatewaySetupSection({
                 }`}
               >
                 {config.enabled
-                  ? `Gateway Enabled (${String(config.mode || 'sandbox').toUpperCase()})`
-                  : 'Pre-Activation (Gateway Off)'}
+                  ? `Gateway Active (${String(config.mode || 'sandbox').toUpperCase()})`
+                  : 'Gateway Inactive (Pre-Activation)'}
               </span>
             )}
-            {mapping?.hostelAccountId && (
+            {mapping?.receivingAccountConnected && (
               <button
                 type="button"
                 onClick={handleToggleActive}
@@ -687,7 +721,7 @@ export function YoupiGatewaySetupSection({
             <span>{loadError}</span>
             <button
               type="button"
-              onClick={loadGatewayState}
+              onClick={() => void loadGatewayState()}
               className="px-2.5 py-1 rounded border border-rose-300 bg-white font-semibold hover:bg-rose-50"
             >
               Retry
@@ -701,41 +735,43 @@ export function YoupiGatewaySetupSection({
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
               <p className="text-[10px] font-bold uppercase text-muted-foreground">Gateway Setup Status</p>
               <p className="mt-1 font-bold flex items-center gap-1.5">
-                {config?.enabled ? (
+                {config?.enabled && mapping.isActive ? (
                   <>
                     <CheckCircle2 size={14} className="text-emerald-600" />
                     <span className="text-emerald-700 dark:text-emerald-300">
-                      Enabled ({String(config.mode || 'sandbox').toUpperCase()})
+                      Gateway active ({String(config.mode || 'sandbox').toUpperCase()})
                     </span>
                   </>
                 ) : (
-                  <span className="text-amber-700 dark:text-amber-300">Pre-Activation (Off)</span>
+                  <span className="text-amber-700 dark:text-amber-300">
+                    {mapping.isActive ? 'Gateway inactive (Pre-Activation)' : 'Gateway inactive'}
+                  </span>
                 )}
               </p>
               <p className="text-[10px] text-muted-foreground mt-0.5">
-                {config?.encryptionConfigured ? 'AES-256-GCM Ready' : 'Encryption Key Missing'}
+                Direct UPI checkout mode
               </p>
             </div>
 
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
               <p className="text-[10px] font-bold uppercase text-muted-foreground">Hostel Receiving-Account Status</p>
               <p className="mt-1 font-bold flex items-center gap-1.5">
-                {mapping.configured ? (
+                {mapping.receivingAccountConnected && mapping.isActive ? (
                   <>
                     <CheckCircle2 size={14} className="text-emerald-600" />
-                    <span className="text-emerald-700 dark:text-emerald-300">Active &amp; Ready</span>
+                    <span className="text-emerald-700 dark:text-emerald-300">Receiving account connected</span>
                   </>
-                ) : mapping.hostelAccountId && !mapping.isActive ? (
+                ) : mapping.receivingAccountConnected && !mapping.isActive ? (
                   <>
                     <Power size={14} className="text-amber-600" />
-                    <span className="text-amber-700 dark:text-amber-300">Deactivated</span>
+                    <span className="text-amber-700 dark:text-amber-300">Gateway inactive</span>
                   </>
                 ) : (
                   <span className="text-slate-600 dark:text-slate-400">Not Configured</span>
                 )}
               </p>
-              <p className="text-[10px] font-mono text-muted-foreground mt-0.5 truncate">
-                {mapping.externalReceivingAccountId || 'No receiving account linked'}
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate">
+                {mapping.receivingAccountConnected ? 'Direct UPI account linked on server' : 'Awaiting platform setup'}
               </p>
             </div>
 
@@ -745,24 +781,23 @@ export function YoupiGatewaySetupSection({
                 {mapping.payeeVpa || 'Not Set'}
               </p>
               <p className="text-[10px] text-muted-foreground mt-0.5 truncate">
-                {mapping.payeeName || 'Manual UPI is separate'}
+                {mapping.payeeName || 'Manual UPI proof is separate'}
               </p>
             </div>
 
             <div className="p-3 rounded-xl border border-border bg-zinc-50/70 dark:bg-zinc-900/40">
               <p className="text-[10px] font-bold uppercase text-muted-foreground">Merchant Connection</p>
-              <p className="mt-1 font-mono font-semibold truncate">
-                {mapping.hasApiKey ? mapping.credentialKeyId || 'Connected (Saved)' : 'Not Connected'}
+              <p className="mt-1 font-semibold truncate">
+                {verification?.verified
+                  ? 'Merchant verification successful'
+                  : mapping.merchantConnected
+                    ? 'Connected & managed on server'
+                    : 'Not Connected'}
               </p>
-              <p className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1 truncate">
-                {mapping.hasWebhookSecret ? (
-                  <>
-                    <Lock size={10} className="text-emerald-600 shrink-0" />
-                    <span>Webhook Secret Encrypted{mapping.hasPreviousWebhookSecret ? ' (+Rot)' : ''}</span>
-                  </>
-                ) : (
-                  <span>Webhook Secret Not Set</span>
-                )}
+              <p className="text-[10px] text-muted-foreground mt-0.5 truncate">
+                {mapping.paymentNotificationsConnected
+                  ? 'Payment notifications connected'
+                  : 'Payment notifications disconnected'}
               </p>
             </div>
 
@@ -790,62 +825,6 @@ export function YoupiGatewaySetupSection({
           </div>
         )}
 
-        {/* Verification Results Panel */}
-        {verification && (
-          <div
-            data-testid="youpi-verification-result"
-            className={`p-3.5 rounded-xl border text-xs space-y-2 ${
-              verification.verified
-                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-900/60 dark:text-emerald-200'
-                : 'bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-900/60 dark:text-amber-200'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-bold flex items-center gap-1.5">
-                {verification.verified ? (
-                  <CheckCircle2 size={14} className="text-emerald-600" />
-                ) : (
-                  <AlertCircle size={14} className="text-amber-600" />
-                )}
-                {verification.summary}
-              </span>
-              {verification.receivingAccount?.vpa && (
-                <span className="font-mono text-[11px] bg-white/80 dark:bg-black/20 px-2 py-0.5 rounded border border-current/15">
-                  YouPI VPA: {verification.receivingAccount.vpa}
-                </span>
-              )}
-            </div>
-            {verification.checks && (
-              <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">
-                {[
-                  ['Merchant Active', verification.checks.merchantActive],
-                  ['Receiving Account Active', verification.checks.receivingAccountActive],
-                  ['UPI VPA Match', verification.checks.vpaMatches],
-                  ['Webhook Configured', verification.checks.webhookConfigured],
-                ].map(([label, ok]) => (
-                  <span
-                    key={String(label)}
-                    className={`px-2 py-0.5 rounded-full border ${
-                      ok
-                        ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
-                        : 'bg-rose-100/80 border-rose-300 text-rose-900'
-                    }`}
-                  >
-                    {ok ? '✓' : '✗'} {label}
-                  </span>
-                ))}
-              </div>
-            )}
-            {verification.warnings && verification.warnings.length > 0 && (
-              <ul className="list-disc pl-4 text-[11px] space-y-0.5">
-                {verification.warnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-
         {/* Clear Owner Onboarding & Security Instructions */}
         <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-border text-xs space-y-1.5">
           <p className="font-bold text-foreground flex items-center gap-1.5">
@@ -853,69 +832,41 @@ export function YoupiGatewaySetupSection({
           </p>
           <ol className="list-decimal pl-4 text-[11px] text-muted-foreground space-y-1">
             <li>
-              <strong>Merchant Provisioning (Platform Admin):</strong> New YouPI-PG merchants and receiving accounts require restricted platform-admin provisioning (<code>/api/admin/payments/youpi-provision</code>). Platform admin tokens are never exposed to owners or browsers.
+              <strong>Platform Provisioning:</strong> Your hostel&apos;s gateway merchant connection and security keys are provisioned and encrypted server-side by StayKosh administration.
             </li>
             <li>
-              <strong>Connect Your Hostel:</strong> Enter your assigned <code>External Merchant ID</code>, <code>Receiving Account ID</code>, your Receiving UPI ID (VPA), and encrypted credentials below, then click <strong>Save YouPI Hostel Mapping</strong>.
+              <strong>Review Owner UPI Account:</strong> Confirm your hostel&apos;s Receiving UPI ID (VPA) and Payee Display Name below, then click <strong>Save UPI Settings</strong> if updated.
             </li>
             <li>
-              <strong>Verify Readiness:</strong> Click <strong>Verify Configuration</strong> to test YouPI-PG merchant status, receiving-account ownership, VPA match, and webhook readiness before going live.
+              <strong>Verify Readiness:</strong> Click <strong>Verify Configuration</strong> to confirm merchant status, receiving-account ownership, UPI VPA match, and payment notification readiness.
             </li>
           </ol>
         </div>
 
-        {/* Mapping Form */}
+        {/* Owner UPI Settings Form */}
         {!selectedHostelId ? (
-          <p className="text-xs text-muted-foreground">Select a hostel above to configure its YouPI-PG merchant mapping.</p>
+          <p className="text-xs text-muted-foreground">Select a hostel above to view and verify its YouPI-PG Direct UPI settings.</p>
+        ) : !mapping?.receivingAccountConnected ? (
+          <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-3">
+            <div>
+              <p className="font-bold">Online UPI receiving account is not connected yet</p>
+              <p className="mt-1 text-[11px]">
+                An authorized StayKosh platform administrator must provision this hostel&apos;s Direct UPI receiving account before online checkout can be verified or activated.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadGatewayState()}
+              disabled={loading}
+              className="h-8 px-3 rounded-lg border border-amber-300 bg-white dark:bg-black/20 text-xs font-semibold shrink-0 inline-flex items-center gap-1.5"
+            >
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} /> Refresh
+            </button>
+          </div>
         ) : (
           <form onSubmit={handleSaveMapping} className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  External Merchant ID <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={externalMerchantId}
-                  onChange={(e) => setExternalMerchantId(e.target.value)}
-                  placeholder="merch_hostel_..."
-                  required
-                  className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card font-mono"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  Receiving Account ID <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={externalReceivingAccountId}
-                  onChange={(e) => setExternalReceivingAccountId(e.target.value)}
-                  placeholder="ra_hostel_..."
-                  required
-                  className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card font-mono"
-                />
-              </div>
-            </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="space-y-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  Environment
-                </label>
-                <select
-                  value={credentialEnvironment}
-                  onChange={(e) => setCredentialEnvironment(e.target.value as 'TEST' | 'SANDBOX' | 'LIVE')}
-                  className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card"
-                >
-                  <option value="TEST">TEST</option>
-                  <option value="SANDBOX">SANDBOX</option>
-                  <option value="LIVE">LIVE</option>
-                </select>
-              </div>
-
-              <div className="space-y-1 sm:col-span-2">
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
                   Linked Hostel UPI Payment Method (Optional)
                 </label>
@@ -930,7 +881,7 @@ export function YoupiGatewaySetupSection({
                   }}
                   className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card"
                 >
-                  <option value="">None (use manual VPA / YouPI receiving account default)</option>
+                  <option value="">None (use receiving UPI ID below)</option>
                   {hostelUpiMethods.map((m) => (
                     <option key={m.id} value={m.id}>
                       UPI: {m.upi_id || m.id.slice(0, 8)} {m.is_active ? '' : '(Inactive)'}
@@ -938,12 +889,10 @@ export function YoupiGatewaySetupSection({
                   ))}
                 </select>
               </div>
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1">
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  Payee UPI VPA (Display Override)
+                  Receiving UPI ID (Payee VPA)
                 </label>
                 <input
                   type="text"
@@ -968,41 +917,105 @@ export function YoupiGatewaySetupSection({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                  <KeyRound size={11} />
-                  YouPI API Key {mapping?.hasApiKey ? '(Leave blank to keep saved)' : <span className="text-red-500">*</span>}
-                </label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={mapping?.hasApiKey ? 'Encrypted secret on file (enter to rotate)' : 'yp_test_... or yp_live_...'}
-                  className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card font-mono"
-                />
+            {/* Live Verification Feedback Directly Above Action Buttons */}
+            {verifying && (
+              <div
+                data-testid="youpi-verification-loading"
+                role="status"
+                aria-live="polite"
+                className="p-3.5 rounded-xl border border-teal-200 bg-teal-50/70 dark:border-teal-900/60 dark:bg-teal-950/30 text-xs text-teal-900 dark:text-teal-200 flex items-center gap-2.5"
+              >
+                <Loader2 className="h-4 w-4 animate-spin shrink-0 text-teal-600" />
+                <span>
+                  {verifyingSync
+                    ? 'Syncing receiving UPI ID and verifying YouPI-PG merchant status, receiving-account ownership, VPA match, and webhook readiness...'
+                    : 'Verifying YouPI-PG merchant status, receiving-account ownership, UPI VPA match, and webhook readiness...'}
+                </span>
               </div>
+            )}
 
-              <div className="space-y-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                  <Lock size={11} />
-                  Webhook Signing Secret {mapping?.hasWebhookSecret ? '(Leave blank to keep saved)' : <span className="text-red-500">*</span>}
-                </label>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={webhookSecret}
-                  onChange={(e) => setWebhookSecret(e.target.value)}
-                  placeholder={
-                    mapping?.hasWebhookSecret
-                      ? 'Encrypted secret on file (enter to rotate)'
-                      : 'Min 24 chars, distinct from API key'
-                  }
-                  className="w-full h-9 px-3 border border-border rounded-lg text-xs bg-card font-mono"
-                />
+            {!verifying && verification && (
+              <div
+                data-testid="youpi-verification-result"
+                role="status"
+                aria-live="polite"
+                className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                  verification.verified
+                    ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-900/60 dark:text-emerald-200'
+                    : verification.error && !verification.checks
+                      ? 'bg-rose-50/80 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-900/60 dark:text-rose-200'
+                      : 'bg-amber-50/80 border-amber-200 text-amber-900 dark:bg-amber-950/30 dark:border-amber-900/60 dark:text-amber-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold flex items-center gap-1.5">
+                    {verification.verified ? (
+                      <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle
+                        size={14}
+                        className={
+                          verification.error && !verification.checks
+                            ? 'text-rose-600 shrink-0'
+                            : 'text-amber-600 shrink-0'
+                        }
+                      />
+                    )}
+                    <span>{verification.summary || verification.error || 'Configuration verification checked.'}</span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {verification.receivingAccount?.vpa && (
+                      <span className="font-mono text-[11px] bg-white/80 dark:bg-black/20 px-2 py-0.5 rounded border border-current/15">
+                        YouPI VPA: {verification.receivingAccount.vpa}
+                      </span>
+                    )}
+                    {verification.receivingAccount?.providerEnvironment && (
+                      <span className="text-[10px] font-bold uppercase bg-white/80 dark:bg-black/20 px-2 py-0.5 rounded border border-current/15">
+                        {verification.receivingAccount.providerEnvironment} · {verification.receivingAccount.paymentMode}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {verification.error && verification.error !== verification.summary && (
+                  <p className="text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                    {verification.error}
+                  </p>
+                )}
+                {verification.checks && (
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">
+                    {[
+                      ['Merchant Active', verification.checks.merchantActive],
+                      ['Receiving Account Active', verification.checks.receivingAccountActive],
+                      ['UPI VPA Match', verification.checks.vpaMatches],
+                      ['Webhook Configured', verification.checks.webhookConfigured],
+                    ].map(([label, ok]) => (
+                      <span
+                        key={String(label)}
+                        className={`px-2 py-0.5 rounded-full border ${
+                          ok
+                            ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
+                            : 'bg-rose-100/80 border-rose-300 text-rose-900'
+                        }`}
+                      >
+                        {ok ? '✓' : '✗'} {label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {verification.warnings && verification.warnings.length > 0 && (
+                  <ul className="list-disc pl-4 text-[11px] space-y-0.5">
+                    {verification.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+                {verification.checkedAt && (
+                  <p className="text-[10px] opacity-80">
+                    Checked {new Date(verification.checkedAt).toLocaleString()}
+                  </p>
+                )}
               </div>
-            </div>
+            )}
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-border">
               <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
@@ -1018,7 +1031,7 @@ export function YoupiGatewaySetupSection({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={loadGatewayState}
+                  onClick={() => void loadGatewayState()}
                   disabled={loading || saving || verifying}
                   className="h-9 px-3 rounded-lg border border-border text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5 disabled:opacity-50"
                 >
@@ -1027,25 +1040,29 @@ export function YoupiGatewaySetupSection({
                 <button
                   type="button"
                   onClick={() => void handleVerifyConfiguration(false)}
-                  disabled={!mapping?.hostelAccountId || !mapping?.hasApiKey || verifying || loading || saving}
-                  className="h-9 px-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-500/20 disabled:opacity-50"
+                  disabled={!mapping?.receivingAccountConnected || !mapping?.merchantConnected || verifying || loading || saving}
+                  aria-busy={verifying && !verifyingSync}
+                  className="h-9 px-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-500/20 disabled:opacity-50 inline-flex items-center gap-1.5"
                 >
-                  {verifying ? 'Verifying...' : 'Verify Configuration'}
+                  {verifying && !verifyingSync && <Loader2 size={13} className="animate-spin" />}
+                  {verifying && !verifyingSync ? 'Verifying...' : 'Verify Configuration'}
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleVerifyConfiguration(true)}
-                  disabled={!mapping?.hostelAccountId || !mapping?.hasApiKey || !payeeVpa.trim() || verifying || loading || saving}
-                  className="h-9 px-3 rounded-lg border border-primary/40 bg-primary/10 text-primary text-xs font-semibold hover:bg-primary/20 disabled:opacity-50"
+                  disabled={!mapping?.receivingAccountConnected || !mapping?.merchantConnected || !payeeVpa.trim() || verifying || loading || saving}
+                  aria-busy={verifying && verifyingSync}
+                  className="h-9 px-3 rounded-lg border border-primary/40 bg-primary/10 text-primary text-xs font-semibold hover:bg-primary/20 disabled:opacity-50 inline-flex items-center gap-1.5"
                 >
-                  Verify & Sync UPI
+                  {verifying && verifyingSync && <Loader2 size={13} className="animate-spin" />}
+                  {verifying && verifyingSync ? 'Syncing & Verifying...' : 'Verify & Sync UPI'}
                 </button>
                 <button
                   type="submit"
                   disabled={saving || loading || verifying}
                   className="h-9 px-4 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 disabled:opacity-50"
                 >
-                  {saving ? 'Encrypting & Saving...' : 'Save YouPI Hostel Mapping'}
+                  {saving ? 'Saving...' : 'Save UPI Settings'}
                 </button>
               </div>
             </div>
@@ -1053,16 +1070,16 @@ export function YoupiGatewaySetupSection({
         )}
       </div>
 
-      {/* Payment Aggregator (Cashfree PG) + Automated Observer V2 Controls */}
+      {/* Direct UPI Payment Confirmation Observers (Provisional Only) */}
       <div className="bg-card rounded-2xl border border-border p-6 shadow-sm space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-border pb-3">
           <div>
             <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
               <FileSpreadsheet size={16} className="text-emerald-600" />
-              Payment Aggregator Mode & Automated Observers (V2)
+              Direct UPI Payment Notifications &amp; Statement Sync
             </h3>
             <p className="text-xs text-muted-foreground mt-1">
-              Switch between Direct UPI (bank CSV + provisional observers) or RBI-authorized Cashfree PG (webhook + S2S verified auto-settlement). Observers alone NEVER mark rent invoices paid.
+              Direct UPI settles student rent directly to your hostel UPI account using bank statement CSV evidence. Gmail and Android observers record provisional notifications only and never mark rent invoices paid alone.
             </p>
           </div>
           <span
@@ -1072,117 +1089,9 @@ export function YoupiGatewaySetupSection({
                 : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300'
             }`}
           >
-            {observerUpstreamOk ? 'YouPI-PG V2 Synced' : 'Configure Merchant First / Offline'}
+            {observerUpstreamOk ? 'Payment Notifications Connected' : 'Payment Notifications Disconnected'}
           </span>
         </div>
-
-        {/* 1. Payment Mode & Cashfree PG / Easy Split */}
-        {mapping?.configured && (
-          <div className="p-4 rounded-xl border border-border bg-zinc-50/60 dark:bg-zinc-900/30 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div>
-                <h4 className="text-xs font-bold text-foreground">Settlement Rail Mode (Per Receiving Account)</h4>
-                <p className="text-[11px] text-muted-foreground">
-                  {paymentMode === 'CASHFREE_PG'
-                    ? 'Cashfree PG 2025-01-01 issues UPI app links & auto-settles after webhook HMAC + S2S API verification.'
-                    : 'Direct UPI generates zero-fee intent QR links and settles via Bank Statement CSV import.'}
-                </p>
-              </div>
-              <select
-                value={paymentMode}
-                onChange={(e) => setPaymentMode(e.target.value === 'CASHFREE_PG' ? 'CASHFREE_PG' : 'DIRECT_UPI')}
-                aria-label="Settlement Rail Mode"
-                className="h-8 px-2.5 rounded-lg border border-border bg-card text-xs font-semibold"
-              >
-                <option value="DIRECT_UPI">DIRECT_UPI (Zero-Fee + Bank CSV)</option>
-                <option value="CASHFREE_PG">CASHFREE_PG (RBI PA + Easy Split)</option>
-              </select>
-            </div>
-
-            {paymentMode === 'CASHFREE_PG' && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border text-xs">
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">PA Environment</label>
-                  <select
-                    value={providerEnv}
-                    onChange={(e) => setProviderEnv(e.target.value === 'LIVE' ? 'LIVE' : 'SANDBOX')}
-                    className="w-full h-8 px-2 border border-border rounded-lg bg-card text-xs"
-                  >
-                    <option value="SANDBOX">SANDBOX</option>
-                    <option value="LIVE">LIVE (Real INR)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Easy Split Vendor ID</label>
-                  <input
-                    type="text"
-                    value={splitVendorId}
-                    onChange={(e) => setSplitVendorId(e.target.value)}
-                    placeholder="hostel_vendor_01 (optional)"
-                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Vendor Split %</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={splitPercentage}
-                    onChange={(e) => setSplitPercentage(e.target.value)}
-                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">
-                    Cashfree Client ID {hasProviderCredentials ? '(On File)' : '(Optional Override)'}
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={cashfreeClientId}
-                    onChange={(e) => setCashfreeClientId(e.target.value)}
-                    placeholder={hasProviderCredentials ? 'Encrypted on YouPI server' : 'Uses platform env if blank'}
-                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Cashfree Client Secret</label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={cashfreeClientSecret}
-                    onChange={(e) => setCashfreeClientSecret(e.target.value)}
-                    placeholder={hasProviderCredentials ? 'Encrypted on file' : 'Enter to override'}
-                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold uppercase text-muted-foreground mb-1">Cashfree Webhook Secret</label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={cashfreeWebhookSecret}
-                    onChange={(e) => setCashfreeWebhookSecret(e.target.value)}
-                    placeholder="Defaults to client secret"
-                    className="w-full h-8 px-2.5 border border-border rounded-lg bg-card font-mono text-xs"
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={handleSaveProviderConfig}
-                disabled={observerBusy !== null || !observerUpstreamOk}
-                className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50"
-              >
-                {observerBusy === 'update_provider' ? 'Saving Mode...' : 'Save Settlement Mode'}
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* 2. Observers Grid: CSV / Central Gmail OAuth / Android Companion */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">

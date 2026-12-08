@@ -10,6 +10,7 @@ import {
   MerchantMappingError,
   resolveHostelYoupiRuntimeConfig,
   resolveWebhookSecretsByExternalMerchantId,
+  sanitizeMappingForOwnerUi,
   upsertOwnerYoupiHostelMapping,
   type HostelYoupiRuntimeConfig,
 } from './youpi-merchant-store';
@@ -1944,7 +1945,7 @@ export async function handleOwnerYoupiMappingGet(
 
     const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
     const mapping = await getOwnerYoupiHostelMappingStatus(serviceClient, authUser.id, hostelId);
-    return NextResponse.json({ mapping });
+    return NextResponse.json({ mapping: sanitizeMappingForOwnerUi(mapping) });
   } catch (err: unknown) {
     const handled = handleKnownConfigOrMappingError(err);
     if (handled) return handled;
@@ -1955,8 +1956,8 @@ export async function handleOwnerYoupiMappingGet(
 
 /**
  * POST /api/owner/payments/youpi-mapping
- * Server-side owner endpoint to securely bind a hostel to its YouPI merchant + receiving account
- * and store AES-256-GCM encrypted credentials without exposing secrets to browser/mobile clients.
+ * Server-side owner endpoint to update hostel UPI display settings / active toggle,
+ * returning strictly redacted status without internal merchant/receiving-account IDs or secrets.
  */
 export async function handleOwnerYoupiMappingUpsert(
   req: NextRequest,
@@ -1976,21 +1977,36 @@ export async function handleOwnerYoupiMappingUpsert(
     }
 
     const hostelId = typeof body.hostelId === 'string' ? body.hostelId.trim() : '';
-    const externalMerchantId =
+    let externalMerchantId =
       typeof body.externalMerchantId === 'string' ? body.externalMerchantId.trim() : '';
-    const externalReceivingAccountId =
+    let externalReceivingAccountId =
       typeof body.externalReceivingAccountId === 'string'
         ? body.externalReceivingAccountId.trim()
         : '';
 
-    if (!UUID_RE.test(hostelId) || !externalMerchantId || !externalReceivingAccountId) {
+    if (!UUID_RE.test(hostelId)) {
       return NextResponse.json(
-        { error: 'hostelId (UUID), externalMerchantId, and externalReceivingAccountId are required' },
+        { error: 'Valid hostelId (UUID) is required' },
         { status: 400 }
       );
     }
 
     const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    if (!externalMerchantId || !externalReceivingAccountId) {
+      const existing = await getOwnerYoupiHostelMappingStatus(serviceClient, authUser.id, hostelId);
+      if (!existing.externalMerchantId || !existing.externalReceivingAccountId) {
+        return NextResponse.json(
+          {
+            error:
+              'Online UPI gateway for this hostel is not provisioned yet. Please ask a platform administrator to connect your hostel account first.',
+          },
+          { status: 400 }
+        );
+      }
+      externalMerchantId = existing.externalMerchantId;
+      externalReceivingAccountId = existing.externalReceivingAccountId;
+    }
+
     const mapping = await upsertOwnerYoupiHostelMapping(serviceClient, {
       ownerUserId: authUser.id,
       hostelId,
@@ -2013,7 +2029,7 @@ export async function handleOwnerYoupiMappingUpsert(
       isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
     });
 
-    return NextResponse.json({ mapping }, { status: 200 });
+    return NextResponse.json({ mapping: sanitizeMappingForOwnerUi(mapping) }, { status: 200 });
   } catch (err: unknown) {
     const handled = handleKnownConfigOrMappingError(err);
     if (handled) return handled;

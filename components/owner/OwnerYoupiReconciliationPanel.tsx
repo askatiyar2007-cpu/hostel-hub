@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
-import toast from 'react-hot-toast';
+import { toast } from 'sonner';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -26,11 +26,11 @@ interface RedactedMappingItem {
   hostelId: string;
   hostelName?: string | null;
   configured: boolean;
-  externalMerchantId: string | null;
-  externalReceivingAccountId: string | null;
+  merchantConnected?: boolean;
+  receivingAccountConnected?: boolean;
+  paymentNotificationsConnected?: boolean;
   payeeVpa: string | null;
   payeeName: string | null;
-  credentialKeyId: string | null;
   credentialEnvironment: 'LIVE' | 'TEST' | 'SANDBOX' | null;
   isActive: boolean;
   updatedAt: string | null;
@@ -235,7 +235,9 @@ export function OwnerYoupiReconciliationPanel({
       }
 
       // Default CSV target hostel to a mapped hostel matching filter
-      const mappedHostels = normalizedMappings.filter((m) => Boolean(m.externalMerchantId));
+      const mappedHostels = normalizedMappings.filter((m) =>
+        Boolean(m.receivingAccountConnected || m.configured || m.isActive)
+      );
       if (mappedHostels.length > 0) {
         setCsvHostelId((prev) => {
           if (selectedHostelId !== 'all' && mappedHostels.some((m) => m.hostelId === selectedHostelId)) {
@@ -354,7 +356,9 @@ export function OwnerYoupiReconciliationPanel({
 
   const hostelMappingsList = Array.isArray(data?.hostelMappings) ? data.hostelMappings : [];
   const transactionsList = Array.isArray(data?.transactions) ? data.transactions : [];
-  const mappedHostels = hostelMappingsList.filter((m) => Boolean(m.externalMerchantId));
+  const mappedHostels = hostelMappingsList.filter((m) =>
+    Boolean(m.receivingAccountConnected || m.configured || m.isActive)
+  );
   const summary = data?.summary;
 
   return (
@@ -440,20 +444,22 @@ export function OwnerYoupiReconciliationPanel({
                 key={m.hostelId}
                 className="text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 flex items-center gap-2"
               >
-                <span className="font-semibold text-slate-800">{m.hostelName || m.hostelId.slice(0, 8)}</span>
-                {m.externalMerchantId ? (
+                <span className="font-semibold text-slate-800">{m.hostelName || 'Hostel'}</span>
+                {m.receivingAccountConnected || m.configured ? (
                   <>
-                    <span className="font-mono text-slate-500">{m.externalMerchantId}</span>
+                    <span className="font-mono text-slate-600">
+                      {m.payeeVpa || 'Receiving account connected'}
+                    </span>
                     <span
                       className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
                         m.isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
                       }`}
                     >
-                      {m.isActive ? 'Active' : 'Deactivated'}
+                      {m.isActive ? 'Gateway Active' : 'Gateway Inactive'}
                     </span>
                   </>
                 ) : (
-                  <span className="text-slate-400">Not mapped</span>
+                  <span className="text-slate-400">Not connected</span>
                 )}
               </div>
             ))}
@@ -643,7 +649,7 @@ export function OwnerYoupiReconciliationPanel({
           </div>
           {data && !data.statementImportConfigured && (
             <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
-              Requires Server Admin Sync Token
+              Platform Statement Sync Inactive
             </span>
           )}
         </div>
@@ -676,8 +682,8 @@ export function OwnerYoupiReconciliationPanel({
                 >
                   {mappedHostels.map((m) => (
                     <option key={m.hostelId} value={m.hostelId}>
-                      {m.hostelName || m.hostelId.slice(0, 8)} — {m.externalMerchantId} / {m.externalReceivingAccountId}
-                      {m.isActive ? '' : ' (Deactivated)'}
+                      {m.hostelName || 'Hostel'} — {m.payeeVpa || 'Receiving account connected'}
+                      {m.isActive ? '' : ' (Inactive)'}
                     </option>
                   ))}
                 </select>
@@ -722,7 +728,7 @@ export function OwnerYoupiReconciliationPanel({
               <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-center gap-2">
                 <Clock size={14} className="shrink-0 text-amber-600" />
                 <span>
-                  CSV import from StayKosh requires server gateway activation and <code>YOUPI_PG_ADMIN_TOKEN</code>. Otherwise upload CSV directly in the YouPI-PG operator console and wait for signed webhooks.
+                  Bank statement import from StayKosh requires platform gateway activation and server configuration by an administrator.
                 </span>
               </div>
             )}

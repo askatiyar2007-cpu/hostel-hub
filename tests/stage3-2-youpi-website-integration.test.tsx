@@ -165,6 +165,7 @@ class InMemoryStage32Db {
   }
 
   asSupabaseClient(): SupabaseClient {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
     const db = this;
 
     const getCollection = (table: string): Array<Record<string, unknown>> => {
@@ -889,17 +890,13 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
                 hostelId: HOSTEL_A,
                 hostelName: 'Hostel Alpha',
                 configured: true,
-                hostelAccountId: 'acc_1',
-                externalMerchantId: MERCH_A_ID,
-                externalReceivingAccountId: RA_A_ID,
+                merchantConnected: true,
+                receivingAccountConnected: true,
+                paymentNotificationsConnected: true,
                 paymentMethodId: 'pm_upi_1',
                 payeeVpa: 'alpha@icici',
                 payeeName: 'Hostel Alpha',
-                credentialKeyId: 'yp_test_stage32a',
                 credentialEnvironment: 'TEST',
-                hasApiKey: true,
-                hasWebhookSecret: true,
-                hasPreviousWebhookSecret: false,
                 isActive: true,
                 updatedAt: '2026-12-06T12:00:00Z',
               },
@@ -914,17 +911,13 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
               hostelId: HOSTEL_A,
               hostelName: 'Hostel Alpha',
               configured: parsedBody?.isActive !== false,
-              hostelAccountId: 'acc_1',
-              externalMerchantId: MERCH_A_ID,
-              externalReceivingAccountId: RA_A_ID,
+              merchantConnected: true,
+              receivingAccountConnected: true,
+              paymentNotificationsConnected: true,
               paymentMethodId: 'pm_upi_1',
               payeeVpa: 'alpha@icici',
               payeeName: 'Hostel Alpha',
-              credentialKeyId: 'yp_test_stage32a',
               credentialEnvironment: 'TEST',
-              hasApiKey: true,
-              hasWebhookSecret: true,
-              hasPreviousWebhookSecret: false,
               isActive: Boolean(parsedBody?.isActive ?? true),
               updatedAt: '2026-12-06T12:30:00Z',
             },
@@ -952,24 +945,29 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       );
 
       await waitFor(() => {
-        expect(screen.getByDisplayValue(MERCH_A_ID)).toBeTruthy();
+        expect(screen.getByDisplayValue('alpha@icici')).toBeTruthy();
       });
 
-      // Secret inputs remain empty; real credentials NEVER leak into DOM
+      // Internal merchant IDs, receiving-account IDs, secrets, and Cashfree controls NEVER appear in owner UI
+      expect(container.innerHTML).not.toContain(MERCH_A_ID);
+      expect(container.innerHTML).not.toContain(RA_A_ID);
       expect(container.innerHTML).not.toContain(API_KEY_A);
       expect(container.innerHTML).not.toContain(WH_SECRET_A);
+      expect(container.innerHTML).not.toContain('CASHFREE_PG');
       expect(screen.getByText(/Central Gmail OAuth V2/i)).toBeTruthy();
       expect(screen.getByText(/Google Verification Disclosure/i)).toBeTruthy();
       expect(screen.getByText(/zero passwords/i)).toBeTruthy();
 
-      // Save mapping without touching secret inputs -> omits blank apiKey/webhookSecret from payload
-      fireEvent.click(screen.getByRole('button', { name: /Save YouPI Hostel Mapping/i }));
+      // Save UPI settings -> submits owner UPI display settings without merchant IDs or credentials
+      fireEvent.click(screen.getByRole('button', { name: /Save UPI Settings/i }));
       await waitFor(() => {
         const postCall = fetchCalls.find((c) => c.method === 'POST');
         expect(postCall).toBeTruthy();
         expect(postCall!.body).not.toHaveProperty('apiKey');
         expect(postCall!.body).not.toHaveProperty('webhookSecret');
-        expect(postCall!.body?.externalMerchantId).toBe(MERCH_A_ID);
+        expect(postCall!.body).not.toHaveProperty('externalMerchantId');
+        expect(postCall!.body).not.toHaveProperty('externalReceivingAccountId');
+        expect(postCall!.body?.payeeVpa).toBe('alpha@icici');
       });
 
       // Click Deactivate -> submits isActive: false
@@ -977,6 +975,7 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       await waitFor(() => {
         const deactivateCall = fetchCalls.filter((c) => c.method === 'POST')[1];
         expect(deactivateCall?.body?.isActive).toBe(false);
+        expect(deactivateCall?.body).not.toHaveProperty('externalMerchantId');
       });
 
       vi.unstubAllGlobals();
@@ -1000,8 +999,11 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
                   hostelId: HOSTEL_A,
                   hostelName: 'Hostel Alpha',
                   configured: true,
-                  externalMerchantId: MERCH_A_ID,
-                  externalReceivingAccountId: RA_A_ID,
+                  merchantConnected: true,
+                  receivingAccountConnected: true,
+                  paymentNotificationsConnected: true,
+                  payeeVpa: 'alpha@icici',
+                  payeeName: 'Hostel Alpha',
                   isActive: true,
                 },
               ],
@@ -1045,8 +1047,6 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
                   currency: 'INR',
                   utr: '412345678901',
                   upiTrRef: 'YP_TR_1',
-                  externalMerchantId: MERCH_A_ID,
-                  externalReceivingAccountId: RA_A_ID,
                   clientChannel: 'WEB',
                   expiresAt: null,
                   observedAt: '2026-12-06T12:00:00Z',
@@ -1083,8 +1083,6 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
                   currency: 'INR',
                   utr: null,
                   upiTrRef: 'YP_TR_2',
-                  externalMerchantId: MERCH_A_ID,
-                  externalReceivingAccountId: RA_A_ID,
                   clientChannel: 'WEB',
                   expiresAt: null,
                   observedAt: null,
@@ -1160,6 +1158,11 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
         expect(screen.getByText(/Batch Reconciled \(imp_ui_1\)/i)).toBeTruthy();
         expect(onUpdated).toHaveBeenCalled();
       });
+
+      const bodyText = document.body.textContent ?? '';
+      expect(bodyText).not.toContain(MERCH_A_ID);
+      expect(bodyText).not.toContain(RA_A_ID);
+      expect(bodyText).not.toContain('YOUPI_PG_ADMIN_TOKEN');
 
       vi.unstubAllGlobals();
     });
