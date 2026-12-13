@@ -48,6 +48,7 @@ export interface ActiveCheckoutOrderState {
   upiUri: string | null;
   upiTrRef: string | null;
   payeeName: string | null;
+  payeeVpa: string | null;
   checkoutUrl: string | null;
   externalProvider?: string | null;
   providerPaymentLinks?: Record<string, string> | null;
@@ -78,6 +79,34 @@ interface StudentYoupiCheckoutDialogProps {
   onPaymentStateChanged: () => Promise<void> | void;
 }
 
+function getOrderIdentityKey(
+  item:
+    | Pick<ActiveCheckoutOrderState, 'paymentOrderId' | 'merchantOrderId' | 'paymentId'>
+    | Pick<StudentYoupiOrderSummary, 'paymentOrderId' | 'merchantOrderId' | 'paymentId'>
+    | null
+    | undefined
+): string | null {
+  if (!item) return null;
+  return item.paymentOrderId || item.merchantOrderId || item.paymentId || null;
+}
+
+function parseUpiUriPayeeInfo(upiUri: string | null | undefined): {
+  payeeVpa: string | null;
+  payeeName: string | null;
+} {
+  if (!upiUri || typeof upiUri !== 'string') {
+    return { payeeVpa: null, payeeName: null };
+  }
+  try {
+    const parsed = new URL(upiUri);
+    const pa = parsed.searchParams.get('pa')?.trim() || null;
+    const pn = parsed.searchParams.get('pn')?.trim() || null;
+    return { payeeVpa: pa, payeeName: pn };
+  } catch {
+    return { payeeVpa: null, payeeName: null };
+  }
+}
+
 function fromSummary(summary: StudentYoupiOrderSummary): ActiveCheckoutOrderState {
   return {
     paymentId: summary.paymentId,
@@ -100,6 +129,7 @@ function fromSummary(summary: StudentYoupiOrderSummary): ActiveCheckoutOrderStat
     upiUri: null,
     upiTrRef: summary.upiTrRef,
     payeeName: null,
+    payeeVpa: null,
     checkoutUrl: null,
     utr: summary.utr,
     failureReason: summary.failureReason,
@@ -118,6 +148,24 @@ function mergeOrderResponse(
     typeof json.settled === 'boolean'
       ? json.settled
       : gwStatus === 'RECONCILED' && json.settlementState === 'RECONCILED';
+  const isPayableOpen = gwStatus === 'INITIATED' || gwStatus === 'PENDING';
+
+  const incomingUpiUri =
+    typeof json.upiUri === 'string' && json.upiUri.trim() ? json.upiUri.trim() : null;
+  const resolvedUpiUri = isPayableOpen
+    ? incomingUpiUri ?? prev?.upiUri ?? null
+    : json.upiUri === null
+    ? null
+    : incomingUpiUri ?? null;
+
+  const parsedUpi = parseUpiUriPayeeInfo(resolvedUpiUri);
+  const incomingPayeeName =
+    typeof json.payeeName === 'string' && json.payeeName.trim() ? json.payeeName.trim() : null;
+  const incomingPayeeVpa =
+    typeof json.payeeVpa === 'string' && json.payeeVpa.trim() ? json.payeeVpa.trim() : null;
+  const incomingCheckoutUrl =
+    typeof json.checkoutUrl === 'string' && json.checkoutUrl.trim() ? json.checkoutUrl.trim() : null;
+
   return {
     paymentId: String(json.paymentId || prev?.paymentId || ''),
     feeId: String(json.feeId || prev?.feeId || fallbackFeeId),
@@ -154,24 +202,20 @@ function mergeOrderResponse(
     isSettled: settled,
     amount: String(json.amount || prev?.amount || '0.00'),
     amountPaise: String(json.amountPaise || prev?.amountPaise || '0'),
-    upiUri:
-      json.upiUri !== undefined
-        ? (json.upiUri as string | null)
-        : prev?.upiUri ?? null,
+    upiUri: resolvedUpiUri,
     upiTrRef: (json.upiTrRef as string | null) ?? prev?.upiTrRef ?? null,
-    payeeName: (json.payeeName as string | null) ?? prev?.payeeName ?? null,
-    checkoutUrl:
-      json.checkoutUrl !== undefined
-        ? (json.checkoutUrl as string | null)
-        : prev?.checkoutUrl ?? null,
+    payeeName: incomingPayeeName ?? parsedUpi.payeeName ?? prev?.payeeName ?? null,
+    payeeVpa: incomingPayeeVpa ?? parsedUpi.payeeVpa ?? prev?.payeeVpa ?? null,
+    checkoutUrl: isPayableOpen ? incomingCheckoutUrl ?? prev?.checkoutUrl ?? null : null,
     externalProvider:
       typeof json.externalProvider === 'string'
         ? json.externalProvider
         : prev?.externalProvider ?? null,
-    providerPaymentLinks:
-      json.providerPaymentLinks && typeof json.providerPaymentLinks === 'object'
+    providerPaymentLinks: isPayableOpen
+      ? json.providerPaymentLinks && typeof json.providerPaymentLinks === 'object'
         ? (json.providerPaymentLinks as Record<string, string>)
-        : prev?.providerPaymentLinks ?? null,
+        : prev?.providerPaymentLinks ?? null
+      : null,
     utr: (json.utr as string | null) ?? prev?.utr ?? null,
     failureReason: (json.failureReason as string | null) ?? prev?.failureReason ?? null,
     expiresAt: (json.expiresAt as string | null) ?? prev?.expiresAt ?? null,
@@ -195,18 +239,71 @@ export function StudentYoupiCheckoutDialog({
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
 
   const createAttemptIdemRef = useRef<string>('');
+  const feeRef = useRef(fee);
+  feeRef.current = fee;
+  const onPaymentStateChangedRef = useRef(onPaymentStateChanged);
+  onPaymentStateChangedRef.current = onPaymentStateChanged;
+  const latestOrderRef = useRef<ActiveCheckoutOrderState | null>(null);
+  latestOrderRef.current = order;
+
+  const syncInFlightRef = useRef(false);
+  const actionInFlightRef = useRef(false);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const expirySyncKeyRef = useRef<string | null>(null);
+  const prevSessionRef = useRef<{ open: boolean; feeId: string | null; orderKey: string | null }>({
+    open: false,
+    feeId: null,
+    orderKey: null,
+  });
+
+  const setStableOrder = useCallback(
+    (
+      updater:
+        | ActiveCheckoutOrderState
+        | null
+        | ((prev: ActiveCheckoutOrderState | null) => ActiveCheckoutOrderState | null)
+    ) => {
+      setOrder((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        latestOrderRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
 
   const syncOrderStatus = useCallback(
     async (orderKey: string, silent = false) => {
-      if (!fee || !orderKey) return;
+      const currentFee = feeRef.current;
+      if (!currentFee || !orderKey) return;
+      if (silent && (syncInFlightRef.current || actionInFlightRef.current)) return;
+
+      syncInFlightRef.current = true;
       if (!silent) {
         setBusyAction('sync');
         setErrorBanner(null);
       }
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (controller) {
+        if (silent && pollAbortRef.current) {
+          pollAbortRef.current.abort();
+        }
+        pollAbortRef.current = controller;
+      }
+      const timeoutId = controller
+        ? setTimeout(() => {
+            controller.abort();
+          }, 15_000)
+        : null;
+
       try {
         const res = await fetch(
           `/api/payments/youpi/orders/${encodeURIComponent(orderKey)}/status?sync=true`,
-          { credentials: 'same-origin' }
+          {
+            credentials: 'same-origin',
+            ...(controller ? { signal: controller.signal } : {}),
+          }
         );
         const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         if (!res.ok) {
@@ -216,90 +313,198 @@ export function StudentYoupiCheckoutDialog({
           );
         }
 
-        setNetworkWarning(null);
-        let settledNow = false;
-        setOrder((prev) => {
-          const next = mergeOrderResponse(prev, json, fee.id);
-          settledNow = next.isSettled;
-          return next;
+        const prevStatus = latestOrderRef.current?.gatewayStatus || null;
+        let nextOrder: ActiveCheckoutOrderState | null = null;
+        setStableOrder((prev) => {
+          nextOrder = mergeOrderResponse(prev, json, currentFee.id);
+          return nextOrder;
         });
 
-        if (settledNow || json.gatewayStatus === 'RECONCILED') {
+        setNetworkWarning(null);
+        const nextStatus = (nextOrder as ActiveCheckoutOrderState | null)?.gatewayStatus || null;
+        const settledNow = Boolean((nextOrder as ActiveCheckoutOrderState | null)?.isSettled);
+
+        if (settledNow || nextStatus === 'RECONCILED') {
           toast.success('Rent payment confirmed and reconciled!');
-          await onPaymentStateChanged();
-        } else if (!silent) {
-          await onPaymentStateChanged();
+          await onPaymentStateChangedRef.current();
+        } else if (
+          !silent ||
+          (prevStatus !== nextStatus &&
+            ['OBSERVED_SUCCESS', 'MANUAL_REVIEW', 'EXPIRED', 'FAILED', 'CANCELLED', 'REFUNDED'].includes(
+              nextStatus || ''
+            ))
+        ) {
+          await onPaymentStateChangedRef.current();
         }
       } catch (err: unknown) {
-        // Critical recovery safety rule: never instruct student to pay again if status check fails/times out
-        const message =
-          err instanceof Error ? err.message : 'Unable to reach server for status check.';
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        const message = isAbort
+          ? 'Status check timed out waiting for gateway response.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to reach server for status check.';
+        // Keep existing QR intact and show calm Retry Status action without regenerating the order
         setNetworkWarning(
           `${message} Please do NOT pay again — wait a moment and click "Refresh Status" to verify your transaction safely.`
         );
       } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (controller && pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+        syncInFlightRef.current = false;
         if (!silent) setBusyAction(null);
       }
     },
-    [fee, onPaymentStateChanged]
+    [setStableOrder]
   );
 
-  // Sync or initialize state whenever dialog opens for a fee
+  const feeId = fee?.id ?? null;
+  const existingOrderKey = getOrderIdentityKey(existingOrder);
+
+  // Sync or initialize state only when dialog opens, switches fee, or switches to a distinct external order
   useEffect(() => {
-    if (!open || !fee) {
-      setOrder(null);
+    if (!open || !feeId) {
+      if (pollAbortRef.current) {
+        pollAbortRef.current.abort();
+        pollAbortRef.current = null;
+      }
+      syncInFlightRef.current = false;
+      actionInFlightRef.current = false;
+      expirySyncKeyRef.current = null;
+      prevSessionRef.current = { open: false, feeId: null, orderKey: null };
+      setStableOrder(null);
+      setBusyAction(null);
       setNetworkWarning(null);
       setErrorBanner(null);
       return;
     }
 
-    createAttemptIdemRef.current = `sk_web_${fee.id.slice(0, 8)}_${Date.now()}`;
-    if (existingOrder) {
-      const initial = fromSummary(existingOrder);
-      setOrder(initial);
-      const key = existingOrder.paymentOrderId || existingOrder.merchantOrderId || existingOrder.paymentId;
-      if (key && existingOrder.gatewayStatus !== 'RECONCILED' && existingOrder.gatewayStatus !== 'REFUNDED') {
-        syncOrderStatus(key, true);
-      }
-    } else {
-      setOrder(null);
-    }
-  }, [open, fee, existingOrder, syncOrderStatus]);
+    const prevSession = prevSessionRef.current;
+    const isFreshOpenOrFeeSwitch = !prevSession.open || prevSession.feeId !== feeId;
 
-  // Bounded live countdown for open PENDING orders
+    if (isFreshOpenOrFeeSwitch) {
+      prevSessionRef.current = { open: true, feeId, orderKey: existingOrderKey };
+      expirySyncKeyRef.current = null;
+      createAttemptIdemRef.current = `sk_web_${feeId.slice(0, 8)}_${Date.now()}`;
+      if (existingOrder) {
+        const initial = fromSummary(existingOrder);
+        setStableOrder(initial);
+        if (
+          existingOrderKey &&
+          existingOrder.gatewayStatus !== 'RECONCILED' &&
+          existingOrder.gatewayStatus !== 'REFUNDED'
+        ) {
+          void syncOrderStatus(existingOrderKey, true);
+        }
+      } else {
+        setStableOrder(null);
+      }
+      return;
+    }
+
+    // Same dialog session & feeId stayed open across parent re-renders: never wipe active QR
+    const currentOrder = latestOrderRef.current;
+    const currentOrderKey = getOrderIdentityKey(currentOrder);
+
+    if (existingOrder && existingOrderKey && existingOrderKey !== currentOrderKey) {
+      prevSessionRef.current = { open: true, feeId, orderKey: existingOrderKey };
+      expirySyncKeyRef.current = null;
+      setStableOrder(fromSummary(existingOrder));
+      if (
+        existingOrder.gatewayStatus !== 'RECONCILED' &&
+        existingOrder.gatewayStatus !== 'REFUNDED'
+      ) {
+        void syncOrderStatus(existingOrderKey, true);
+      }
+      return;
+    }
+
+    if (existingOrder && currentOrder && existingOrderKey === currentOrderKey) {
+      prevSessionRef.current.orderKey = existingOrderKey;
+      if (
+        existingOrder.gatewayStatus !== currentOrder.gatewayStatus ||
+        existingOrder.utr !== currentOrder.utr ||
+        existingOrder.isSettled !== currentOrder.isSettled
+      ) {
+        setStableOrder((prev) =>
+          prev
+            ? mergeOrderResponse(
+                prev,
+                {
+                  paymentId: existingOrder.paymentId,
+                  feeId: existingOrder.feeId,
+                  paymentOrderId: existingOrder.paymentOrderId,
+                  merchantOrderId: existingOrder.merchantOrderId,
+                  attemptId: existingOrder.attemptId,
+                  attemptNumber: existingOrder.attemptNumber,
+                  status: existingOrder.localStatus,
+                  gatewayStatus: existingOrder.gatewayStatus,
+                  settlementState: existingOrder.settlementState,
+                  reservationHeld: existingOrder.reservationHeld,
+                  isUncertain: existingOrder.isUncertain,
+                  awaitingReconciliation: existingOrder.awaitingReconciliation,
+                  canRetry: existingOrder.canRetry,
+                  canCancel: existingOrder.canCancel,
+                  settled: existingOrder.isSettled,
+                  amount: existingOrder.amount,
+                  amountPaise: existingOrder.amountPaise,
+                  upiTrRef: existingOrder.upiTrRef,
+                  utr: existingOrder.utr,
+                  failureReason: existingOrder.failureReason,
+                  expiresAt: existingOrder.expiresAt,
+                  reconciledAt: existingOrder.reconciledAt,
+                },
+                feeId
+              )
+            : prev
+        );
+      }
+    }
+  }, [open, feeId, existingOrder, existingOrderKey, setStableOrder, syncOrderStatus]);
+
+  const activeOrderKey = getOrderIdentityKey(order);
+  const activeGatewayStatus = order?.gatewayStatus ?? null;
+  const isPollableStatus = Boolean(
+    activeGatewayStatus &&
+      [
+        'INITIATED',
+        'PENDING',
+        'PROCESSING',
+        'PENDING_VERIFICATION',
+        'OBSERVED_SUCCESS',
+      ].includes(activeGatewayStatus)
+  );
+
+  // Bounded live countdown for open PENDING orders (single confirmation check when timer hits 0)
   useEffect(() => {
-    if (!open || !order?.expiresAt || order.gatewayStatus !== 'PENDING') {
+    if (!open || !order?.expiresAt || activeGatewayStatus !== 'PENDING') {
       setSecondsLeft(null);
       return;
     }
+    const expiresMs = Date.parse(order.expiresAt);
     const updateTick = () => {
-      const diff = Math.max(0, Math.floor((Date.parse(order.expiresAt!) - Date.now()) / 1000));
+      const diff = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
       setSecondsLeft(Number.isFinite(diff) ? diff : null);
+      if (diff === 0 && activeOrderKey && expirySyncKeyRef.current !== activeOrderKey) {
+        expirySyncKeyRef.current = activeOrderKey;
+        void syncOrderStatus(activeOrderKey, true);
+      }
     };
     updateTick();
     const timer = setInterval(updateTick, 1000);
     return () => clearInterval(timer);
-  }, [open, order?.expiresAt, order?.gatewayStatus]);
+  }, [open, order?.expiresAt, activeGatewayStatus, activeOrderKey, syncOrderStatus]);
 
-  // Bounded periodic sync while waiting on in-flight PENDING/PROCESSING/OBSERVED_SUCCESS/PENDING_VERIFICATION
+  // Independent polling interval keyed only on primitives so status updates never reset QR or interval
   useEffect(() => {
-    if (!open || !order) return;
-    const key = order.paymentOrderId || order.merchantOrderId || order.paymentId;
-    if (!key) return;
-    const pollable = [
-      'INITIATED',
-      'PENDING',
-      'PROCESSING',
-      'PENDING_VERIFICATION',
-      'OBSERVED_SUCCESS',
-    ].includes(order.gatewayStatus || '');
-    if (!pollable) return;
+    if (!open || !feeId || !activeOrderKey || !isPollableStatus) return;
 
     const timer = setInterval(() => {
-      syncOrderStatus(key, true);
+      void syncOrderStatus(activeOrderKey, true);
     }, 5000);
     return () => clearInterval(timer);
-  }, [open, order, syncOrderStatus]);
+  }, [open, feeId, activeOrderKey, isPollableStatus, syncOrderStatus]);
 
   if (!fee) return null;
 
@@ -308,6 +513,18 @@ export function StudentYoupiCheckoutDialog({
       toast.error('Only positive outstanding rent ledger balances can be paid online.');
       return;
     }
+    if (actionInFlightRef.current) return;
+    const current = latestOrderRef.current;
+    if (
+      current &&
+      ['INITIATED', 'PENDING', 'PROCESSING', 'PENDING_VERIFICATION', 'OBSERVED_SUCCESS'].includes(
+        current.gatewayStatus || ''
+      )
+    ) {
+      return;
+    }
+
+    actionInFlightRef.current = true;
     setBusyAction('create');
     setErrorBanner(null);
     setNetworkWarning(null);
@@ -376,20 +593,21 @@ export function StudentYoupiCheckoutDialog({
           upiUri: null,
           upiTrRef: null,
           payeeName: null,
+          payeeVpa: null,
           checkoutUrl: null,
           utr: null,
           failureReason: null,
           expiresAt: null,
           reconciledAt: null,
         };
-        setOrder(heldFallback);
+        setStableOrder(heldFallback);
         setNetworkWarning(
           `${(typeof json.error === 'string' && json.error) || 'Gateway confirmation timed out.'} Do NOT pay again — use Refresh Status below.`
         );
         if (holdKey) {
           await syncOrderStatus(holdKey, true);
         }
-        await onPaymentStateChanged();
+        await onPaymentStateChangedRef.current();
         return;
       }
 
@@ -400,22 +618,26 @@ export function StudentYoupiCheckoutDialog({
       }
 
       const next = mergeOrderResponse(null, json, fee.id);
-      setOrder(next);
+      prevSessionRef.current.orderKey = getOrderIdentityKey(next);
+      expirySyncKeyRef.current = null;
+      setStableOrder(next);
       toast.success('UPI payment session ready. Scan QR or launch your UPI app.');
-      await onPaymentStateChanged();
+      void onPaymentStateChangedRef.current();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to start payment';
       setErrorBanner(message);
       toast.error(message);
     } finally {
+      actionInFlightRef.current = false;
       setBusyAction(null);
     }
   };
 
   const handleCustomerSubmitted = async () => {
-    if (!order) return;
-    const key = order.paymentOrderId || order.merchantOrderId || order.paymentId;
+    if (!order || actionInFlightRef.current) return;
+    const key = getOrderIdentityKey(order);
     if (!key) return;
+    actionInFlightRef.current = true;
     setBusyAction('submitted');
     setErrorBanner(null);
     try {
@@ -435,7 +657,7 @@ export function StudentYoupiCheckoutDialog({
         );
       }
 
-      setOrder((prev) =>
+      setStableOrder((prev) =>
         mergeOrderResponse(
           prev,
           {
@@ -451,21 +673,23 @@ export function StudentYoupiCheckoutDialog({
         )
       );
       toast.success('Payment submitted for bank verification. Please do not pay again.');
-      await onPaymentStateChanged();
+      await onPaymentStateChangedRef.current();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to update submission status';
       setNetworkWarning(
         `${message} If money left your bank account, do NOT pay again — use Refresh Status below.`
       );
     } finally {
+      actionInFlightRef.current = false;
       setBusyAction(null);
     }
   };
 
   const handleRetryOrder = async () => {
-    if (!order) return;
-    const key = order.paymentOrderId || order.merchantOrderId || order.paymentId;
+    if (!order || actionInFlightRef.current) return;
+    const key = getOrderIdentityKey(order);
     if (!key) return;
+    actionInFlightRef.current = true;
     setBusyAction('retry');
     setErrorBanner(null);
     setNetworkWarning(null);
@@ -485,22 +709,25 @@ export function StudentYoupiCheckoutDialog({
         throw new Error((typeof json.error === 'string' && json.error) || 'Retry not permitted right now.');
       }
 
-      setOrder((prev) => mergeOrderResponse(prev, json, fee.id));
+      expirySyncKeyRef.current = null;
+      setStableOrder((prev) => mergeOrderResponse(prev, json, fee.id));
       toast.success('Fresh UPI payment attempt created.');
-      await onPaymentStateChanged();
+      void onPaymentStateChangedRef.current();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Retry failed';
       setErrorBanner(message);
       toast.error(message);
     } finally {
+      actionInFlightRef.current = false;
       setBusyAction(null);
     }
   };
 
   const handleCancelOrder = async () => {
-    if (!order) return;
-    const key = order.paymentOrderId || order.merchantOrderId || order.paymentId;
+    if (!order || actionInFlightRef.current) return;
+    const key = getOrderIdentityKey(order);
     if (!key) return;
+    actionInFlightRef.current = true;
     setBusyAction('cancel');
     setErrorBanner(null);
     try {
@@ -514,14 +741,15 @@ export function StudentYoupiCheckoutDialog({
       if (!res.ok) {
         throw new Error((typeof json.error === 'string' && json.error) || 'Unable to cancel order.');
       }
-      setOrder((prev) => mergeOrderResponse(prev, { ...json, upiUri: null }, fee.id));
+      setStableOrder((prev) => mergeOrderResponse(prev, { ...json, upiUri: null }, fee.id));
       toast.success('Open payment session cancelled.');
-      await onPaymentStateChanged();
+      await onPaymentStateChangedRef.current();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Cancel failed';
       setErrorBanner(message);
       toast.error(message);
     } finally {
+      actionInFlightRef.current = false;
       setBusyAction(null);
     }
   };
@@ -572,12 +800,30 @@ export function StudentYoupiCheckoutDialog({
           </div>
 
           {networkWarning && (
-            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
-              <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
-              <div>
-                <p className="font-bold">Verification Recovery Notice</p>
-                <p className="mt-0.5">{networkWarning}</p>
+            <div
+              data-testid="youpi-network-warning"
+              className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                <div>
+                  <p className="font-bold">Verification Recovery Notice</p>
+                  <p className="mt-0.5">{networkWarning}</p>
+                </div>
               </div>
+              {activeOrderKey && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={() => void syncOrderStatus(activeOrderKey, false)}
+                  className="shrink-0 bg-white border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold text-xs"
+                >
+                  <RefreshCw size={12} className={`mr-1.5 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
+                  Retry Status Check
+                </Button>
+              )}
             </div>
           )}
 
@@ -656,18 +902,26 @@ export function StudentYoupiCheckoutDialog({
                   : 'bg-amber-50 border-amber-200 text-amber-900'
               }`}
             >
-              <div className="flex items-center gap-2 font-bold text-sm">
-                {gwStatus === 'MANUAL_REVIEW' ? (
-                  <ShieldAlert size={18} className="text-rose-600" />
-                ) : (
-                  <Clock size={18} className="text-amber-600" />
-                )}
-                <span>
-                  {gwStatus === 'OBSERVED_SUCCESS'
-                    ? 'Payment Signal Observed — Final Bank Confirmation Pending'
-                    : gwStatus === 'MANUAL_REVIEW'
-                    ? 'Payment Under Manual Verification Review'
-                    : 'Payment Confirmation In Progress'}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  {gwStatus === 'MANUAL_REVIEW' ? (
+                    <ShieldAlert size={18} className="text-rose-600" />
+                  ) : (
+                    <Clock size={18} className="text-amber-600" />
+                  )}
+                  <span>
+                    {gwStatus === 'OBSERVED_SUCCESS'
+                      ? 'Payment Signal Observed — Final Bank Confirmation Pending'
+                      : gwStatus === 'MANUAL_REVIEW'
+                      ? 'Payment Under Manual Verification Review'
+                      : 'Payment Confirmation In Progress'}
+                  </span>
+                </div>
+                <span
+                  data-testid="youpi-checkout-status-badge"
+                  className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-white/80 border border-current/20"
+                >
+                  {gwStatus === 'MANUAL_REVIEW' ? 'Manual Verification' : 'Verifying payment...'}
                 </span>
               </div>
               <p className="font-semibold">
@@ -712,27 +966,64 @@ export function StudentYoupiCheckoutDialog({
           {/* State 5: Open Payable (INITIATED / PENDING) */}
           {order && (gwStatus === 'INITIATED' || gwStatus === 'PENDING') && !isUncertainHold && (
             <div className="space-y-4">
-              <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col items-center text-center space-y-3">
-                <div className="flex items-center justify-between w-full text-[11px] text-slate-600">
-                  <span className="font-semibold">
-                    Attempt #{order.attemptNumber ?? 1}
-                    {order.payeeName ? ` • ${order.payeeName}` : ''}
-                  </span>
-                  {secondsLeft !== null && (
-                    <span className="font-mono font-bold text-amber-700">
-                      Expires in {Math.floor(secondsLeft / 60)}:
-                      {String(secondsLeft % 60).padStart(2, '0')}
+              <div className="p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-[#1a3d52] bg-slate-50/70 dark:bg-white/[0.02] flex flex-col items-center text-center space-y-3">
+                <div className="flex items-center justify-between w-full gap-2 flex-wrap text-[11px] text-slate-600 dark:text-slate-300">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">
+                      Attempt #{order.attemptNumber ?? 1}
                     </span>
-                  )}
+                    <span
+                      data-testid="youpi-checkout-status-badge"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200"
+                    >
+                      <Clock size={10} /> Waiting for payment...
+                    </span>
+                  </div>
+                  <div className="min-w-[84px] text-right">
+                    {secondsLeft !== null && (
+                      <span className="font-mono font-bold text-amber-700 dark:text-amber-400">
+                        Expires in {Math.floor(secondsLeft / 60)}:
+                        {String(secondsLeft % 60).padStart(2, '0')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Payee & Payable Summary Bar */}
+                <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 text-left bg-white dark:bg-[#0e222e] rounded-lg border border-slate-200/90 dark:border-white/10 px-3 py-2">
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                      Payable Amount
+                    </div>
+                    <div className="text-sm font-black text-teal-700 dark:text-teal-400">
+                      ₹{order.amount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                      Receiving UPI / Payee
+                    </div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      {order.payeeVpa || order.payeeName || 'Verified Hostel UPI'}
+                    </div>
+                    {order.payeeVpa && order.payeeName && (
+                      <div className="text-[10px] text-slate-500 truncate">{order.payeeName}</div>
+                    )}
+                  </div>
                 </div>
 
                 {order.upiUri ? (
                   <>
-                    <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-xs">
-                      <QRCodeSVG value={order.upiUri} size={184} />
+                    <div
+                      data-testid="youpi-qr-container"
+                      className="min-h-[252px] w-full flex flex-col items-center justify-center"
+                    >
+                      <div className="p-4 bg-white rounded-2xl border-2 border-teal-200/90 shadow-xs">
+                        <QRCodeSVG value={order.upiUri} size={220} />
+                      </div>
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      Scan this QR with GPay, PhonePe, Paytm, or BHIM — or tap below on mobile.
+                    <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
+                      Scan using GPay, PhonePe, Paytm, BHIM, or any UPI app and complete payment — or tap below on mobile.
                     </p>
                     <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <a
@@ -785,7 +1076,8 @@ export function StudentYoupiCheckoutDialog({
                     )}
                   </>
                 ) : (
-                  <div className="py-3 text-slate-600 space-y-2">
+                  <div className="min-h-[252px] flex flex-col items-center justify-center py-4 text-slate-600 space-y-2">
+                    <Loader2 size={20} className="animate-spin text-teal-600" />
                     <p>Fetching live UPI QR details for your active order...</p>
                     <Button
                       type="button"
@@ -801,7 +1093,7 @@ export function StudentYoupiCheckoutDialog({
                   </div>
                 )}
 
-                <div className="w-full text-[10px] font-mono text-slate-400 flex flex-wrap justify-between gap-2 pt-1 border-t border-slate-200">
+                <div className="w-full text-[10px] font-mono text-slate-400 flex flex-wrap justify-between gap-2 pt-1 border-t border-slate-200 dark:border-white/10">
                   <span>Ref: {order.merchantOrderId}</span>
                   {order.upiTrRef && <span>TR: {order.upiTrRef}</span>}
                 </div>
@@ -831,7 +1123,7 @@ export function StudentYoupiCheckoutDialog({
                   }
                 >
                   <RefreshCw size={12} className={`mr-1 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
-                  Refresh
+                  {busyAction === 'sync' ? 'Checking...' : 'Refresh'}
                 </Button>
               </div>
 

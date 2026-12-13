@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { supabase } from '@/lib/supabase/client';
 import { useAuth } from '@/lib/auth/context';
 import { 
@@ -151,9 +151,14 @@ export default function StudentBillsPage() {
   });
   const loadYoupiAvailability = useCallback(async (
     hostelId: string,
-    feesForReturn?: StudentFeeRecord[]
+    feesForReturn?: StudentFeeRecord[],
+    options?: { silent?: boolean }
   ) => {
-    setYoupiState((prev) => ({ ...prev, loading: true, error: null }));
+    setYoupiState((prev) => ({
+      ...prev,
+      loading: options?.silent || prev.loaded ? false : true,
+      error: null,
+    }));
     try {
       const {
         data: { session },
@@ -245,12 +250,16 @@ export default function StudentBillsPage() {
   }, []);
   const [selectedFeeForYoupi, setSelectedFeeForYoupi] = useState<StudentFeeRecord | null>(null);
   const [isYoupiDialogOpen, setIsYoupiDialogOpen] = useState(false);
-  const handledYoupiReturnRef = React.useRef(false);
+  const handledYoupiReturnRef = useRef(false);
+  const hasLoadedDataRef = useRef(false);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (options?: { silent?: boolean }) => {
     if (!profile?.id && !user?.id && !profile?.email && !user?.email) return;
-    setLoading(true);
-    setFetchError(null);
+    const isBackgroundRefresh = Boolean(options?.silent) || hasLoadedDataRef.current;
+    if (!isBackgroundRefresh) {
+      setLoading(true);
+      setFetchError(null);
+    }
     try {
       const resolved = await resolveAuthoritativeStudentAllocation({
         supabase,
@@ -499,7 +508,7 @@ export default function StudentBillsPage() {
         // Non-blocking Stage 3.2 fetch: load YouPI availability & student's own gateway orders
         const resolvedHostelId =
           alloc.hostel_id || (alloc.rooms as { hostel_id?: string | null } | null)?.hostel_id || '';
-        await loadYoupiAvailability(resolvedHostelId, formattedFees);
+        await loadYoupiAvailability(resolvedHostelId, formattedFees, { silent: isBackgroundRefresh });
       } else {
         setAllocation(null);
         setPaymentMethods([]);
@@ -516,15 +525,30 @@ export default function StudentBillsPage() {
         });
       }
 
+      hasLoadedDataRef.current = true;
     } catch (err: any) {
       console.error('[StudentBills] fetchData failed:', err);
       const message = err?.message || 'Failed to load billing details';
-      setFetchError(message);
-      toast.error(message);
+      if (!isBackgroundRefresh) {
+        setFetchError(message);
+        toast.error(message);
+      }
     } finally {
-      setLoading(false);
+      if (!isBackgroundRefresh) {
+        setLoading(false);
+      }
     }
   }, [profile?.id, user?.id, profile?.email, user?.email, loadYoupiAvailability]);
+
+  const refreshYoupiBillingInBackground = useCallback(
+    () => fetchData({ silent: true }),
+    [fetchData]
+  );
+
+  const activeYoupiFee = useMemo(() => {
+    if (!selectedFeeForYoupi) return null;
+    return feesData.fees.find((f) => f.id === selectedFeeForYoupi.id) ?? selectedFeeForYoupi;
+  }, [selectedFeeForYoupi, feesData.fees]);
 
   useEffect(() => {
     fetchData();
@@ -791,7 +815,7 @@ export default function StudentBillsPage() {
           <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">Unable to load billing records</h2>
           <p className="text-sm text-slate-600 dark:text-slate-400">{fetchError}</p>
         </div>
-        <Button onClick={fetchData} className="bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-semibold">
+        <Button onClick={() => void fetchData()} className="bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-semibold">
           Retry
         </Button>
       </div>
@@ -1652,13 +1676,13 @@ export default function StudentBillsPage() {
       <StudentYoupiCheckoutDialog
         open={isYoupiDialogOpen}
         onOpenChange={setIsYoupiDialogOpen}
-        fee={selectedFeeForYoupi}
+        fee={activeYoupiFee}
         existingOrder={
-          selectedFeeForYoupi ? youpiState.ordersByFeeId[selectedFeeForYoupi.id] ?? null : null
+          activeYoupiFee ? youpiState.ordersByFeeId[activeYoupiFee.id] ?? null : null
         }
         hostelReady={youpiState.hostelReady}
         gatewayEnabled={Boolean(youpiState.gatewayEnabled && youpiState.youpiConfigured)}
-        onPaymentStateChanged={fetchData}
+        onPaymentStateChanged={refreshYoupiBillingInBackground}
       />
     </div>
   );
