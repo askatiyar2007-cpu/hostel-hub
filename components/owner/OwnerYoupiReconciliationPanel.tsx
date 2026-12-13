@@ -34,6 +34,12 @@ interface RedactedMappingItem {
   credentialEnvironment: 'LIVE' | 'TEST' | 'SANDBOX' | null;
   isActive: boolean;
   updatedAt: string | null;
+  lastVerification?: {
+    verified: boolean;
+    checkedAt: string | null;
+    status: string | null;
+    summary?: string | null;
+  } | null;
 }
 
 interface OwnerYoupiOverviewResponse {
@@ -377,13 +383,18 @@ export function OwnerYoupiReconciliationPanel({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span
+              data-testid="youpi-platform-gateway-badge"
               className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded-full border ${
                 data?.gatewayEnabled
                   ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                   : 'bg-amber-50 text-amber-800 border-amber-200'
               }`}
             >
-              {data?.gatewayEnabled ? 'YouPI Active' : 'Gateway Disabled'}
+              {data
+                ? data.gatewayEnabled
+                  ? 'Platform Gateway: Enabled'
+                  : 'Platform Gateway: Disabled'
+                : 'Platform Gateway: Checking...'}
             </span>
             <Link
               href="/owner/settings/payment-methods"
@@ -401,6 +412,16 @@ export function OwnerYoupiReconciliationPanel({
             </button>
           </div>
         </div>
+
+        {data && !data.gatewayEnabled && (
+          <div
+            data-testid="youpi-platform-disabled-notice"
+            className="p-3 rounded-lg bg-amber-50/80 border border-amber-200 text-xs text-amber-900"
+          >
+            <strong>Online Checkout Disabled (Pre-Activation):</strong> Global platform switch{' '}
+            <code>PAYMENT_GATEWAY_ENABLED</code> is off, so student online payments remain blocked even when your hostel receiving account is ready and verified.
+          </div>
+        )}
 
         {loadError && (
           <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
@@ -439,30 +460,69 @@ export function OwnerYoupiReconciliationPanel({
         {/* Hostel Mapping Summary Strip */}
         {hostelMappingsList.length > 0 && (
           <div className="flex flex-wrap gap-2 pt-1">
-            {hostelMappingsList.map((m) => (
-              <div
-                key={m.hostelId}
-                className="text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 flex items-center gap-2"
-              >
-                <span className="font-semibold text-slate-800">{m.hostelName || 'Hostel'}</span>
-                {m.receivingAccountConnected || m.configured ? (
-                  <>
-                    <span className="font-mono text-slate-600">
-                      {m.payeeVpa || 'Receiving account connected'}
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                        m.isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-                      }`}
-                    >
-                      {m.isActive ? 'Gateway Active' : 'Gateway Inactive'}
-                    </span>
-                  </>
-                ) : (
-                  <span className="text-slate-400">Not connected</span>
-                )}
-              </div>
-            ))}
+            {hostelMappingsList.map((m) => {
+              const verificationState = m.lastVerification
+                ? m.lastVerification.verified
+                  ? 'Verified'
+                  : 'Incomplete'
+                : m.merchantConnected
+                  ? 'Pending Verification'
+                  : 'Unverified';
+              const checkoutAvailable = Boolean(data?.gatewayEnabled && m.isActive && m.configured);
+              const checkoutLabel = !data?.gatewayEnabled
+                ? 'Online Checkout: Off (Global Switch Disabled)'
+                : !m.isActive
+                  ? 'Online Checkout: Off (Hostel Disabled)'
+                  : !m.configured
+                    ? 'Online Checkout: Incomplete'
+                    : 'Online Checkout: Enabled';
+
+              return (
+                <div
+                  key={m.hostelId}
+                  className="text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 flex flex-wrap items-center gap-2"
+                >
+                  <span className="font-semibold text-slate-800">{m.hostelName || 'Hostel'}</span>
+                  {m.receivingAccountConnected || m.configured ? (
+                    <>
+                      <span className="font-mono text-slate-600">
+                        {m.payeeVpa || 'Receiving account connected'}
+                      </span>
+                      <span
+                        data-testid={`hostel-activation-badge-${m.hostelId}`}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                          m.isActive ? 'bg-sky-100 text-sky-900' : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {m.isActive ? 'Hostel Activation: Enabled' : 'Hostel Activation: Disabled'}
+                      </span>
+                      <span
+                        data-testid={`hostel-verification-badge-${m.hostelId}`}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                          m.lastVerification?.verified
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-800'
+                        }`}
+                      >
+                        Merchant: {verificationState}
+                      </span>
+                      <span
+                        data-testid={`hostel-checkout-badge-${m.hostelId}`}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                          checkoutAvailable
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {checkoutLabel}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-slate-400">Not connected</span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 

@@ -25,6 +25,12 @@ export interface YoupiAdminProvisionDeps {
   getAppOrigin?: (req: NextRequest) => string;
 }
 
+function resolveReceivingAccountProviderEnvironment(
+  environment: 'LIVE' | 'TEST' | 'SANDBOX'
+): 'LIVE' | 'SANDBOX' {
+  return environment === 'LIVE' ? 'LIVE' : 'SANDBOX';
+}
+
 function safeTokenEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -330,7 +336,7 @@ export async function handleAdminYoupiProvisionPost(
             isPrimary: false,
             concurrencyMode: 'MULTI_ORDER',
             paymentMode: 'DIRECT_UPI',
-            providerEnvironment: environment === 'LIVE' ? 'LIVE' : 'SANDBOX',
+            providerEnvironment: resolveReceivingAccountProviderEnvironment(environment),
           }),
         }
       );
@@ -372,6 +378,8 @@ export async function handleAdminYoupiProvisionPost(
             isActive: true,
             isPrimary: true,
             concurrencyMode: 'MULTI_ORDER',
+            paymentMode: 'DIRECT_UPI',
+            providerEnvironment: resolveReceivingAccountProviderEnvironment(environment),
           },
           initialCredential: {
             environment: environment === 'SANDBOX' ? 'TEST' : environment,

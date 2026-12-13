@@ -7,12 +7,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Toaster } from '@/components/ui/sonner';
 import { YoupiGatewaySetupSection } from '@/components/owner/YoupiGatewaySetupSection';
+import { OwnerYoupiReconciliationPanel } from '@/components/owner/OwnerYoupiReconciliationPanel';
 import {
   handleOwnerYoupiMappingGet,
   handleOwnerYoupiMappingUpsert,
   handleYoupiCreateOrder,
 } from '@/lib/payments/youpi-handlers';
 import {
+  handleOwnerYoupiObserversGet,
   handleOwnerYoupiVerifyPost,
   handleYoupiStudentOrdersGet,
 } from '@/lib/payments/youpi-ui-handlers';
@@ -961,6 +963,15 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     expect(prov1Json.provisioned).toBe(true);
     expect(prov1Json.reusedMerchant).toBe(false);
     expect(prov1Json.mapping.externalMerchantId).toBe('merch_prov_01');
+    expect(upstreamCalls[0].url).toMatch(/\/api\/v2\/admin\/merchants$/);
+    expect(upstreamCalls[0].body.receivingAccount).toMatchObject({
+      vpa: 'sunrise.rent@okicici',
+      paymentMode: 'DIRECT_UPI',
+      providerEnvironment: 'LIVE',
+    });
+    expect(upstreamCalls[0].body.initialCredential).toMatchObject({
+      environment: 'LIVE',
+    });
     expect(JSON.stringify(prov1Json)).not.toContain('yp_live_prov0001.secretvalue1234567890abcdef');
     expect(JSON.stringify(prov1Json)).not.toContain('whsec_issued_provision_secret_01_1234567890');
     expect(JSON.stringify(prov1Json)).not.toContain(TEST_YOUPI_ADMIN_TOKEN);
@@ -991,6 +1002,12 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     expect(prov2Json.reusedMerchant).toBe(true);
     expect(prov2Json.mapping.externalMerchantId).toBe('merch_prov_01');
     expect(prov2Json.mapping.externalReceivingAccountId).toBe('ra_prov_02');
+    expect(upstreamCalls[1].url).toMatch(/\/api\/v2\/admin\/merchants\/merch_prov_01\/receiving-accounts$/);
+    expect(upstreamCalls[1].body).toMatchObject({
+      vpa: 'annex.rent@okicici',
+      paymentMode: 'DIRECT_UPI',
+      providerEnvironment: 'LIVE',
+    });
     expect(db.payment_gateway_audit_logs.filter((l) => l.action === 'ADMIN_PROVISION_YOUPI_HOSTEL')).toHaveLength(2);
 
     // Duplicate provisioning of HOSTEL_A1 with same UPI is idempotent (no new YouPI API calls!)
@@ -1660,5 +1677,335 @@ describe('Owner YouPI-PG Configuration, Verification & Admin Provisioning', () =
     });
     expect(JSON.stringify(mapGetJson.mapping.lastVerification)).not.toContain('merch_blue_sec');
     expect(JSON.stringify(mapGetJson.mapping.lastVerification)).not.toContain('ra_blue_sec');
+  });
+
+  it('11. SANDBOX provisioning preserves SANDBOX environment and DIRECT_UPI across initial and reused merchant paths', async () => {
+    const db = createInitialDb();
+    const client = createMockSupabaseClient(db);
+    const upstreamCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      upstreamCalls.push({ url, body });
+      if (url.endsWith('/api/v2/admin/merchants')) {
+        return new Response(
+          JSON.stringify({
+            merchant: { id: 'merch_sbx_01', name: body.name || 'Sandbox Hostel' },
+            receivingAccount: { id: 'ra_sbx_01', vpa: (body.receivingAccount as { vpa?: string })?.vpa },
+            credential: { apiKey: 'yp_test_sbx0001.secretvalue1234567890abcdef' },
+            webhookSecret: 'whsec_sbx_provision_secret_01_1234567890',
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/v2/admin/merchants/merch_sbx_01/receiving-accounts')) {
+        return new Response(
+          JSON.stringify({ receivingAccount: { id: 'ra_sbx_02', vpa: body.vpa } }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected' }), { status: 404 });
+    };
+
+    const sbx1 = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A1,
+          payeeVpa: 'sandbox.a1@okicici',
+          environment: 'SANDBOX',
+        }),
+      }),
+      { getServiceClient: () => client, fetchImpl: mockFetch }
+    );
+    expect(sbx1.status).toBe(201);
+    expect(upstreamCalls[0].body.receivingAccount).toMatchObject({
+      paymentMode: 'DIRECT_UPI',
+      providerEnvironment: 'SANDBOX',
+    });
+    expect(upstreamCalls[0].body.initialCredential).toMatchObject({
+      environment: 'TEST',
+    });
+
+    const sbx2 = await handleAdminYoupiProvisionPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/admin/payments/youpi-provision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${TEST_PLATFORM_SECRET}`,
+        },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A2,
+          payeeVpa: 'sandbox.a2@okicici',
+          environment: 'SANDBOX',
+        }),
+      }),
+      { getServiceClient: () => client, fetchImpl: mockFetch }
+    );
+    expect(sbx2.status).toBe(201);
+    expect(upstreamCalls[1].body).toMatchObject({
+      paymentMode: 'DIRECT_UPI',
+      providerEnvironment: 'SANDBOX',
+    });
+  });
+
+  it('12. Owner observer API redacts internal merchantId, receivingAccountId, and secrets from gmail.connection and android.devices', async () => {
+    const db = createInitialDb();
+    const client = createMockSupabaseClient(db);
+    const merchId = 'merch_obs_redacted_01';
+    const raId = 'ra_obs_redacted_01';
+    const apiKey = 'yp_live_obs01.secretkeyvalue1234567890abcdef';
+    const whSecret = 'whsec_obs_secret_value_1234567890abcdef';
+
+    db.payment_gateway_merchants.push({
+      id: 'gm-obs-1',
+      owner_id: OWNER_A,
+      provider: 'youpi',
+      external_merchant_id: merchId,
+      api_key_encrypted: encryptMerchantSecret(apiKey),
+      webhook_secret_encrypted: encryptMerchantSecret(whSecret),
+      credential_key_id: 'yp_live_obs01',
+      credential_environment: 'LIVE',
+      is_active: true,
+    });
+    db.payment_gateway_hostel_accounts.push({
+      id: 'ha-obs-1',
+      hostel_id: HOSTEL_A1,
+      owner_id: OWNER_A,
+      gateway_merchant_id: 'gm-obs-1',
+      provider: 'youpi',
+      external_merchant_id: merchId,
+      external_receiving_account_id: raId,
+      payee_vpa: 'blue.sky@ybl',
+      payee_name: 'Blue Sky',
+      is_active: true,
+      updated_at: '2026-12-13T10:00:00.000Z',
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`/api/v2/merchant/receiving-accounts/${raId}`)) {
+        return new Response(
+          JSON.stringify({
+            receivingAccount: {
+              id: raId,
+              merchantId: merchId,
+              vpa: 'blue.sky@ybl',
+              payeeName: 'Blue Sky',
+              isActive: true,
+              paymentMode: 'DIRECT_UPI',
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/v2/merchant/observers/gmail/status')) {
+        return new Response(
+          JSON.stringify({
+            oauthConfigured: true,
+            disclosures: { complianceNote: 'Restricted read-only bank alert scope.' },
+            connection: {
+              id: 'gconn_internal_1',
+              merchantId: merchId,
+              receivingAccountId: raId,
+              oauthStatus: 'CONNECTED',
+              hasRefreshToken: true,
+              isEnabled: true,
+              connectedEmail: 'owner.bluesky@gmail.com',
+              scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+              lastPolledAt: '2026-12-13T11:00:00.000Z',
+              lastObservationAt: '2026-12-13T11:05:00.000Z',
+              emailsObservedCount: 7,
+              consecutiveErrors: 0,
+              encryptedRefreshToken: 'secret_refresh_token_leak',
+              credentialKeyId: 'yp_live_obs01',
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/v2/merchant/observers/android/devices')) {
+        return new Response(
+          JSON.stringify({
+            count: 1,
+            compliance: 'NotificationListenerService only',
+            devices: [
+              {
+                id: 'dev_companion_1',
+                merchantId: merchId,
+                receivingAccountId: raId,
+                deviceName: 'Warden Pixel',
+                deviceModel: 'Pixel 7',
+                captureMode: 'NOTIFICATION_LISTENER',
+                appFlavor: 'PLAY_STORE',
+                isActive: true,
+                messagesObservedCount: 3,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected' }), { status: 404 });
+    }));
+
+    const obsRes = await handleOwnerYoupiObserversGet(
+      new NextRequest(`https://staykosh-phi.vercel.app/api/owner/payments/youpi-observers?hostelId=${HOSTEL_A1}`),
+      {
+        getAuthUser: async () => ({ id: OWNER_A, email: 'ownera@staykosh.test' }),
+        getServiceClient: () => client,
+        getBaseUrl: () => 'https://youpi-pg-api-fh0c.onrender.com',
+      }
+    );
+    expect(obsRes.status).toBe(200);
+    const rawBody = await obsRes.text();
+    const obsJson = JSON.parse(rawBody);
+
+    // Legitimate connection status, scopes, and readiness are preserved
+    expect(obsJson.gmail.oauthConfigured).toBe(true);
+    expect(obsJson.gmail.disclosures.complianceNote).toContain('Restricted read-only');
+    expect(obsJson.gmail.connection).toMatchObject({
+      oauthStatus: 'CONNECTED',
+      hasRefreshToken: true,
+      isEnabled: true,
+      connectedEmail: 'owner.bluesky@gmail.com',
+      scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+      emailsObservedCount: 7,
+      consecutiveErrors: 0,
+    });
+    expect(obsJson.android.devices[0]).toMatchObject({
+      id: 'dev_companion_1',
+      deviceName: 'Warden Pixel',
+      captureMode: 'NOTIFICATION_LISTENER',
+      isActive: true,
+    });
+
+    // Sensitive identifiers and secrets are strictly absent
+    expect(obsJson.gmail.connection).not.toHaveProperty('merchantId');
+    expect(obsJson.gmail.connection).not.toHaveProperty('receivingAccountId');
+    expect(obsJson.gmail.connection).not.toHaveProperty('id');
+    expect(obsJson.gmail.connection).not.toHaveProperty('credentialKeyId');
+    expect(obsJson.gmail.connection).not.toHaveProperty('encryptedRefreshToken');
+    expect(obsJson.android.devices[0]).not.toHaveProperty('merchantId');
+    expect(obsJson.android.devices[0]).not.toHaveProperty('receivingAccountId');
+    expect(rawBody).not.toContain(merchId);
+    expect(rawBody).not.toContain(raId);
+    expect(rawBody).not.toContain(apiKey);
+    expect(rawBody).not.toContain(whSecret);
+    expect(rawBody).not.toContain(TEST_YOUPI_ADMIN_TOKEN);
+    expect(rawBody).not.toContain('yp_live_obs01');
+    expect(rawBody).not.toContain('secret_refresh_token_leak');
+  });
+
+  it('13. Reconciliation panel separates platform gateway switch, hostel activation, and merchant verification without contradictory Active labels', async () => {
+    let gatewayEnabledFlag = false;
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          gatewayEnabled: gatewayEnabledFlag,
+          youpiConfigured: gatewayEnabledFlag,
+          statementImportConfigured: gatewayEnabledFlag,
+          schemaReady: true,
+          hostelMappings: [
+            {
+              hostelId: HOSTEL_A1,
+              hostelName: 'Blue Sky',
+              configured: true,
+              merchantConnected: true,
+              receivingAccountConnected: true,
+              paymentNotificationsConnected: true,
+              payeeVpa: '9257266461@ybl',
+              payeeName: 'Blue Sky',
+              credentialEnvironment: 'LIVE',
+              isActive: true,
+              updatedAt: '2026-12-13T10:00:00.000Z',
+              lastVerification: {
+                verified: true,
+                checkedAt: '2026-12-13T10:05:00.000Z',
+                status: 'VERIFIED',
+              },
+            },
+            {
+              hostelId: HOSTEL_A2,
+              hostelName: 'Blue Sky Annex',
+              configured: false,
+              merchantConnected: true,
+              receivingAccountConnected: true,
+              paymentNotificationsConnected: false,
+              payeeVpa: 'annex@ybl',
+              payeeName: 'Annex',
+              credentialEnvironment: 'LIVE',
+              isActive: false,
+              updatedAt: '2026-12-13T10:00:00.000Z',
+              lastVerification: null,
+            },
+          ],
+          summary: {
+            totalGatewayOrders: 0,
+            openPendingCount: 0,
+            uncertainHoldCount: 0,
+            manualReviewCount: 0,
+            reconciledCount: 0,
+            refundCount: 0,
+            failedExpiredCancelledCount: 0,
+            reconciledTotalPaise: '0',
+            reconciledTotalRupees: '0.00',
+            pendingOrHeldTotalPaise: '0',
+            pendingOrHeldTotalRupees: '0.00',
+          },
+          transactions: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    ));
+
+    const { rerender } = render(
+      <OwnerYoupiReconciliationPanel
+        hostels={[
+          { id: HOSTEL_A1, name: 'Blue Sky' },
+          { id: HOSTEL_A2, name: 'Blue Sky Annex' },
+        ]}
+        selectedHostelId={HOSTEL_A1}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-platform-gateway-badge')).toHaveTextContent('Platform Gateway: Disabled');
+    });
+    expect(screen.getByTestId('youpi-platform-disabled-notice')).toHaveTextContent(/Online Checkout Disabled/i);
+    expect(screen.getByTestId(`hostel-activation-badge-${HOSTEL_A1}`)).toHaveTextContent('Hostel Activation: Enabled');
+    expect(screen.getByTestId(`hostel-verification-badge-${HOSTEL_A1}`)).toHaveTextContent('Merchant: Verified');
+    expect(screen.getByTestId(`hostel-checkout-badge-${HOSTEL_A1}`)).toHaveTextContent(
+      'Online Checkout: Off (Global Switch Disabled)'
+    );
+    expect(screen.getByTestId(`hostel-activation-badge-${HOSTEL_A2}`)).toHaveTextContent('Hostel Activation: Disabled');
+    expect(screen.getByTestId(`hostel-verification-badge-${HOSTEL_A2}`)).toHaveTextContent(
+      'Merchant: Pending Verification'
+    );
+    expect(document.body.textContent).not.toMatch(/Gateway Active|YouPI Active|Online Checkout: Enabled/i);
+
+    gatewayEnabledFlag = true;
+    rerender(
+      <OwnerYoupiReconciliationPanel
+        hostels={[
+          { id: HOSTEL_A1, name: 'Blue Sky' },
+          { id: HOSTEL_A2, name: 'Blue Sky Annex' },
+        ]}
+        selectedHostelId={HOSTEL_A2}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-platform-gateway-badge')).toHaveTextContent('Platform Gateway: Enabled');
+    });
+    expect(screen.getByTestId(`hostel-checkout-badge-${HOSTEL_A1}`)).toHaveTextContent('Online Checkout: Enabled');
+    expect(screen.getByTestId(`hostel-checkout-badge-${HOSTEL_A2}`)).toHaveTextContent(
+      'Online Checkout: Off (Hostel Disabled)'
+    );
   });
 });

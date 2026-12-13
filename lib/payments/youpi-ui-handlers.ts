@@ -1338,6 +1338,91 @@ async function resolveOwnerYoupiObserverContext(
  * Returns server-side YouPI-PG receiving account mode (DIRECT_UPI | CASHFREE_PG),
  * Central Gmail OAuth observer connection status, and Android Companion paired devices.
  */
+function sanitizeOwnerGmailConnection(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const conn = raw as Record<string, unknown>;
+  return {
+    oauthStatus: typeof conn.oauthStatus === 'string' ? conn.oauthStatus : 'DISCONNECTED',
+    hasRefreshToken: Boolean(conn.hasRefreshToken),
+    isEnabled: Boolean(conn.isEnabled),
+    connectedEmail: typeof conn.connectedEmail === 'string' ? conn.connectedEmail : null,
+    ...(Array.isArray(conn.scopes)
+      ? { scopes: conn.scopes.filter((s): s is string => typeof s === 'string') }
+      : {}),
+    ...(conn.tokenExpiresAt !== undefined ? { tokenExpiresAt: conn.tokenExpiresAt ?? null } : {}),
+    ...(conn.consentGrantedAt !== undefined ? { consentGrantedAt: conn.consentGrantedAt ?? null } : {}),
+    ...(conn.consentRevokedAt !== undefined ? { consentRevokedAt: conn.consentRevokedAt ?? null } : {}),
+    ...(conn.lastPolledAt !== undefined ? { lastPolledAt: conn.lastPolledAt ?? null } : {}),
+    ...(conn.lastObservationAt !== undefined ? { lastObservationAt: conn.lastObservationAt ?? null } : {}),
+    ...(conn.lastError !== undefined ? { lastError: conn.lastError ?? null } : {}),
+    ...(conn.emailsObservedCount !== undefined
+      ? { emailsObservedCount: Number(conn.emailsObservedCount ?? 0) }
+      : {}),
+    ...(conn.consecutiveErrors !== undefined
+      ? { consecutiveErrors: Number(conn.consecutiveErrors ?? 0) }
+      : {}),
+  };
+}
+
+function sanitizeOwnerGmailObserverState(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const gmail = raw as Record<string, unknown>;
+  const disclosuresObj =
+    gmail.disclosures && typeof gmail.disclosures === 'object'
+      ? (gmail.disclosures as Record<string, unknown>)
+      : null;
+
+  return {
+    ...(gmail.oauthConfigured !== undefined ? { oauthConfigured: Boolean(gmail.oauthConfigured) } : {}),
+    ...(disclosuresObj ? { disclosures: disclosuresObj } : {}),
+    connection: sanitizeOwnerGmailConnection(gmail.connection),
+    ...(Array.isArray(gmail.connections)
+      ? {
+          connections: gmail.connections
+            .map((entry) => sanitizeOwnerGmailConnection(entry))
+            .filter((entry): entry is Record<string, unknown> => entry !== null),
+        }
+      : {}),
+  };
+}
+
+function sanitizeOwnerAndroidDevice(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const dev = raw as Record<string, unknown>;
+  return {
+    id: typeof dev.id === 'string' ? dev.id : null,
+    deviceName: typeof dev.deviceName === 'string' ? dev.deviceName : 'Android Device',
+    deviceModel: typeof dev.deviceModel === 'string' ? dev.deviceModel : null,
+    captureMode: typeof dev.captureMode === 'string' ? dev.captureMode : 'NOTIFICATION_LISTENER',
+    appFlavor: typeof dev.appFlavor === 'string' ? dev.appFlavor : 'PLAY_STORE',
+    isActive: Boolean(dev.isActive),
+    ...(dev.consentGrantedAt !== undefined ? { consentGrantedAt: dev.consentGrantedAt ?? null } : {}),
+    ...(dev.revokedAt !== undefined ? { revokedAt: dev.revokedAt ?? null } : {}),
+    ...(dev.revokedReason !== undefined ? { revokedReason: dev.revokedReason ?? null } : {}),
+    ...(dev.lastHeartbeatAt !== undefined ? { lastHeartbeatAt: dev.lastHeartbeatAt ?? null } : {}),
+    ...(dev.lastObservationAt !== undefined ? { lastObservationAt: dev.lastObservationAt ?? null } : {}),
+    ...(dev.lastError !== undefined ? { lastError: dev.lastError ?? null } : {}),
+    ...(dev.messagesObservedCount !== undefined
+      ? { messagesObservedCount: Number(dev.messagesObservedCount ?? 0) }
+      : {}),
+  };
+}
+
+function sanitizeOwnerAndroidObserverState(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const android = raw as Record<string, unknown>;
+  const devices = Array.isArray(android.devices)
+    ? android.devices
+        .map((dev) => sanitizeOwnerAndroidDevice(dev))
+        .filter((dev): dev is Record<string, unknown> => dev !== null)
+    : [];
+  return {
+    devices,
+    count: typeof android.count === 'number' ? android.count : devices.length,
+    ...(android.compliance !== undefined ? { compliance: android.compliance } : {}),
+  };
+}
+
 export async function handleOwnerYoupiObserversGet(
   req: NextRequest,
   deps: YoupiUiRouteDeps = {}
@@ -1392,8 +1477,8 @@ export async function handleOwnerYoupiObserversGet(
       youpiConfigured: true,
       upstreamReachable: Boolean(raRes.ok || gmailRes.ok || androidRes.ok),
       receivingAccount: safeReceivingAccount,
-      gmail: gmailRes.ok ? gmailRes.data ?? null : null,
-      android: androidRes.ok ? androidRes.data ?? null : null,
+      gmail: gmailRes.ok ? sanitizeOwnerGmailObserverState(gmailRes.data) : null,
+      android: androidRes.ok ? sanitizeOwnerAndroidObserverState(androidRes.data) : null,
       errors: {
         receivingAccount: raRes.ok ? null : raRes.error || null,
         gmail: gmailRes.ok ? null : gmailRes.error || null,
