@@ -32,6 +32,7 @@ import {
   isPendingOrHeldGatewayPayment,
 } from '@/lib/payments/order-state';
 import { OwnerYoupiReconciliationPanel } from '@/components/owner/OwnerYoupiReconciliationPanel';
+import { OwnerPaymentVerificationSection } from '@/components/owner/OwnerPaymentVerificationSection';
 import type { OwnerYoupiTransactionSummary } from '@/lib/payments/youpi-ui-handlers';
 
 function chunkArray<T>(items: T[], size: number): T[][] {
@@ -1179,6 +1180,15 @@ export default function OwnerPaymentsDashboard() {
           </table>
         </div>
       </div>
+
+      {/* Stage 3.2+: Real Gmail + Android SMS Payment Observers & Verification Status */}
+      {paymentTypeFilter !== 'manual' && hostels.length > 0 && (
+        <OwnerPaymentVerificationSection
+          hostels={hostels}
+          selectedHostelId={selectedHostelId}
+          onSyncComplete={fetchData}
+        />
+      )}
 
       {/* Stage 3.2: YouPI-PG V2 Reconciliation, Manual Review & Bank Statement CSV Import */}
       {paymentTypeFilter !== 'manual' && (

@@ -32,6 +32,19 @@ import {
   syncStaykoshOrderFromYoupiDto,
   type StoredGatewayPaymentRow,
 } from './youpi-handlers';
+import {
+  handleStaykoshLocalObserverAction,
+  loadStaykoshObserverOverview,
+} from './observer-handlers';
+import {
+  GMAIL_OBSERVER_CONSENT_DISCLOSURE,
+  SMS_OBSERVER_CONSENT_DISCLOSURE,
+} from './observer-parser';
+import {
+  grantObserverConsent,
+  isMissingObserverSchemaError,
+} from './observer-matching';
+import { resolveLocalGmailOAuthConfig } from './gmail-observer';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_STATEMENT_CSV_BYTES = 2 * 1024 * 1024; // 2 MiB (matches YouPI-PG MAX_STATEMENT_BYTES)
@@ -1432,25 +1445,91 @@ export async function handleOwnerYoupiObserversGet(
     if (!authUser) {
       return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
     }
-    const hostelId = new URL(req.url).searchParams.get('hostelId')?.trim() || '';
-    if (!UUID_RE.test(hostelId)) {
-      return NextResponse.json({ error: 'Valid hostelId query parameter is required' }, { status: 400 });
+    const reqUrl = new URL(req.url);
+    const hostelIdParam = reqUrl.searchParams.get('hostelId')?.trim() || '';
+    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+
+    let targetHostelIds: string[] = [];
+    let primaryHostelId = hostelIdParam;
+
+    if (hostelIdParam === 'all') {
+      const { data: ownerHostels, error: hostelsErr } = await serviceClient
+        .from('hostels')
+        .select('id, owner_id')
+        .eq('owner_id', authUser.id);
+      if (hostelsErr) {
+        throw new Error(hostelsErr.message || 'Failed to verify owner hostels');
+      }
+      targetHostelIds = ((ownerHostels || []) as Array<{ id: string }>).map((h) => h.id);
+      primaryHostelId = targetHostelIds[0] || '';
+    } else {
+      if (!UUID_RE.test(hostelIdParam)) {
+        return NextResponse.json({ error: 'Valid hostelId query parameter is required' }, { status: 400 });
+      }
+      targetHostelIds = [hostelIdParam];
+      primaryHostelId = hostelIdParam;
     }
 
-    const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
-    const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
+    if (!primaryHostelId) {
+      const localState = await loadStaykoshObserverOverview(serviceClient, {
+        hostelIds: [],
+        ownerId: authUser.id,
+      });
+      return NextResponse.json({
+        hostelId: 'all',
+        mapped: false,
+        youpiConfigured: false,
+        upstreamReachable: false,
+        receivingAccount: null,
+        gmail: null,
+        android: null,
+        overview: localState.overview,
+      });
+    }
+
+    const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, primaryHostelId, deps);
     if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
 
+    const localGmailConfigured = resolveLocalGmailOAuthConfig(reqUrl.origin).configured;
+
     if (!ctx.runtime || !ctx.adapter) {
+      const localState = await loadStaykoshObserverOverview(serviceClient, {
+        hostelIds: targetHostelIds,
+        ownerId: authUser.id,
+      });
       return NextResponse.json({
-        hostelId,
+        hostelId: hostelIdParam,
         mapped: Boolean(ctx.runtime),
         youpiConfigured: Boolean(ctx.baseUrl),
         upstreamReachable: false,
         message: ctx.mappingMissingReason || 'YouPI-PG backend URL is not configured on StayKosh server.',
         receivingAccount: null,
-        gmail: null,
-        android: null,
+        gmail: localState.localGmailConn
+          ? {
+              oauthConfigured: localGmailConfigured,
+              disclosures: GMAIL_OBSERVER_CONSENT_DISCLOSURE,
+              connection: sanitizeOwnerGmailConnection(localState.localGmailConn),
+            }
+          : localGmailConfigured
+          ? {
+              oauthConfigured: true,
+              disclosures: GMAIL_OBSERVER_CONSENT_DISCLOSURE,
+              connection: {
+                oauthStatus: 'DISCONNECTED',
+                hasRefreshToken: false,
+                isEnabled: false,
+                connectedEmail: null,
+              },
+            }
+          : null,
+        android: localState.localDevices.length
+          ? {
+              devices: localState.localDevices,
+              count: localState.localDevices.length,
+              compliance: SMS_OBSERVER_CONSENT_DISCLOSURE,
+            }
+          : null,
+        overview: localState.overview,
       });
     }
 
@@ -1471,14 +1550,59 @@ export async function handleOwnerYoupiObserversGet(
         }
       : null;
 
+    const sanitizedUpstreamGmail = gmailRes.ok ? sanitizeOwnerGmailObserverState(gmailRes.data) : null;
+    const sanitizedUpstreamAndroid = androidRes.ok ? sanitizeOwnerAndroidObserverState(androidRes.data) : null;
+
+    const localState = await loadStaykoshObserverOverview(serviceClient, {
+      hostelIds: targetHostelIds,
+      ownerId: authUser.id,
+      upstreamGmail: sanitizedUpstreamGmail,
+      upstreamAndroid: sanitizedUpstreamAndroid,
+    });
+
+    const upstreamGmailConn =
+      (sanitizedUpstreamGmail?.connection as Record<string, unknown> | null | undefined) ?? null;
+    const mergedGmailConn =
+      localState.localGmailConn && String(localState.localGmailConn.oauthStatus || '') !== 'DISCONNECTED'
+        ? sanitizeOwnerGmailConnection(localState.localGmailConn)
+        : upstreamGmailConn || (localState.localGmailConn ? sanitizeOwnerGmailConnection(localState.localGmailConn) : null);
+
+    const effectiveGmail = sanitizedUpstreamGmail
+      ? {
+          ...sanitizedUpstreamGmail,
+          oauthConfigured: Boolean(sanitizedUpstreamGmail.oauthConfigured || localGmailConfigured),
+          connection: mergedGmailConn,
+        }
+      : localGmailConfigured || mergedGmailConn
+      ? {
+          oauthConfigured: localGmailConfigured,
+          disclosures: GMAIL_OBSERVER_CONSENT_DISCLOSURE,
+          connection: mergedGmailConn,
+        }
+      : null;
+
+    const upstreamDevices = Array.isArray(sanitizedUpstreamAndroid?.devices)
+      ? (sanitizedUpstreamAndroid.devices as Array<Record<string, unknown>>)
+      : [];
+    const mergedDevices = [...localState.localDevices, ...upstreamDevices];
+    const effectiveAndroid =
+      sanitizedUpstreamAndroid || localState.localDevices.length > 0
+        ? {
+            ...(sanitizedUpstreamAndroid || {}),
+            devices: mergedDevices,
+            count: mergedDevices.length,
+          }
+        : null;
+
     return NextResponse.json({
-      hostelId,
+      hostelId: hostelIdParam,
       mapped: true,
       youpiConfigured: true,
       upstreamReachable: Boolean(raRes.ok || gmailRes.ok || androidRes.ok),
       receivingAccount: safeReceivingAccount,
-      gmail: gmailRes.ok ? sanitizeOwnerGmailObserverState(gmailRes.data) : null,
-      android: androidRes.ok ? sanitizeOwnerAndroidObserverState(androidRes.data) : null,
+      gmail: effectiveGmail,
+      android: effectiveAndroid,
+      overview: localState.overview,
       errors: {
         receivingAccount: raRes.ok ? null : raRes.error || null,
         gmail: gmailRes.ok ? null : gmailRes.error || null,
@@ -1495,8 +1619,8 @@ export async function handleOwnerYoupiObserversGet(
 
 /**
  * POST /api/owner/payments/youpi-observers
- * Authenticated owner actions against YouPI-PG V2 (update Cashfree PG mode/Easy Split config,
- * start/poll/disconnect Gmail OAuth observer, issue/revoke Android companion device tokens).
+ * Authenticated owner actions for Gmail OAuth observer, native Android SMS/Notification devices,
+ * explicit owner consent management, and YouPI-PG V2 observer forwarding.
  */
 export async function handleOwnerYoupiObserversPost(
   req: NextRequest,
@@ -1525,6 +1649,22 @@ export async function handleOwnerYoupiObserversPost(
     const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
     if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
 
+    const origin = new URL(req.url).origin;
+    const expectedVpa = ctx.runtime?.payeeVpa || null;
+
+    const localResult = await handleStaykoshLocalObserverAction(serviceClient, {
+      action,
+      hostelId,
+      ownerId: authUser.id,
+      expectedReceivingVpa: expectedVpa,
+      body,
+      origin,
+      fetchImpl: deps.fetchImpl,
+    });
+    if (localResult.handled) {
+      return NextResponse.json(localResult.payload, { status: localResult.status });
+    }
+
     if (!ctx.runtime || !ctx.adapter) {
       return NextResponse.json(
         { error: ctx.mappingMissingReason || 'YouPI-PG backend is not configured for this hostel' },
@@ -1546,7 +1686,10 @@ export async function handleOwnerYoupiObserversPost(
         paymentMode: 'DIRECT_UPI',
       });
       if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Failed to update Direct UPI configuration' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+        return NextResponse.json(
+          { error: res.error || 'Failed to update Direct UPI configuration' },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       const raObj = res.receivingAccount ?? null;
       return NextResponse.json({
@@ -1563,13 +1706,48 @@ export async function handleOwnerYoupiObserversPost(
     }
 
     if (action === 'gmail_oauth_start') {
-      const origin = new URL(req.url).origin;
-      const returnUrl = typeof body.returnUrl === 'string' && body.returnUrl.trim()
-        ? body.returnUrl.trim()
-        : `${origin}/dashboard/owner/payments`;
+      if (body.consentAccepted === true) {
+        await grantObserverConsent(serviceClient, {
+          hostelId,
+          ownerId: authUser.id,
+          observerType: 'GMAIL',
+          consentText: `${GMAIL_OBSERVER_CONSENT_DISCLOSURE.title}: ${GMAIL_OBSERVER_CONSENT_DISCLOSURE.whyNeeded}`,
+          receivingVpa: expectedVpa,
+        });
+      } else {
+        const { data: connRow, error: connErr } = await serviceClient
+          .from('payment_observer_connections')
+          .select('consent_granted')
+          .eq('hostel_id', hostelId)
+          .eq('observer_type', 'GMAIL')
+          .maybeSingle();
+        if (
+          !connErr &&
+          !(connRow as { consent_granted?: boolean } | null)?.consent_granted
+        ) {
+          return NextResponse.json(
+            {
+              error: 'Explicit owner Gmail consent is required before connecting Google OAuth.',
+              code: 'GMAIL_CONSENT_REQUIRED',
+            },
+            { status: 403 }
+          );
+        }
+        if (connErr && !isMissingObserverSchemaError(connErr)) {
+          throw new Error(connErr.message || 'Failed validating Gmail consent');
+        }
+      }
+
+      const returnUrl =
+        typeof body.returnUrl === 'string' && body.returnUrl.trim()
+          ? body.returnUrl.trim()
+          : `${origin}/owner/settings/payment-methods`;
       const res = await ctx.adapter.startGmailOAuthV2(raId, returnUrl);
       if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Unable to start Gmail OAuth consent', ...(res.data || {}) }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+        return NextResponse.json(
+          { error: res.error || 'Unable to start Gmail OAuth consent', ...(res.data || {}) },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       return NextResponse.json({ ok: true, ...(res.data || {}) });
     }
@@ -1577,24 +1755,42 @@ export async function handleOwnerYoupiObserversPost(
     if (action === 'gmail_poll') {
       const res = await ctx.adapter.pollGmailObserverV2(raId);
       if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Unable to poll Gmail observer' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+        return NextResponse.json(
+          { error: res.error || 'Unable to poll Gmail observer' },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       return NextResponse.json({ ok: true, ...(res.data || {}) });
     }
 
     if (action === 'gmail_disconnect') {
       const res = await ctx.adapter.disconnectGmailObserverV2(raId, 'OWNER_DISCONNECTED_FROM_STAYKOSH');
-      if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Unable to disconnect Gmail observer' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+      if (!res.ok && !localResult.payload?.localDisconnected) {
+        return NextResponse.json(
+          { error: res.error || 'Unable to disconnect Gmail observer' },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       return NextResponse.json({ ok: true, ...(res.data || {}) });
     }
 
     if (action === 'android_pair_token') {
       const captureMode = body.allowedCaptureMode === 'SIDELOAD_SMS' ? 'SIDELOAD_SMS' : 'NOTIFICATION_LISTENER';
+      if (body.consentAccepted === true) {
+        await grantObserverConsent(serviceClient, {
+          hostelId,
+          ownerId: authUser.id,
+          observerType: 'ANDROID_SMS',
+          consentText: `${SMS_OBSERVER_CONSENT_DISCLOSURE.title}: ${SMS_OBSERVER_CONSENT_DISCLOSURE.whyNeeded}`,
+          receivingVpa: expectedVpa,
+        });
+      }
       const res = await ctx.adapter.createAndroidPairTokenV2(raId, captureMode);
       if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Unable to generate Android pairing token' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+        return NextResponse.json(
+          { error: res.error || 'Unable to generate Android pairing token' },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       return NextResponse.json({
         ok: true,
@@ -1608,9 +1804,32 @@ export async function handleOwnerYoupiObserversPost(
       if (!deviceId) {
         return NextResponse.json({ error: 'deviceId is required' }, { status: 400 });
       }
+      // Also revoke locally if present in payment_observer_devices
+      if (UUID_RE.test(deviceId)) {
+        const { data: localDev } = await serviceClient
+          .from('payment_observer_devices')
+          .update({
+            is_active: false,
+            permission_status: 'REVOKED',
+            device_secret_encrypted: null,
+            revoked_at: new Date().toISOString(),
+            revoked_reason: 'OWNER_REVOKED_FROM_STAYKOSH',
+          })
+          .eq('id', deviceId)
+          .eq('hostel_id', hostelId)
+          .eq('owner_id', authUser.id)
+          .select('id')
+          .maybeSingle();
+        if (localDev) {
+          return NextResponse.json({ ok: true, revoked: true });
+        }
+      }
       const res = await ctx.adapter.revokeAndroidDeviceV2(deviceId, 'OWNER_REVOKED_FROM_STAYKOSH');
       if (!res.ok) {
-        return NextResponse.json({ error: res.error || 'Unable to revoke Android device' }, { status: res.httpStatus >= 400 ? res.httpStatus : 502 });
+        return NextResponse.json(
+          { error: res.error || 'Unable to revoke Android device' },
+          { status: res.httpStatus >= 400 ? res.httpStatus : 502 }
+        );
       }
       return NextResponse.json({ ok: true, ...(res.data || {}) });
     }

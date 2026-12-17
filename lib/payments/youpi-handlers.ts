@@ -62,10 +62,15 @@ export async function getAuthenticatedUserDefault(
   req?: NextRequest
 ): Promise<{ id: string; email?: string | null } | null> {
   const supabaseAuth = createClient(req);
+  const authHeader = req?.headers?.get('authorization');
+  const bearerToken =
+    authHeader && authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
   const {
     data: { user },
     error,
-  } = await supabaseAuth.auth.getUser();
+  } = bearerToken ? await supabaseAuth.auth.getUser(bearerToken) : await supabaseAuth.auth.getUser();
   if (error || !user) return null;
   return { id: user.id, email: user.email };
 }

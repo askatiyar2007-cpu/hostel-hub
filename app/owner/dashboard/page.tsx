@@ -31,6 +31,7 @@ import { StatusBadge } from "@/components/owner/status-badge";
 import { IconWrapper } from "@/components/owner/icon-wrapper";
 import { FacilitiesSelector } from "@/components/owner/facilities-selector";
 import { OwnerHostelCard } from "@/components/owner/owner-hostel-card";
+import { OwnerPaymentVerificationSection } from "@/components/owner/OwnerPaymentVerificationSection";
 import { PageHeader } from "@/components/owner/page-header";
 import Link from "next/link";
 
@@ -478,6 +479,13 @@ export default function OwnerDashboard() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Payment Notification Observers & Verification Overview */}
+      {hostels && hostels.length > 0 && (
+        <div className="mb-8">
+          <OwnerPaymentVerificationSection hostels={hostels} compact />
+        </div>
+      )}
     </div>
   );
 }

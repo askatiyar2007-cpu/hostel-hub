@@ -175,6 +175,8 @@ export function YoupiGatewaySetupSection({
     baseUrl?: string | null;
   } | null>(null);
   const [observerBusy, setObserverBusy] = useState<string | null>(null);
+  const [gmailConsentAccepted, setGmailConsentAccepted] = useState(false);
+  const [androidConsentAccepted, setAndroidConsentAccepted] = useState(false);
 
   const hostelUpiMethods = paymentMethods.filter(
     (m) =>
@@ -567,7 +569,12 @@ export function YoupiGatewaySetupSection({
   };
 
   const handleStartGmailOAuth = async () => {
+    if (!gmailConsentAccepted) {
+      toast.error('Please review the Gmail privacy notice and check explicit consent first.');
+      return;
+    }
     const json = await runObserverAction('gmail_oauth_start', {
+      consentAccepted: true,
       returnUrl: typeof window !== 'undefined' ? window.location.href.split('?')[0] : undefined,
     });
     const authUrl = typeof json?.authorizationUrl === 'string' ? json.authorizationUrl : '';
@@ -587,14 +594,20 @@ export function YoupiGatewaySetupSection({
   const handleDisconnectGmail = async () => {
     const json = await runObserverAction('gmail_disconnect');
     if (json) {
+      setGmailConsentAccepted(false);
       toast.success('Gmail observer disconnected and OAuth token revoked.');
       await loadGatewayState();
     }
   };
 
   const handleCreateAndroidPairToken = async () => {
+    if (!androidConsentAccepted) {
+      toast.error('Please check explicit Android payment notification consent before generating a pair token.');
+      return;
+    }
     const json = await runObserverAction('android_pair_token', {
       allowedCaptureMode: androidCaptureMode,
+      consentAccepted: true,
     });
     if (json && typeof json.pairToken === 'string') {
       setPairingInfo({
@@ -1155,15 +1168,33 @@ export function YoupiGatewaySetupSection({
                     </button>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={handleStartGmailOAuth}
-                    disabled={observerBusy !== null || !observerUpstreamOk || !gmailState?.oauthConfigured}
-                    className="h-7 px-2.5 rounded bg-primary text-primary-foreground text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
-                  >
-                    <ExternalLink size={11} />{' '}
-                    {gmailState?.oauthConfigured ? 'Connect Gmail' : 'OAuth Env Not Set'}
-                  </button>
+                  <div className="space-y-2 w-full">
+                    <label className="flex items-start gap-2 text-[10px] text-muted-foreground cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={gmailConsentAccepted}
+                        onChange={(e) => setGmailConsentAccepted(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        I consent to read-only bank credit alert lookup (excludes OTPs, personal mail &amp; attachments; revocable anytime).
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleStartGmailOAuth}
+                      disabled={
+                        observerBusy !== null ||
+                        !observerUpstreamOk ||
+                        !gmailState?.oauthConfigured ||
+                        !gmailConsentAccepted
+                      }
+                      className="h-7 px-2.5 rounded bg-primary text-primary-foreground text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <ExternalLink size={11} />{' '}
+                      {gmailState?.oauthConfigured ? 'Connect Gmail' : 'OAuth Env Not Set'}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -1183,6 +1214,17 @@ export function YoupiGatewaySetupSection({
             </p>
             {mapping?.configured && (
               <div className="space-y-2">
+                <label className="flex items-start gap-2 text-[10px] text-muted-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={androidConsentAccepted}
+                    onChange={(e) => setAndroidConsentAccepted(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    I explicitly consent to capture bank/UPI credit alerts only (no OTPs/personal SMS) on this paired device.
+                  </span>
+                </label>
                 <div className="flex items-center gap-1.5">
                   <select
                     value={androidCaptureMode}
@@ -1197,7 +1239,7 @@ export function YoupiGatewaySetupSection({
                   <button
                     type="button"
                     onClick={handleCreateAndroidPairToken}
-                    disabled={observerBusy !== null || !observerUpstreamOk}
+                    disabled={observerBusy !== null || !observerUpstreamOk || !androidConsentAccepted}
                     className="h-7 px-2.5 rounded bg-slate-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                   >
                     <QrCode size={11} /> Pair Token
