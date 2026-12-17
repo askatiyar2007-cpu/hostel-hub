@@ -972,11 +972,21 @@ export default function StudentBillsPage() {
                         Boolean(summaryYoupi && (summaryYoupi.isUncertain || summaryYoupi.reservationHeld));
 
                       if (hasYoupiHold) {
+                        const smsMatched = summaryYoupi?.smsCrossVerification?.status === 'SMS_MATCHED';
                         return (
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60">
-                              <Clock size={14} />
-                              {summaryGwStatus === 'OBSERVED_SUCCESS'
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border',
+                                smsMatched
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900/60'
+                                  : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/60'
+                              )}
+                            >
+                              {smsMatched ? <CheckCircle2 size={14} /> : <Clock size={14} />}
+                              {smsMatched
+                                ? 'Bank SMS Matched — Final Confirmation Pending'
+                                : summaryGwStatus === 'OBSERVED_SUCCESS'
                                 ? 'Payment Observed — Awaiting Final Settlement'
                                 : summaryGwStatus === 'MANUAL_REVIEW'
                                 ? 'Payment Under Verification Review'
@@ -1257,8 +1267,17 @@ export default function StudentBillsPage() {
                                       {feeYoupi?.utr ? ` (UTR: ${feeYoupi.utr})` : ''}
                                     </span>
                                   ) : hasFeeYoupiHold ? (
-                                    <span className="text-amber-700 dark:text-amber-300 font-medium">
-                                      {feeGwStatus === 'OBSERVED_SUCCESS'
+                                    <span
+                                      className={cn(
+                                        'font-medium',
+                                        feeYoupi?.smsCrossVerification?.status === 'SMS_MATCHED'
+                                          ? 'text-emerald-700 dark:text-emerald-300'
+                                          : 'text-amber-700 dark:text-amber-300'
+                                      )}
+                                    >
+                                      {feeYoupi?.smsCrossVerification?.status === 'SMS_MATCHED'
+                                        ? 'Bank SMS Matched — Final payment confirmation pending'
+                                        : feeGwStatus === 'OBSERVED_SUCCESS'
                                         ? 'Payment observed — awaiting final bank confirmation'
                                         : feeGwStatus === 'MANUAL_REVIEW'
                                         ? 'Payment held for manual verification review'
@@ -1291,9 +1310,15 @@ export default function StudentBillsPage() {
                                   )}
                                   {hasFeeYoupiHold ? (
                                     <>
-                                      <span className="text-amber-700 dark:text-amber-300 font-medium text-xs flex items-center gap-1">
-                                        <Clock size={14} /> {feeGwStatus || 'Gateway Pending'}
-                                      </span>
+                                      {feeYoupi?.smsCrossVerification?.status === 'SMS_MATCHED' ? (
+                                        <span className="text-emerald-700 dark:text-emerald-300 font-semibold text-xs flex items-center gap-1">
+                                          <CheckCircle2 size={14} /> SMS Matched
+                                        </span>
+                                      ) : (
+                                        <span className="text-amber-700 dark:text-amber-300 font-medium text-xs flex items-center gap-1">
+                                          <Clock size={14} /> {feeGwStatus || 'Gateway Pending'}
+                                        </span>
+                                      )}
                                       <Button
                                         size="sm"
                                         variant="outline"

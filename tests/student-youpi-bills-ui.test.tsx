@@ -12,7 +12,12 @@ import {
   type StudentYoupiAvailabilityState,
 } from '@/components/student/StudentYoupiPayAction';
 import { StudentYoupiCheckoutDialog } from '@/components/student/StudentYoupiCheckoutDialog';
-import { handleYoupiCreateOrder, handleYoupiWebhook } from '@/lib/payments/youpi-handlers';
+import {
+  handleYoupiCreateOrder,
+  handleYoupiCustomerSubmitted,
+  handleYoupiGetOrderStatus,
+  handleYoupiWebhook,
+} from '@/lib/payments/youpi-handlers';
 import { handleYoupiStudentOrdersGet } from '@/lib/payments/youpi-ui-handlers';
 import { encryptMerchantSecret } from '@/lib/payments/credentials-crypto';
 import type { YoupiPaymentGatewayAdapter } from '@/lib/payments/youpi-adapter';
@@ -1175,5 +1180,352 @@ describe('StudentYoupiCheckoutDialog — QR Stability, Polling Separation & Sett
     expect(fees.get(FEE_RENT)!.status).toBe('paid');
     expect(fees.get(FEE_PAID)!.status).toBe('pending');
     expect(electricityBefore).toEqual([{ id: 'elec_isolated_1', charge_amount_paise: 42000 }]);
+  });
+
+  it('9. Student UTR UI & API: validates/normalizes UTR, prevents duplicate submit & cross-order reuse, shows waiting -> green Bank SMS Matched card, and never marks rent paid prematurely', async () => {
+    const fee1: React.ComponentProps<typeof StudentYoupiCheckoutDialog>['fee'] = {
+      id: FEE_RENT,
+      month_year: 'Pilot Test 2 Re1 Rent (SMS Observer)',
+      due_date: '2026-12-18',
+      rent_amount: 1,
+      electricity_amount: 0,
+      total_paid_for_fee: 0,
+      balance_due: 1,
+      is_deposit: false,
+    };
+
+    let pollCount = 0;
+    const customerSubmittedPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/payments/youpi/create-order')) {
+        return new Response(
+          JSON.stringify({
+            paymentId: 'pay_utr_ui_1',
+            feeId: FEE_RENT,
+            paymentOrderId: 'ord_utr_ui_1',
+            merchantOrderId: 'SK_UTR_UI_1',
+            attemptId: 'att_utr_ui_1',
+            attemptNumber: 1,
+            status: 'pending',
+            gatewayStatus: 'PENDING',
+            settlementState: 'NOT_RECONCILED',
+            amount: '1.00',
+            amountPaise: '100',
+            upiUri: 'upi://pay?pa=9257266461@ybl&pn=blue%20sky&am=1.00&cu=INR&tr=YPI_UTR_UI_1',
+            upiTrRef: 'YPI_UTR_UI_1',
+            payeeName: 'blue sky',
+            payeeVpa: '9257266461@ybl',
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          }),
+          { status: 201 }
+        );
+      }
+
+      if (urlStr.includes('/customer-submitted')) {
+        const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        customerSubmittedPayloads.push(parsedBody);
+        return new Response(
+          JSON.stringify({
+            paymentId: 'pay_utr_ui_1',
+            feeId: FEE_RENT,
+            paymentOrderId: 'ord_utr_ui_1',
+            merchantOrderId: 'SK_UTR_UI_1',
+            status: 'pending_verification',
+            gatewayStatus: 'PROCESSING',
+            settlementState: 'NOT_RECONCILED',
+            reservationHeld: true,
+            isUncertain: true,
+            awaitingReconciliation: true,
+            amount: '1.00',
+            amountPaise: '100',
+            smsCrossVerification: {
+              status: 'WAITING_FOR_SMS',
+              studentSubmittedUtr: String(parsedBody.utr || ''),
+              submittedAt: '2026-12-17T17:35:00.000Z',
+              matchedSource: null,
+              maskedTransactionRef: null,
+              detectionTime: null,
+              provisionalOnly: true,
+              message: 'Waiting for bank SMS evidence.',
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (urlStr.includes('/status')) {
+        pollCount += 1;
+        return new Response(
+          JSON.stringify({
+            paymentId: 'pay_utr_ui_1',
+            feeId: FEE_RENT,
+            paymentOrderId: 'ord_utr_ui_1',
+            merchantOrderId: 'SK_UTR_UI_1',
+            status: 'pending_verification',
+            gatewayStatus: 'PROCESSING',
+            settlementState: 'NOT_RECONCILED',
+            reservationHeld: true,
+            isUncertain: true,
+            awaitingReconciliation: true,
+            settled: false,
+            amount: '1.00',
+            amountPaise: '100',
+            smsCrossVerification: {
+              status: 'SMS_MATCHED',
+              studentSubmittedUtr: '612345678901',
+              submittedAt: '2026-12-17T17:35:00.000Z',
+              matchedSource: 'ANDROID_SMS',
+              maskedTransactionRef: '61******8901',
+              detectionTime: '2026-12-17T17:35:12.000Z',
+              provisionalOnly: true,
+              message:
+                'Your payment notification has been matched with your submitted transaction reference. Final payment confirmation is pending.',
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response('{}', { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <StudentYoupiCheckoutDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        fee={fee1}
+        hostelReady={true}
+        gatewayEnabled={true}
+        onPaymentStateChanged={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Have you completed the payment?')).toBeInTheDocument();
+      expect(screen.getByTestId('youpi-student-utr-input')).toBeInTheDocument();
+    });
+
+    // Rejects invalid UTR client-side without calling backend
+    fireEvent.change(screen.getByTestId('youpi-student-utr-input'), {
+      target: { value: 'PAIDNOW' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /I Have Completed Payment/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/UTR \/ reference number must be between 8 and 35|containing digits/i)).toBeInTheDocument();
+    });
+    expect(customerSubmittedPayloads.length).toBe(0);
+
+    // Valid UTR with spaces/hyphens normalizes and moves to Waiting state (duplicate form locked out)
+    fireEvent.change(screen.getByTestId('youpi-student-utr-input'), {
+      target: { value: ' 6123-4567 8901 ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /I Have Completed Payment/i }));
+
+    await waitFor(() => {
+      expect(customerSubmittedPayloads[0]?.utr).toBe('612345678901');
+      expect(screen.getByTestId('youpi-waiting-for-sms')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('youpi-student-utr-input')).toBeNull();
+
+    // Refresh status picks up matching SMS -> renders exact Bank SMS Matched card (not Payment Successful!)
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Status/i }));
+    await waitFor(() => {
+      expect(pollCount).toBeGreaterThanOrEqual(1);
+      expect(screen.getByTestId('youpi-sms-matched-banner')).toBeInTheDocument();
+      expect(screen.getByText('Bank SMS Matched')).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          /Your payment notification has been matched with your submitted transaction reference\. Final payment confirmation is pending\./i
+        )
+      ).toBeInTheDocument();
+      expect(screen.getByText('₹1')).toBeInTheDocument();
+      expect(screen.getByText('612345678901')).toBeInTheDocument();
+      expect(screen.getByText('61******8901')).toBeInTheDocument();
+      expect(screen.getAllByText('SMS matched').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText(/Payment Successful/i)).toBeNull();
+
+    // Server-side duplicate / reuse prevention in handleYoupiCustomerSubmitted
+    const obsRows: Array<Record<string, unknown>> = [];
+    const auditRows: Array<Record<string, unknown>> = [];
+    const paymentsMap = new Map<string, Record<string, unknown>>([
+      [
+        'pay_srv_1',
+        {
+          id: 'pay_srv_1',
+          student_fees_id: FEE_RENT,
+          fee_id: FEE_RENT,
+          student_id: STU_1,
+          hostel_id: HOSTEL_A,
+          amount: 1,
+          amount_paid: 1,
+          amount_paise: 100,
+          payment_mode: 'gateway',
+          gateway_provider: 'youpi',
+          gateway_order_id: 'ord_srv_1',
+          reference_number: 'SK_SRV_1',
+          gateway_status: 'PROCESSING',
+          gateway_settlement_state: 'NOT_RECONCILED',
+          gateway_utr: null,
+          status: 'pending_verification',
+          payment_status: 'pending_verification',
+          created_at: '2026-12-17T17:30:00.000Z',
+        },
+      ],
+      [
+        'pay_srv_other',
+        {
+          id: 'pay_srv_other',
+          student_fees_id: FEE_PAID,
+          fee_id: FEE_PAID,
+          student_id: STU_2,
+          hostel_id: HOSTEL_A,
+          amount: 1,
+          amount_paid: 1,
+          amount_paise: 100,
+          payment_mode: 'gateway',
+          gateway_provider: 'youpi',
+          gateway_order_id: 'ord_srv_other',
+          reference_number: 'SK_SRV_OTHER',
+          gateway_status: 'PROCESSING',
+          gateway_settlement_state: 'NOT_RECONCILED',
+          gateway_utr: '699988887777',
+          status: 'pending_verification',
+          payment_status: 'pending_verification',
+          created_at: '2026-12-17T17:30:00.000Z',
+        },
+      ],
+    ]);
+
+    const makeSrvChain = (table: string) => {
+      const filters: Array<[string, unknown]> = [];
+      let inVals: [string, unknown[]] | null = null;
+      let mode: 'select' | 'insert' | 'update' = 'select';
+      let payload: Record<string, unknown> | null = null;
+      const run = async () => {
+        if (table === 'students') return { data: [{ id: STU_1, profile_id: PROF_STU_1 }], error: null };
+        if (table === 'profiles') return { data: [{ id: PROF_STU_1, user_id: USER_STU_1 }], error: null };
+        if (table === 'payment_gateway_hostel_accounts') {
+          return { data: [{ id: HA_ROW_ID, hostel_id: HOSTEL_A, payee_vpa: '9257266461@ybl', is_active: true }], error: null };
+        }
+        const sourceList =
+          table === 'payments'
+            ? [...paymentsMap.values()]
+            : table === 'payment_gateway_audit_logs'
+            ? auditRows
+            : table === 'payment_transaction_observations'
+            ? obsRows
+            : [];
+        if (mode === 'insert' && payload) {
+          const row = { id: `row_${sourceList.length + 1}`, created_at: '2026-12-17T17:31:00.000Z', ...payload };
+          sourceList.push(row);
+          return { data: [row], error: null };
+        }
+        const matched = sourceList.filter((r) => {
+          for (const [k, v] of filters) {
+            if (r[k] !== v) return false;
+          }
+          if (inVals && !inVals[1].includes(r[inVals[0]])) return false;
+          return true;
+        });
+        if (mode === 'update' && payload) {
+          for (const r of matched) Object.assign(r, payload);
+        }
+        return { data: matched, error: null };
+      };
+      const ch: Record<string, unknown> = {
+        select: () => ch,
+        eq: (c: string, v: unknown) => {
+          filters.push([c, v]);
+          return ch;
+        },
+        in: (c: string, vs: unknown[]) => {
+          inVals = [c, vs];
+          return ch;
+        },
+        or: () => ch,
+        order: () => ch,
+        limit: () => ch,
+        insert: (p: Record<string, unknown>) => {
+          mode = 'insert';
+          payload = p;
+          return ch;
+        },
+        update: (p: Record<string, unknown>) => {
+          mode = 'update';
+          payload = p;
+          return ch;
+        },
+        maybeSingle: async () => {
+          const r = await run();
+          return { data: (r.data as Array<Record<string, unknown>>)[0] ?? null, error: null };
+        },
+        single: async () => {
+          const r = await run();
+          return { data: (r.data as Array<Record<string, unknown>>)[0] ?? null, error: null };
+        },
+        then: (res: (v: unknown) => void) => run().then(res),
+      };
+      return ch;
+    };
+
+    const srvMock = { from: (t: string) => makeSrvChain(t) } as unknown as SupabaseClient;
+    const srvDeps = {
+      isGatewayEnabled: () => true,
+      getBaseUrl: () => 'https://youpi.example',
+      getAuthUser: async () => ({ id: USER_STU_1 }),
+      getServiceClient: () => srvMock,
+    };
+
+    // Reusing STU_2's UTR is blocked 409
+    const reuseRes = await handleYoupiCustomerSubmitted(
+      new NextRequest('https://staykosh-phi.vercel.app/api/payments/youpi/orders/ord_srv_1/customer-submitted', {
+        method: 'POST',
+        body: JSON.stringify({ utr: '699988887777', requireUtr: true }),
+      }),
+      'ord_srv_1',
+      srvDeps
+    );
+    expect(reuseRes.status).toBe(409);
+
+    // Submitting fresh UTR on pay_srv_1 succeeds provisionally
+    const okSubRes = await handleYoupiCustomerSubmitted(
+      new NextRequest('https://staykosh-phi.vercel.app/api/payments/youpi/orders/ord_srv_1/customer-submitted', {
+        method: 'POST',
+        body: JSON.stringify({ utr: '611122223333', requireUtr: true }),
+      }),
+      'ord_srv_1',
+      srvDeps
+    );
+    expect(okSubRes.status).toBe(200);
+    expect((await okSubRes.json()).smsCrossVerification?.status).toBe('WAITING_FOR_SMS');
+
+    // Duplicate UTR submission on SAME order MUST be blocked 409
+    const dupSubRes = await handleYoupiCustomerSubmitted(
+      new NextRequest('https://staykosh-phi.vercel.app/api/payments/youpi/orders/ord_srv_1/customer-submitted', {
+        method: 'POST',
+        body: JSON.stringify({ utr: '611122223333', requireUtr: true }),
+      }),
+      'ord_srv_1',
+      srvDeps
+    );
+    expect(dupSubRes.status).toBe(409);
+    expect((await dupSubRes.json()).code).toBe('STUDENT_UTR_ALREADY_SUBMITTED');
+
+    // Status endpoint hides SMS cross-check if caller is wrong student
+    const otherRes = await handleYoupiGetOrderStatus(
+      new NextRequest('https://staykosh-phi.vercel.app/api/payments/youpi/orders/ord_srv_other/status?sync=false'),
+      'ord_srv_other',
+      srvDeps
+    );
+    expect(otherRes.status).toBe(403);
+
+    vi.unstubAllGlobals();
   });
 });

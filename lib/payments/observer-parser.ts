@@ -181,6 +181,12 @@ export type ParseTransactionOutcome =
   | { accepted: true; parsed: ParsedTransactionNotification }
   | NotificationRejectResult;
 
+export {
+  normalizeStudentUtrInput,
+  validateStudentUtrInput,
+  maskTransactionReference,
+} from './utr-utils';
+
 export function redactSensitiveObservationText(input: string | null | undefined): string {
   if (!input || typeof input !== 'string') return '';
   return input
@@ -267,16 +273,16 @@ export function extractBankIdentifiers(text: string): {
 
   let utr: string | null = null;
   const utrPatterns = [
-    /(?:upi\s*ref(?:erence)?\s*(?:no\.?|num|id)?|utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|txn\s*(?:id|ref|#)?|transaction\s*(?:id|ref)|ref(?:no\.?|erence\s*(?:no\.?|num|id)?|\s+(?:no\.?|num|id)))\s*[:=#-]?\s*([a-zA-Z0-9\-_]{6,35})/i,
-    /upi\/(?:[0-9]+\/|cr\/|p2[am]\/)([a-zA-Z0-9\-_]{6,35})/i,
+    /(?:upi\s*ref(?:erence)?\s*(?:no\.?|num|id)?|utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|txn\s*(?:id|ref|#)?|transaction\s*(?:id|ref)|ref(?:\.?\s*no\.?|\s*(?:no\.?|num|id)|\s*[:=#-]))\s*[:=#-]?\s*(?:is\s+)?([a-zA-Z0-9\-_]{6,35})/i,
+    /\b(?:upi|imps|neft)[-\/:](?:[0-9]+\/|cr\/|p2[am]\/)?([a-zA-Z0-9\-_]{8,35})/i,
     /\b([0-9]{12})\b/,
   ];
 
   for (const pat of utrPatterns) {
     const match = text.match(pat);
     if (match?.[1]) {
-      const candidate = match[1].trim().toUpperCase();
-      if (candidate !== upiTrRef) {
+      const candidate = match[1].trim().replace(/[-_]+$/g, '').toUpperCase();
+      if (candidate !== upiTrRef && /[0-9]/.test(candidate) && candidate.length >= 8) {
         utr = candidate;
         break;
       }

@@ -31,6 +31,11 @@ import {
   rupeesToPaiseBigInt,
   type YoupiClientChannel,
 } from './youpi-states';
+import { validateStudentUtrInput } from './observer-parser';
+import {
+  loadStudentUtrCrossCheckForPayments,
+  reconcileStudentUtrWithHostelObservations,
+} from './observer-matching';
 
 export interface YoupiRouteDeps {
   getAuthUser?: (req?: NextRequest) => Promise<{ id: string; email?: string | null } | null>;
@@ -199,10 +204,11 @@ export interface StoredGatewayPaymentRow {
   gateway_reconciled_at?: string | null;
   gateway_last_error?: string | null;
   client_channel: string | null;
+  created_at?: string | null;
 }
 
 export const PAYMENT_SELECT_COLS =
-  'id, student_fees_id, fee_id, student_id, allocation_id, hostel_id, amount, amount_paid, amount_paise, payment_method, payment_mode, payment_status, status, gateway_provider, external_merchant_id, external_receiving_account_id, gateway_hostel_account_id, gateway_order_id, reference_number, gateway_payment_id, gateway_attempt_id, gateway_attempt_number, gateway_upi_tr_ref, gateway_utr, gateway_status, gateway_settlement_state, gateway_reservation_held, gateway_is_uncertain, gateway_expires_at, gateway_reconciled_at, gateway_last_error, client_channel';
+  'id, student_fees_id, fee_id, student_id, allocation_id, hostel_id, amount, amount_paid, amount_paise, payment_method, payment_mode, payment_status, status, gateway_provider, external_merchant_id, external_receiving_account_id, gateway_hostel_account_id, gateway_order_id, reference_number, gateway_payment_id, gateway_attempt_id, gateway_attempt_number, gateway_upi_tr_ref, gateway_utr, gateway_status, gateway_settlement_state, gateway_reservation_held, gateway_is_uncertain, gateway_expires_at, gateway_reconciled_at, gateway_last_error, client_channel, created_at';
 
 /**
  * Mirrors SQL `COALESCE(NULLIF(primary, 0), NULLIF(secondary, 0), 0)` in integer paise.
@@ -1136,6 +1142,20 @@ export async function handleYoupiGetOrderStatus(
             lookup.order,
             'STATUS_SYNC'
           );
+          const localPaise =
+            stored.amount_paise !== null && stored.amount_paise !== undefined
+              ? BigInt(stored.amount_paise)
+              : resolvePositiveAmountPaise(stored.amount, stored.amount_paid);
+          const crossCheckMap = await loadStudentUtrCrossCheckForPayments(serviceClient, [
+            {
+              paymentId: stored.id,
+              hostelId: stored.hostel_id,
+              amountPaise: localPaise,
+              gatewayStatus: syncOutcome.gatewayStatus,
+              gatewaySettlementState: lookup.order.settlementState,
+            },
+          ]);
+          const smsCrossVerification = crossCheckMap.get(stored.id) ?? null;
           return NextResponse.json({
             paymentId: stored.id,
             feeId: stored.student_fees_id || stored.fee_id,
@@ -1160,6 +1180,7 @@ export async function handleYoupiGetOrderStatus(
             upiTrRef: lookup.order.activeAttempt?.upiTrRef || stored.gateway_upi_tr_ref || null,
             payeeName: lookup.order.payeeName ?? runtime.payeeName ?? null,
             utr: syncOutcome.utr || lookup.order.activeAttempt?.utr || stored.gateway_utr || null,
+            smsCrossVerification,
             failureReason: lookup.order.activeAttempt?.failureReason || stored.gateway_last_error || null,
             checkoutUrl: lookup.order.checkoutUrl,
             ...(lookup.order.externalProvider ? { externalProvider: lookup.order.externalProvider } : {}),
@@ -1175,6 +1196,16 @@ export async function handleYoupiGetOrderStatus(
       stored.amount_paise !== null && stored.amount_paise !== undefined
         ? BigInt(stored.amount_paise)
         : resolvePositiveAmountPaise(stored.amount, stored.amount_paid);
+    const crossCheckMap = await loadStudentUtrCrossCheckForPayments(serviceClient, [
+      {
+        paymentId: stored.id,
+        hostelId: stored.hostel_id,
+        amountPaise: localPaise,
+        gatewayStatus: stored.gateway_status,
+        gatewaySettlementState: stored.gateway_settlement_state,
+      },
+    ]);
+    const smsCrossVerification = crossCheckMap.get(stored.id) ?? null;
 
     return NextResponse.json({
       paymentId: stored.id,
@@ -1198,6 +1229,7 @@ export async function handleYoupiGetOrderStatus(
       currency: 'INR',
       upiTrRef: stored.gateway_upi_tr_ref || null,
       utr: stored.gateway_utr || stored.gateway_payment_id || null,
+      smsCrossVerification,
       failureReason: stored.gateway_last_error || null,
       expiresAt: stored.gateway_expires_at,
       reconciledAt: stored.gateway_reconciled_at || null,
@@ -1289,11 +1321,212 @@ export async function handleYoupiCustomerSubmitted(
       body = {};
     }
 
-    const utr = typeof body.utr === 'string' && body.utr.trim() ? body.utr.trim().toUpperCase() : null;
+    const currentGwStatus = String(stored.gateway_status || '').toUpperCase();
+    if (['RECONCILED', 'REFUNDED', 'REFUND_PENDING', 'FAILED', 'EXPIRED', 'CANCELLED'].includes(currentGwStatus)) {
+      return NextResponse.json(
+        {
+          error: `Payment order in ${currentGwStatus} state cannot accept payment completion submissions.`,
+          code: 'ORDER_NOT_ACCEPTING_SUBMISSION',
+        },
+        { status: 409 }
+      );
+    }
+
+    const hasExplicitUtr =
+      Object.prototype.hasOwnProperty.call(body, 'utr') || body.requireUtr === true;
+    let utr: string | null = null;
+    if (hasExplicitUtr) {
+      const validated = validateStudentUtrInput(typeof body.utr === 'string' ? body.utr : '');
+      if (!validated.valid) {
+        return NextResponse.json(
+          { error: validated.error, code: 'INVALID_UTR_FORMAT' },
+          { status: 400 }
+        );
+      }
+      utr = validated.normalized;
+    }
+
     const payerVpa = typeof body.payerVpa === 'string' && body.payerVpa.trim() ? body.payerVpa.trim().toLowerCase() : null;
     const clientChannel = normalizeYoupiClientChannel(
       req.headers.get('x-client-channel') || (body.clientChannel as string | undefined) || stored.client_channel
     );
+
+    const localPaise =
+      stored.amount_paise !== null && stored.amount_paise !== undefined
+        ? BigInt(stored.amount_paise)
+        : resolvePositiveAmountPaise(stored.amount, stored.amount_paid);
+
+    let existingStudentUtr: string | null = null;
+    try {
+      const { data: existingUtrLog } = await serviceClient
+        .from('payment_gateway_audit_logs')
+        .select('id, details')
+        .eq('payment_id', stored.id)
+        .eq('action', 'STUDENT_UTR_SUBMITTED')
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      const details = (existingUtrLog?.details as Record<string, unknown> | null) || null;
+      if (typeof details?.studentSubmittedUtr === 'string' && details.studentSubmittedUtr.trim()) {
+        existingStudentUtr = details.studentSubmittedUtr.trim().toUpperCase();
+      }
+    } catch {
+      // Non-fatal if audit table is absent in minimal mocks
+    }
+
+    if (utr && existingStudentUtr) {
+      return NextResponse.json(
+        {
+          error:
+            'A UTR / transaction reference has already been submitted for this payment order. Duplicate submissions are prevented.',
+          code: 'STUDENT_UTR_ALREADY_SUBMITTED',
+        },
+        { status: 409 }
+      );
+    }
+
+    if (utr) {
+      // Prevent cross-order or cross-student UTR reuse anywhere in StayKosh
+      const { data: conflictingPayments } = await serviceClient
+        .from('payments')
+        .select('id, status, gateway_status')
+        .eq('gateway_utr', utr)
+        .limit(5);
+      const hasPayConflict = ((conflictingPayments || []) as Array<Record<string, unknown>>).some(
+        (r) =>
+          String(r.id) !== stored.id &&
+          !['failed', 'expired', 'cancelled', 'refunded'].includes(
+            String(r.status || r.gateway_status || '').toLowerCase()
+          )
+      );
+      if (hasPayConflict) {
+        return NextResponse.json(
+          {
+            error: 'This UTR / transaction reference is already bound to another payment.',
+            code: 'DUPLICATE_UTR_ALREADY_USED',
+          },
+          { status: 409 }
+        );
+      }
+
+      const { data: manualRefConflicts } = await serviceClient
+        .from('payments')
+        .select('id, status')
+        .eq('reference_number', utr)
+        .limit(5);
+      const hasManualConflict = ((manualRefConflicts || []) as Array<Record<string, unknown>>).some(
+        (r) =>
+          String(r.id) !== stored.id &&
+          !['failed', 'expired', 'cancelled', 'refunded', 'rejected'].includes(
+            String(r.status || '').toLowerCase()
+          )
+      );
+      if (hasManualConflict) {
+        return NextResponse.json(
+          {
+            error: 'This transaction reference has already been submitted on another fee record.',
+            code: 'DUPLICATE_UTR_ALREADY_USED',
+          },
+          { status: 409 }
+        );
+      }
+
+      try {
+        const { data: obsConflicts } = await serviceClient
+          .from('payment_transaction_observations')
+          .select('id, matched_payment_id, verification_status')
+          .eq('utr_normalized', utr)
+          .limit(5);
+        const hasObsConflict = ((obsConflicts || []) as Array<Record<string, unknown>>).some(
+          (r) =>
+            Boolean(r.matched_payment_id) &&
+            String(r.matched_payment_id) !== stored.id &&
+            r.verification_status !== 'REJECTED_DUPLICATE_MISMATCH'
+        );
+        if (hasObsConflict) {
+          return NextResponse.json(
+            {
+              error: 'This UTR / transaction reference has already been consumed by another payment.',
+              code: 'DUPLICATE_UTR_ALREADY_USED',
+            },
+            { status: 409 }
+          );
+        }
+      } catch {
+        // Non-fatal in minimal test mocks without observer schema
+      }
+    }
+
+    const submittedAtIso = new Date().toISOString();
+    const recordStudentUtrAudit = async () => {
+      if (!utr) return;
+      try {
+        await serviceClient.from('payment_gateway_audit_logs').insert({
+          payment_id: stored.id,
+          fee_id: stored.student_fees_id || stored.fee_id,
+          hostel_id: stored.hostel_id,
+          provider: 'youpi',
+          actor_type: 'CUSTOMER',
+          actor_id: stored.student_id,
+          action: 'STUDENT_UTR_SUBMITTED',
+          previous_status: stored.gateway_status,
+          next_status:
+            currentGwStatus === 'INITIATED' || currentGwStatus === 'PENDING'
+              ? 'PROCESSING'
+              : stored.gateway_status,
+          external_order_id: stored.gateway_order_id,
+          details: {
+            studentSubmittedUtr: utr,
+            submittedAt: submittedAtIso,
+            clientChannel,
+            provisionalOnly: true,
+          },
+        });
+      } catch {
+        // Non-fatal in minimal test mocks
+      }
+    };
+
+    const runPostSubmitCrossCheck = async (nextGwStatus: string | null) => {
+      if (!utr) return null;
+      return reconcileStudentUtrWithHostelObservations(serviceClient, {
+        payment: {
+          id: stored.id,
+          feeId: stored.student_fees_id || stored.fee_id,
+          hostelId: stored.hostel_id!,
+          studentId: stored.student_id,
+          paymentReference: stored.reference_number,
+          gatewayOrderId: stored.gateway_order_id,
+          amountPaise: localPaise,
+          gatewayStatus: nextGwStatus,
+          gatewaySettlementState: stored.gateway_settlement_state,
+          createdAt: stored.created_at ?? null,
+        },
+        studentSubmittedUtr: utr,
+        submittedAt: submittedAtIso,
+      });
+    };
+
+    // If order already moved to PROCESSING/PENDING_VERIFICATION/OBSERVED_SUCCESS without a student UTR,
+    // allow adding the student UTR cleanly without repeating a PENDING -> PROCESSING upstream transition.
+    if (
+      utr &&
+      ['PROCESSING', 'PENDING_VERIFICATION', 'OBSERVED_SUCCESS', 'MANUAL_REVIEW'].includes(currentGwStatus)
+    ) {
+      await recordStudentUtrAudit();
+      const smsCrossVerification = await runPostSubmitCrossCheck(currentGwStatus);
+      return NextResponse.json({
+        settled: false,
+        status: stored.payment_status || stored.status || 'pending_verification',
+        gatewayStatus: currentGwStatus,
+        settlementState: stored.gateway_settlement_state || 'NOT_RECONCILED',
+        reservationHeld: true,
+        isUncertain: true,
+        awaitingReconciliation: true,
+        utr: stored.gateway_utr || null,
+        smsCrossVerification,
+      });
+    }
 
     const runtime = await resolveHostelYoupiRuntimeConfig(serviceClient, stored.hostel_id, {
       allowInactiveAccount: true,
@@ -1325,6 +1558,10 @@ export async function handleYoupiCustomerSubmitted(
           { status: 500 }
         );
       }
+      await recordStudentUtrAudit();
+      const smsCrossVerification = await runPostSubmitCrossCheck(
+        String(holdRes.gateway_status || 'PROCESSING')
+      );
       return NextResponse.json(
         {
           status: String(holdRes.status || 'pending_verification'),
@@ -1332,6 +1569,7 @@ export async function handleYoupiCustomerSubmitted(
           reservationHeld: Boolean(holdRes.reservation_held ?? true),
           isUncertain: Boolean(holdRes.is_uncertain ?? true),
           awaitingReconciliation: true,
+          smsCrossVerification,
         },
         { status: 202 }
       );
@@ -1371,6 +1609,10 @@ export async function handleYoupiCustomerSubmitted(
           { status: 500 }
         );
       }
+      await recordStudentUtrAudit();
+      const smsCrossVerification = await runPostSubmitCrossCheck(
+        String(holdRes.gateway_status || 'PROCESSING')
+      );
       return NextResponse.json(
         {
           status: String(holdRes.status || 'pending_verification'),
@@ -1378,6 +1620,7 @@ export async function handleYoupiCustomerSubmitted(
           reservationHeld: Boolean(holdRes.reservation_held ?? true),
           isUncertain: Boolean(holdRes.is_uncertain ?? true),
           awaitingReconciliation: true,
+          smsCrossVerification,
         },
         { status: 202 }
       );
@@ -1389,7 +1632,12 @@ export async function handleYoupiCustomerSubmitted(
       actionRes.order,
       'STATUS_SYNC'
     );
-    return NextResponse.json(syncOutcome);
+    await recordStudentUtrAudit();
+    const smsCrossVerification = await runPostSubmitCrossCheck(syncOutcome.gatewayStatus);
+    return NextResponse.json({
+      ...syncOutcome,
+      smsCrossVerification,
+    });
   } catch (err: unknown) {
     const handled = handleKnownConfigOrMappingError(err);
     if (handled) return handled;

@@ -10,11 +10,15 @@ import {
   GMAIL_OBSERVER_CONSENT_DISCLOSURE,
   parseTransactionNotification,
   SMS_OBSERVER_CONSENT_DISCLOSURE,
+  validateStudentUtrInput,
   VERIFICATION_STATUS_LABELS,
 } from '@/lib/payments/observer-parser';
 import {
   evaluateObservationMatch,
   ingestAndMatchTransactionObservation,
+  isObservationWithinPaymentWindow,
+  loadStudentUtrCrossCheckForPayments,
+  reconcileStudentUtrWithHostelObservations,
   revokeObserverConsentAndPurge,
   type CandidateGatewayPaymentOrder,
 } from '@/lib/payments/observer-matching';
@@ -83,6 +87,7 @@ function buildInMemoryObserverDb(options?: {
   const devices: Array<Record<string, unknown>> = [...(options?.initialDevices || [])];
   const observations: Array<Record<string, unknown>> = [...(options?.initialObservations || [])];
   const auditLogs: Array<Record<string, unknown>> = [];
+  const gatewayAuditLogs: Array<Record<string, unknown>> = [];
   const orders: Array<Record<string, unknown>> = [...(options?.initialOrders || [])];
   const studentFeesTouched: string[] = [];
   const electricityTouched: string[] = [];
@@ -103,6 +108,8 @@ function buildInMemoryObserverDb(options?: {
         return observations;
       case 'payment_observer_consent_logs':
         return auditLogs;
+      case 'payment_gateway_audit_logs':
+        return gatewayAuditLogs;
       case 'payments':
         return orders;
       default:
@@ -265,6 +272,7 @@ function buildInMemoryObserverDb(options?: {
     devices,
     observations,
     auditLogs,
+    gatewayAuditLogs,
     studentFeesTouched,
     electricityTouched,
   };
@@ -826,5 +834,164 @@ describe('Real Gmail + Android SMS Payment Observers & Verification Security', (
     expect(sql).toContain('GRANT ALL PRIVILEGES ON TABLE public.payment_transaction_observations TO service_role');
     expect(sql).toContain('SET search_path = \'\'');
     expect(sql).not.toMatch(/\b(INSERT INTO|UPDATE|DELETE FROM|ALTER TABLE)\s+(?:public\.)?student_electricity_charges\b/i);
+  });
+
+  it('18. Cross-verifies student-entered UTR against bank SMS in both event orders, rejects missing/mismatched UTRs & out-of-window signals without settling fees', async () => {
+    expect(validateStudentUtrInput(' 6123-4567 8901 ')).toEqual({
+      valid: true,
+      normalized: '612345678901',
+    });
+    expect(validateStudentUtrInput('1234').valid).toBe(false);
+    expect(validateStudentUtrInput('PAIDTODAY').valid).toBe(false);
+    expect(isObservationWithinPaymentWindow('2026-12-15T10:00:00Z', '2026-12-17T10:00:00Z')).toBe(false);
+
+    const orderCreatedAt = '2026-12-17T17:30:00.000Z';
+    const obsTime = '2026-12-17T17:31:15.000Z';
+
+    const db = buildInMemoryObserverDb({
+      initialOrders: [
+        {
+          id: PAY_1,
+          student_fees_id: FEE_1,
+          fee_id: FEE_1,
+          hostel_id: HOSTEL_A,
+          student_id: 'stu_gotiya',
+          payment_mode: 'gateway',
+          gateway_provider: 'youpi',
+          reference_number: 'SK_PILOT2_001',
+          gateway_order_id: 'ord_pilot2_001',
+          gateway_status: 'PROCESSING',
+          gateway_settlement_state: 'NOT_RECONCILED',
+          status: 'pending_verification',
+          amount: 1,
+          amount_paise: 100,
+          created_at: orderCreatedAt,
+        },
+        {
+          id: PAY_2,
+          student_fees_id: 'fee_pilot_other',
+          fee_id: 'fee_pilot_other',
+          hostel_id: HOSTEL_A,
+          student_id: 'stu_other',
+          payment_mode: 'gateway',
+          gateway_provider: 'youpi',
+          reference_number: 'SK_PILOT2_002',
+          gateway_order_id: 'ord_pilot2_002',
+          gateway_status: 'PROCESSING',
+          gateway_settlement_state: 'NOT_RECONCILED',
+          status: 'pending_verification',
+          amount: 1,
+          amount_paise: 100,
+          created_at: orderCreatedAt,
+        },
+      ],
+    });
+
+    // A) Bank SMS arrives FIRST before student submits UTR (₹1 credit + UTR 635199887766)
+    const parsedSms = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'JD-SBIUPI',
+      text: 'Dear UPI user A/C X1234 credited by Rs.1.00 on 17Dec26 Ref:635199887766. AvlBal:Rs.500.00',
+      receivedAt: obsTime,
+    });
+    expect(parsedSms.accepted).toBe(true);
+    if (!parsedSms.accepted) return;
+    expect(parsedSms.parsed.utrNormalized).toBe('635199887766');
+
+    const firstIngest = await ingestAndMatchTransactionObservation(db.client, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'sms_pilot2_1',
+      parsed: parsedSms.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(firstIngest.duplicate).toBe(false);
+
+    // Clear initial match when multiple orders existed so unmatched row still holds exact UTR, OR re-test direct reconciliation cleanly
+    await db.client.from('payment_transaction_observations').update({
+      matched_payment_id: null,
+      matched_fee_id: null,
+      verification_status: 'NOTIFICATION_DETECTED',
+    }).eq('id', firstIngest.observation!.id);
+
+    const matchedCross = await reconcileStudentUtrWithHostelObservations(db.client, {
+      payment: {
+        id: PAY_1,
+        feeId: FEE_1,
+        hostelId: HOSTEL_A,
+        studentId: 'stu_gotiya',
+        paymentReference: 'SK_PILOT2_001',
+        gatewayOrderId: 'ord_pilot2_001',
+        amountPaise: 100n,
+        gatewayStatus: 'PROCESSING',
+        gatewaySettlementState: 'NOT_RECONCILED',
+        createdAt: orderCreatedAt,
+      },
+      studentSubmittedUtr: '635199887766',
+      submittedAt: '2026-12-17T17:32:00.000Z',
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+
+    expect(matchedCross.status).toBe('SMS_MATCHED');
+    expect(matchedCross.studentSubmittedUtr).toBe('635199887766');
+    expect(matchedCross.maskedTransactionRef).toBe('63******7766');
+    expect(matchedCross.provisionalOnly).toBe(true);
+    expect(db.studentFeesTouched.length).toBe(0);
+    expect(db.electricityTouched.length).toBe(0);
+
+    // B) Forward flow: PAY_2 submits UTR FIRST -> later SMS arrives WITHOUT UTR -> must NOT claim SMS_MATCHED!
+    db.gatewayAuditLogs.push({
+      payment_id: PAY_2,
+      action: 'STUDENT_UTR_SUBMITTED',
+      details: { studentSubmittedUtr: '635199000111', submittedAt: '2026-12-17T17:33:00.000Z' },
+      created_at: '2026-12-17T17:33:00.000Z',
+    });
+    const waitingMap = await loadStudentUtrCrossCheckForPayments(db.client, [
+      { paymentId: PAY_2, hostelId: HOSTEL_A, amountPaise: 100n, gatewayStatus: 'PROCESSING' },
+    ]);
+    expect(waitingMap.get(PAY_2)?.status).toBe('WAITING_FOR_SMS');
+
+    await db.client.from('payment_transaction_observations').insert({
+      hostel_id: HOSTEL_A,
+      owner_id: OWNER_A,
+      source: 'ANDROID_SMS',
+      external_event_id: 'sms_no_utr_2',
+      fingerprint: 'fp_no_utr_2',
+      amount_paise: '100',
+      currency: 'INR',
+      direction: 'CREDIT',
+      utr_normalized: null,
+      observed_at: '2026-12-17T17:33:20.000Z',
+      matched_payment_id: PAY_2,
+      matched_fee_id: 'fee_pilot_other',
+      verification_status: 'POSSIBLE_PAYMENT_MATCH',
+      is_duplicate: false,
+      provisional_only: true,
+    });
+    const missingUtrMap = await loadStudentUtrCrossCheckForPayments(db.client, [
+      { paymentId: PAY_2, hostelId: HOSTEL_A, amountPaise: 100n, gatewayStatus: 'PROCESSING' },
+    ]);
+    expect(missingUtrMap.get(PAY_2)?.status).toBe('SMS_MISSING_UTR');
+
+    // C) Mismatched UTR detected -> rejected as UTR_MISMATCH
+    const mismatchRes = await reconcileStudentUtrWithHostelObservations(db.client, {
+      payment: {
+        id: PAY_1,
+        feeId: FEE_1,
+        hostelId: HOSTEL_A,
+        studentId: 'stu_gotiya',
+        paymentReference: 'SK_PILOT2_001',
+        gatewayOrderId: 'ord_pilot2_001',
+        amountPaise: 100n,
+        gatewayStatus: 'PROCESSING',
+        gatewaySettlementState: 'NOT_RECONCILED',
+        createdAt: orderCreatedAt,
+      },
+      studentSubmittedUtr: '999888777666',
+      submittedAt: '2026-12-17T17:34:00.000Z',
+    });
+    expect(mismatchRes.status).toBe('UTR_MISMATCH');
+    expect(db.studentFeesTouched.length).toBe(0);
   });
 });

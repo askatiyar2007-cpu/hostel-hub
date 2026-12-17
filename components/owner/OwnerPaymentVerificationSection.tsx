@@ -625,7 +625,12 @@ export function OwnerPaymentVerificationSection({
                       ₹{obs.amountRupees}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-[11px]">
-                      {obs.utr || obs.upiTrRef || <span className="text-slate-400">Not in message</span>}
+                      <div>{obs.utr || obs.upiTrRef || <span className="text-slate-400">Not in message</span>}</div>
+                      {obs.studentUtrMatched && (
+                        <div className="text-[10px] font-sans font-semibold text-emerald-700 mt-0.5">
+                          Student UTR Matched {obs.studentSubmittedUtrMasked ? `(${obs.studentSubmittedUtrMasked})` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 font-medium">
                       {formatEvidenceSourceLabel(obs.source)}

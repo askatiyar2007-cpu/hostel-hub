@@ -43,6 +43,8 @@ import {
 import {
   grantObserverConsent,
   isMissingObserverSchemaError,
+  loadStudentUtrCrossCheckForPayments,
+  type StudentUtrCrossCheckSummary,
 } from './observer-matching';
 import { resolveLocalGmailOAuthConfig } from './gmail-observer';
 
@@ -95,6 +97,7 @@ export interface StudentYoupiOrderSummary {
   currency: 'INR';
   utr: string | null;
   upiTrRef: string | null;
+  smsCrossVerification?: StudentUtrCrossCheckSummary | null;
   failureReason: string | null;
   expiresAt: string | null;
   observedAt: string | null;
@@ -540,6 +543,17 @@ export async function handleYoupiStudentOrdersGet(
       }
     }
 
+    const crossCheckMap = await loadStudentUtrCrossCheckForPayments(
+      serviceClient,
+      rows.map((row) => ({
+        paymentId: String(row.id),
+        hostelId: (row.hostel_id as string | null) ?? null,
+        amountPaise: buildPositivePaiseString(row),
+        gatewayStatus: (row.gateway_status as string | null) ?? null,
+        gatewaySettlementState: (row.gateway_settlement_state as string | null) ?? null,
+      }))
+    );
+
     const orders: StudentYoupiOrderSummary[] = rows.map((row) => {
       const gwStatus = (row.gateway_status as string | null) ?? null;
       const settlementState = (row.gateway_settlement_state as string | null) ?? null;
@@ -592,6 +606,7 @@ export async function handleYoupiStudentOrdersGet(
         currency: 'INR',
         utr: (row.gateway_utr as string | null) ?? (row.gateway_payment_id as string | null) ?? null,
         upiTrRef: (row.gateway_upi_tr_ref as string | null) ?? latestAttempt?.upiTrRef ?? null,
+        smsCrossVerification: crossCheckMap.get(paymentId) ?? null,
         failureReason: latestAttempt?.failureReason ?? (row.gateway_last_error as string | null) ?? null,
         expiresAt: (row.gateway_expires_at as string | null) ?? null,
         observedAt: (row.gateway_observed_at as string | null) ?? null,

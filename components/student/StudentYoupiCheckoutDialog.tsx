@@ -26,6 +26,8 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import type { StudentYoupiOrderSummary } from '@/lib/payments/youpi-ui-handlers';
+import type { StudentUtrCrossCheckSummary } from '@/lib/payments/observer-matching';
+import { validateStudentUtrInput } from '@/lib/payments/utr-utils';
 
 export interface ActiveCheckoutOrderState {
   paymentId: string;
@@ -53,9 +55,16 @@ export interface ActiveCheckoutOrderState {
   externalProvider?: string | null;
   providerPaymentLinks?: Record<string, string> | null;
   utr: string | null;
+  smsCrossVerification?: StudentUtrCrossCheckSummary | null;
   failureReason: string | null;
   expiresAt: string | null;
   reconciledAt: string | null;
+}
+
+function formatRupeesDisplay(amountStr: string): string {
+  const num = Number(amountStr);
+  if (!Number.isFinite(num)) return amountStr;
+  return Number.isInteger(num) ? num.toLocaleString('en-IN') : num.toFixed(2);
 }
 
 export interface StudentYoupiFeeInput {
@@ -132,6 +141,7 @@ function fromSummary(summary: StudentYoupiOrderSummary): ActiveCheckoutOrderStat
     payeeVpa: null,
     checkoutUrl: null,
     utr: summary.utr,
+    smsCrossVerification: summary.smsCrossVerification ?? null,
     failureReason: summary.failureReason,
     expiresAt: summary.expiresAt,
     reconciledAt: summary.reconciledAt,
@@ -217,6 +227,10 @@ function mergeOrderResponse(
         : prev?.providerPaymentLinks ?? null
       : null,
     utr: (json.utr as string | null) ?? prev?.utr ?? null,
+    smsCrossVerification:
+      json.smsCrossVerification !== undefined
+        ? ((json.smsCrossVerification as StudentUtrCrossCheckSummary | null) ?? null)
+        : prev?.smsCrossVerification ?? null,
     failureReason: (json.failureReason as string | null) ?? prev?.failureReason ?? null,
     expiresAt: (json.expiresAt as string | null) ?? prev?.expiresAt ?? null,
     reconciledAt: (json.reconciledAt as string | null) ?? prev?.reconciledAt ?? null,
@@ -237,6 +251,8 @@ export function StudentYoupiCheckoutDialog({
   const [networkWarning, setNetworkWarning] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+  const [utrInput, setUtrInput] = useState<string>('');
+  const [utrValidationError, setUtrValidationError] = useState<string | null>(null);
 
   const createAttemptIdemRef = useRef<string>('');
   const feeRef = useRef(fee);
@@ -377,6 +393,8 @@ export function StudentYoupiCheckoutDialog({
       setBusyAction(null);
       setNetworkWarning(null);
       setErrorBanner(null);
+      setUtrInput('');
+      setUtrValidationError(null);
       return;
     }
 
@@ -387,6 +405,8 @@ export function StudentYoupiCheckoutDialog({
       prevSessionRef.current = { open: true, feeId, orderKey: existingOrderKey };
       expirySyncKeyRef.current = null;
       createAttemptIdemRef.current = `sk_web_${feeId.slice(0, 8)}_${Date.now()}`;
+      setUtrInput('');
+      setUtrValidationError(null);
       if (existingOrder) {
         const initial = fromSummary(existingOrder);
         setStableOrder(initial);
@@ -425,7 +445,10 @@ export function StudentYoupiCheckoutDialog({
       if (
         existingOrder.gatewayStatus !== currentOrder.gatewayStatus ||
         existingOrder.utr !== currentOrder.utr ||
-        existingOrder.isSettled !== currentOrder.isSettled
+        existingOrder.isSettled !== currentOrder.isSettled ||
+        existingOrder.smsCrossVerification?.status !== currentOrder.smsCrossVerification?.status ||
+        existingOrder.smsCrossVerification?.studentSubmittedUtr !==
+          currentOrder.smsCrossVerification?.studentSubmittedUtr
       ) {
         setStableOrder((prev) =>
           prev
@@ -451,6 +474,7 @@ export function StudentYoupiCheckoutDialog({
                   amountPaise: existingOrder.amountPaise,
                   upiTrRef: existingOrder.upiTrRef,
                   utr: existingOrder.utr,
+                  smsCrossVerification: existingOrder.smsCrossVerification ?? null,
                   failureReason: existingOrder.failureReason,
                   expiresAt: existingOrder.expiresAt,
                   reconciledAt: existingOrder.reconciledAt,
@@ -633,10 +657,29 @@ export function StudentYoupiCheckoutDialog({
     }
   };
 
-  const handleCustomerSubmitted = async () => {
+  const handleCustomerSubmitted = async (opts?: { requireUtr?: boolean }) => {
     if (!order || actionInFlightRef.current) return;
+    if (order.smsCrossVerification?.studentSubmittedUtr) {
+      toast.info('Your UTR reference has already been submitted for this payment.');
+      return;
+    }
     const key = getOrderIdentityKey(order);
     if (!key) return;
+
+    const rawTrimmed = utrInput.trim();
+    const shouldValidateUtr = Boolean(opts?.requireUtr || rawTrimmed.length > 0);
+    let normalizedUtr: string | undefined;
+
+    if (shouldValidateUtr) {
+      const check = validateStudentUtrInput(utrInput);
+      if (!check.valid) {
+        setUtrValidationError(check.error);
+        return;
+      }
+      normalizedUtr = check.normalized;
+    }
+    setUtrValidationError(null);
+
     actionInFlightRef.current = true;
     setBusyAction('submitted');
     setErrorBanner(null);
@@ -647,21 +690,50 @@ export function StudentYoupiCheckoutDialog({
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Client-Channel': 'WEB' },
           credentials: 'same-origin',
-          body: JSON.stringify({ clientChannel: 'WEB' }),
+          body: JSON.stringify({
+            clientChannel: 'WEB',
+            ...(normalizedUtr ? { utr: normalizedUtr, requireUtr: true } : {}),
+          }),
         }
       );
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.status === 400 || res.status === 409) {
+        const msg =
+          (typeof json.error === 'string' && json.error) ||
+          'Unable to accept UTR submission for this payment.';
+        setUtrValidationError(msg);
+        toast.error(msg);
+        return;
+      }
       if (!res.ok && res.status !== 202) {
         throw new Error(
           (typeof json.error === 'string' && json.error) || 'Unable to confirm payment submission.'
         );
       }
 
+      setUtrInput('');
+      const fallbackCrossCheck: StudentUtrCrossCheckSummary | null =
+        (json.smsCrossVerification as StudentUtrCrossCheckSummary | null | undefined) ??
+        (normalizedUtr
+          ? {
+              status: 'WAITING_FOR_SMS',
+              studentSubmittedUtr: normalizedUtr,
+              submittedAt: new Date().toISOString(),
+              matchedSource: null,
+              maskedTransactionRef: null,
+              detectionTime: null,
+              provisionalOnly: true,
+              message:
+                'Your transaction reference has been recorded. Waiting for incoming bank credit SMS to cross-verify.',
+            }
+          : null);
+
       setStableOrder((prev) =>
         mergeOrderResponse(
           prev,
           {
             ...json,
+            smsCrossVerification: fallbackCrossCheck,
             upiUri: null,
             canRetry: false,
             canCancel: false,
@@ -672,7 +744,13 @@ export function StudentYoupiCheckoutDialog({
           fee.id
         )
       );
-      toast.success('Payment submitted for bank verification. Please do not pay again.');
+      if (fallbackCrossCheck?.status === 'SMS_MATCHED') {
+        toast.success('Bank SMS matched with your submitted UTR! Final confirmation is pending.');
+      } else if (normalizedUtr) {
+        toast.success('UTR recorded. Waiting for bank SMS verification.');
+      } else {
+        toast.success('Payment submitted for bank verification. Please do not pay again.');
+      }
       await onPaymentStateChangedRef.current();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to update submission status';
@@ -871,10 +949,10 @@ export function StudentYoupiCheckoutDialog({
             <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 space-y-2">
               <div className="flex items-center gap-2 font-bold text-sm">
                 <CheckCircle2 size={18} className="text-emerald-600" />
-                Rent Payment Confirmed & Reconciled
+                Payment Successful — Rent Payment Confirmed &amp; Reconciled
               </div>
               <p>
-                Your ₹{order.amount} rent payment is authoritatively settled.
+                Your ₹{formatRupeesDisplay(order.amount)} rent payment is authoritatively settled.
               </p>
               <div className="font-mono text-[11px] bg-white/80 rounded-lg p-2.5 border border-emerald-200 space-y-1">
                 <div>Order Ref: {order.merchantOrderId || order.paymentOrderId}</div>
@@ -892,61 +970,220 @@ export function StudentYoupiCheckoutDialog({
           )}
 
           {/* State 3: Uncertain / Held (PROCESSING, PENDING_VERIFICATION, OBSERVED_SUCCESS, MANUAL_REVIEW) */}
-          {order && gwStatus !== 'RECONCILED' && isUncertainHold && (
-            <div
-              className={`p-4 rounded-xl border space-y-3 ${
-                gwStatus === 'MANUAL_REVIEW'
-                  ? 'bg-rose-50 border-rose-200 text-rose-900'
-                  : gwStatus === 'OBSERVED_SUCCESS'
-                  ? 'bg-sky-50 border-sky-200 text-sky-900'
-                  : 'bg-amber-50 border-amber-200 text-amber-900'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2 font-bold text-sm">
-                  {gwStatus === 'MANUAL_REVIEW' ? (
-                    <ShieldAlert size={18} className="text-rose-600" />
-                  ) : (
-                    <Clock size={18} className="text-amber-600" />
-                  )}
-                  <span>
-                    {gwStatus === 'OBSERVED_SUCCESS'
-                      ? 'Payment Signal Observed — Final Bank Confirmation Pending'
-                      : gwStatus === 'MANUAL_REVIEW'
-                      ? 'Payment Under Manual Verification Review'
-                      : 'Payment Confirmation In Progress'}
+          {order && gwStatus !== 'RECONCILED' && isUncertainHold && (() => {
+            const smsCross = order.smsCrossVerification ?? null;
+            const isSmsMatched = smsCross?.status === 'SMS_MATCHED';
+            const isUtrMismatch = smsCross?.status === 'UTR_MISMATCH';
+            const isMissingSmsUtr = smsCross?.status === 'SMS_MISSING_UTR';
+            const isWaitingForSms = smsCross?.status === 'WAITING_FOR_SMS';
+            const needsStudentUtr = !smsCross?.studentSubmittedUtr;
+
+            return (
+              <div
+                data-testid={isSmsMatched ? 'youpi-sms-matched-banner' : undefined}
+                className={`p-4 rounded-xl border space-y-3 ${
+                  isSmsMatched
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : gwStatus === 'MANUAL_REVIEW' || isUtrMismatch
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : gwStatus === 'OBSERVED_SUCCESS'
+                    ? 'bg-sky-50 border-sky-200 text-sky-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 font-bold text-sm">
+                    {isSmsMatched ? (
+                      <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
+                    ) : gwStatus === 'MANUAL_REVIEW' || isUtrMismatch ? (
+                      <ShieldAlert size={18} className="text-rose-600 shrink-0" />
+                    ) : (
+                      <Clock size={18} className="text-amber-600 shrink-0" />
+                    )}
+                    <span>
+                      {isSmsMatched
+                        ? 'Bank SMS Matched'
+                        : isUtrMismatch
+                        ? 'Transaction Reference Mismatch — Verification Hold'
+                        : gwStatus === 'OBSERVED_SUCCESS'
+                        ? 'Payment Signal Observed — Final Bank Confirmation Pending'
+                        : gwStatus === 'MANUAL_REVIEW'
+                        ? 'Payment Under Manual Verification Review'
+                        : 'Payment Confirmation In Progress'}
+                    </span>
+                  </div>
+                  <span
+                    data-testid="youpi-checkout-status-badge"
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border ${
+                      isSmsMatched
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-white/80 border-current/20'
+                    }`}
+                  >
+                    {isSmsMatched
+                      ? 'SMS matched'
+                      : gwStatus === 'MANUAL_REVIEW' || isUtrMismatch
+                      ? 'Manual Verification'
+                      : 'Verifying payment...'}
                   </span>
                 </div>
-                <span
-                  data-testid="youpi-checkout-status-badge"
-                  className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-white/80 border border-current/20"
+
+                {isSmsMatched ? (
+                  <>
+                    <p className="font-medium text-emerald-900">
+                      Your payment notification has been matched with your submitted transaction reference. Final payment confirmation is pending.
+                    </p>
+                    <div className="font-mono text-[11px] bg-white rounded-lg p-3 border border-emerald-200 space-y-1.5 text-slate-800">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">Amount:</span>
+                        <strong>₹{formatRupeesDisplay(order.amount)}</strong>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">Student-submitted UTR:</span>
+                        <strong>{smsCross.studentSubmittedUtr}</strong>
+                      </div>
+                      {smsCross.maskedTransactionRef && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-500">Transaction reference:</span>
+                          <strong>{smsCross.maskedTransactionRef}</strong>
+                        </div>
+                      )}
+                      {smsCross.detectionTime && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-slate-500">Detection time:</span>
+                          <strong>{new Date(smsCross.detectionTime).toLocaleString()}</strong>
+                        </div>
+                      )}
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">Status:</span>
+                        <strong className="text-emerald-700">SMS matched</strong>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-emerald-800/90">
+                      This is a provisional match. Your rent bill remains pending until final authoritative bank settlement completes.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-semibold">
+                      Do NOT pay again or retry. Your payment session reservation is safely held while StayKosh completes bank verification.
+                    </p>
+
+                    {isMissingSmsUtr && smsCross && (
+                      <div className="p-2.5 rounded-lg bg-white/80 border border-amber-300 text-amber-900 space-y-1">
+                        <div className="font-bold">Bank SMS did not contain a UTR reference</div>
+                        <p>{smsCross.message}</p>
+                      </div>
+                    )}
+
+                    {isUtrMismatch && smsCross && (
+                      <div className="p-2.5 rounded-lg bg-white/80 border border-rose-300 text-rose-900 space-y-1">
+                        <div className="font-bold">UTR Mismatch Detected</div>
+                        <p>{smsCross.message}</p>
+                      </div>
+                    )}
+
+                    {isWaitingForSms && smsCross && (
+                      <div
+                        data-testid="youpi-waiting-for-sms"
+                        className="p-2.5 rounded-lg bg-white/90 border border-amber-300 text-amber-900 space-y-1"
+                      >
+                        <div className="font-bold flex items-center gap-1.5">
+                          <Loader2 size={12} className="animate-spin text-amber-700" />
+                          Waiting for bank SMS evidence...
+                        </div>
+                        <div className="font-mono text-[11px]">
+                          Student-submitted UTR: <strong>{smsCross.studentSubmittedUtr}</strong>
+                        </div>
+                        <p className="text-[11px] text-amber-800">
+                          Your reference is recorded and locked against duplicate submissions. Status refreshes automatically.
+                        </p>
+                      </div>
+                    )}
+
+                    {needsStudentUtr && (
+                      <div
+                        data-testid="youpi-utr-entry-card"
+                        className="p-3 rounded-lg bg-white border border-slate-200 text-slate-800 space-y-2.5"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="font-bold text-slate-900">Have you completed the payment?</div>
+                          <p className="text-[11px] text-slate-600">
+                            Enter the UTR / bank transaction reference shown in your UPI app (e.g. 12-digit UPI Ref ID) to cross-check bank SMS evidence.
+                          </p>
+                        </div>
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="youpi-held-utr-input"
+                            className="block text-[11px] font-semibold text-slate-700"
+                          >
+                            UTR / Bank Transaction Reference
+                          </label>
+                          <input
+                            id="youpi-held-utr-input"
+                            data-testid="youpi-student-utr-input"
+                            type="text"
+                            value={utrInput}
+                            onChange={(e) => {
+                              setUtrInput(e.target.value);
+                              if (utrValidationError) setUtrValidationError(null);
+                            }}
+                            disabled={busyAction !== null}
+                            placeholder="e.g. 612345678901"
+                            maxLength={40}
+                            className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                          />
+                          {utrValidationError && (
+                            <p className="text-[11px] text-rose-600 font-medium">{utrValidationError}</p>
+                          )}
+                        </div>
+                        <Button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleCustomerSubmitted({ requireUtr: true })}
+                          className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold h-9 text-xs"
+                        >
+                          {busyAction === 'submitted' ? (
+                            <>
+                              <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting UTR...
+                            </>
+                          ) : (
+                            'Submit UTR Reference'
+                          )}
+                        </Button>
+                        <p className="text-[10px] text-slate-500">
+                          Submitting a UTR does not settle rent on its own; bank SMS + authoritative confirmation are required.
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="font-mono text-[11px] bg-white/80 rounded-lg p-2.5 border border-current/15 space-y-1">
+                      <div>Status: <strong>{gwStatus}</strong></div>
+                      <div>Tracking Ref: {order.merchantOrderId || '—'}</div>
+                      {order.paymentOrderId && <div>Order ID: {order.paymentOrderId}</div>}
+                      {smsCross?.studentSubmittedUtr && (
+                        <div>Submitted UTR: {smsCross.studentSubmittedUtr}</div>
+                      )}
+                      {order.utr && !smsCross?.studentSubmittedUtr && <div>Observed UTR: {order.utr}</div>}
+                    </div>
+                  </>
+                )}
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
+                  }
+                  className="w-full bg-white font-semibold"
                 >
-                  {gwStatus === 'MANUAL_REVIEW' ? 'Manual Verification' : 'Verifying payment...'}
-                </span>
+                  <RefreshCw size={13} className={`mr-1.5 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
+                  Refresh Status
+                </Button>
               </div>
-              <p className="font-semibold">
-                Do NOT pay again or retry. Your payment session reservation is safely held while StayKosh completes bank verification.
-              </p>
-              <div className="font-mono text-[11px] bg-white/80 rounded-lg p-2.5 border border-current/15 space-y-1">
-                <div>Status: <strong>{gwStatus}</strong></div>
-                <div>Tracking Ref: {order.merchantOrderId || '—'}</div>
-                {order.paymentOrderId && <div>Order ID: {order.paymentOrderId}</div>}
-                {order.utr && <div>Observed UTR: {order.utr}</div>}
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busyAction !== null}
-                onClick={() =>
-                  syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
-                }
-                className="w-full bg-white font-semibold"
-              >
-                <RefreshCw size={13} className={`mr-1.5 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
-                Refresh Status
-              </Button>
-            </div>
-          )}
+            );
+          })()}
 
           {/* State 4: REFUND_PENDING or REFUNDED */}
           {order && (gwStatus === 'REFUND_PENDING' || gwStatus === 'REFUNDED') && (
@@ -1099,32 +1336,74 @@ export function StudentYoupiCheckoutDialog({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <Button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={handleCustomerSubmitted}
-                  className="sm:col-span-2 bg-slate-900 hover:bg-slate-800 text-white font-bold"
-                >
-                  {busyAction === 'submitted' ? (
-                    <>
-                      <Loader2 size={13} className="mr-1.5 animate-spin" /> Holding Verification...
-                    </>
-                  ) : (
-                    'I Have Completed Payment'
+              {/* Have you completed the payment? -> Student UTR entry */}
+              <div
+                data-testid="youpi-utr-entry-card"
+                className="p-3.5 rounded-xl border border-slate-200 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] space-y-2.5"
+              >
+                <div className="space-y-0.5">
+                  <div className="font-bold text-slate-900 dark:text-slate-100">
+                    Have you completed the payment?
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    After scanning and paying via UPI, enter the UTR / bank transaction reference shown in your UPI app below, then confirm. Entering a UTR does not settle rent by itself.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <label
+                    htmlFor="youpi-open-utr-input"
+                    className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    UTR / Bank Transaction Reference
+                  </label>
+                  <input
+                    id="youpi-open-utr-input"
+                    data-testid="youpi-student-utr-input"
+                    type="text"
+                    value={utrInput}
+                    onChange={(e) => {
+                      setUtrInput(e.target.value);
+                      if (utrValidationError) setUtrValidationError(null);
+                    }}
+                    disabled={busyAction !== null}
+                    placeholder="Enter 12-digit UPI UTR / Bank Ref No. (e.g. 612345678901)"
+                    maxLength={40}
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-[#1a3d52] bg-white dark:bg-[#122b3b] font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                  {utrValidationError && (
+                    <p className="text-[11px] text-rose-600 font-medium">{utrValidationError}</p>
                   )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
-                  }
-                >
-                  <RefreshCw size={12} className={`mr-1 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
-                  {busyAction === 'sync' ? 'Checking...' : 'Refresh'}
-                </Button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <Button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleCustomerSubmitted()}
+                    className="sm:col-span-2 bg-slate-900 hover:bg-slate-800 text-white font-bold"
+                  >
+                    {busyAction === 'submitted' ? (
+                      <>
+                        <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting Verification...
+                      </>
+                    ) : utrInput.trim() ? (
+                      'I Have Completed Payment (Submit UTR)'
+                    ) : (
+                      'I Have Completed Payment'
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
+                    }
+                  >
+                    <RefreshCw size={12} className={`mr-1 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
+                    {busyAction === 'sync' ? 'Checking...' : 'Refresh'}
+                  </Button>
+                </div>
               </div>
 
               {order.canCancel && (
