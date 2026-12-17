@@ -1255,9 +1255,16 @@ export default function StudentBillsPage() {
                             const remainingDue = Number(fee.balance_due ?? fee.amount ?? 0);
                             const feeYoupi = youpiState.ordersByFeeId[fee.id] || null;
                             const feeGwStatus = feeYoupi?.gatewayStatus || null;
+                            const hasLateUtrHold = Boolean(
+                              feeYoupi &&
+                                feeGwStatus === 'EXPIRED' &&
+                                feeYoupi.smsCrossVerification &&
+                                feeYoupi.smsCrossVerification.status !== 'NOT_SUBMITTED'
+                            );
                             const hasFeeYoupiHold =
                               fee.has_pending_gateway_order ||
-                              Boolean(feeYoupi && (feeYoupi.isUncertain || feeYoupi.reservationHeld));
+                              Boolean(feeYoupi && (feeYoupi.isUncertain || feeYoupi.reservationHeld)) ||
+                              hasLateUtrHold;
                             return (
                               <>
                                 <div className="text-xs text-slate-500 dark:text-slate-400">
@@ -1277,6 +1284,11 @@ export default function StudentBillsPage() {
                                     >
                                       {feeYoupi?.smsCrossVerification?.status === 'SMS_MATCHED'
                                         ? 'Bank SMS Matched — Final payment confirmation pending'
+                                        : feeYoupi?.smsCrossVerification?.status === 'WAITING_FOR_SMS' &&
+                                          feeGwStatus === 'EXPIRED'
+                                        ? 'Late UTR submitted — waiting for bank SMS verification'
+                                        : feeYoupi?.smsCrossVerification?.status === 'UTR_MISMATCH'
+                                        ? 'Transaction reference mismatch — under review'
                                         : feeGwStatus === 'OBSERVED_SUCCESS'
                                         ? 'Payment observed — awaiting final bank confirmation'
                                         : feeGwStatus === 'MANUAL_REVIEW'
@@ -1702,6 +1714,11 @@ export default function StudentBillsPage() {
         open={isYoupiDialogOpen}
         onOpenChange={setIsYoupiDialogOpen}
         fee={activeYoupiFee}
+        hostelName={
+          allocation?.hostels?.name ||
+          (activeYoupiFee ? youpiState.ordersByFeeId[activeYoupiFee.id]?.hostelName : null) ||
+          null
+        }
         existingOrder={
           activeYoupiFee ? youpiState.ordersByFeeId[activeYoupiFee.id] ?? null : null
         }

@@ -261,6 +261,18 @@ export function extractAmountInPaise(text: string): { amountPaise: bigint; amoun
   return tryAmount(creditNumMatch?.[1] || creditNumMatch?.[2]);
 }
 
+function cleanExtractedUtrCandidate(raw: string): string {
+  let clean = raw.trim().replace(/^[-_\/:]+|[-_\/:]+$/g, '').toUpperCase();
+  // Strip trailing bank / channel suffixes attached to numeric UTR/RRN (e.g. "635180018301-ICICI")
+  clean = clean.replace(/^(\d{8,24})[-_\/][A-Z][A-Z0-9_-]*$/, '$1');
+  // Strip explicit trailing bank / rail token from alphanumeric UTR references
+  clean = clean.replace(
+    /-(?:ICICI|HDFC|SBI|AXIS|KOTAK|YESBANK|YESB|YES|PNB|BOB|IDFC|INDUS|FEDBNK|FEDERAL|CANARA|UNION|BARODA|PAYTM|PHONEPE|GPAY|BANK|UPI|IMPS|NEFT|RTGS|CR|DR)(?:_[A-Z0-9]+)?$/i,
+    ''
+  );
+  return clean.replace(/[-_]+$/g, '');
+}
+
 export function extractBankIdentifiers(text: string): {
   utrNormalized: string | null;
   upiTrRef: string | null;
@@ -281,7 +293,7 @@ export function extractBankIdentifiers(text: string): {
   for (const pat of utrPatterns) {
     const match = text.match(pat);
     if (match?.[1]) {
-      const candidate = match[1].trim().replace(/[-_]+$/g, '').toUpperCase();
+      const candidate = cleanExtractedUtrCandidate(match[1]);
       if (candidate !== upiTrRef && /[0-9]/.test(candidate) && candidate.length >= 8) {
         utr = candidate;
         break;
@@ -421,7 +433,11 @@ export function parseTransactionNotification(input: {
   }
 
   const ids = extractBankIdentifiers(combined);
-  const parsedDate = input.receivedAt ? new Date(input.receivedAt) : new Date();
+  const normalizedReceivedAt =
+    typeof input.receivedAt === 'string' && /^\d{10,16}$/.test(input.receivedAt.trim())
+      ? Number(input.receivedAt.trim())
+      : input.receivedAt;
+  const parsedDate = normalizedReceivedAt ? new Date(normalizedReceivedAt) : new Date();
   const observedAt = Number.isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString();
   const senderOrBank = resolveSenderOrBankName(input.sender, combined);
 

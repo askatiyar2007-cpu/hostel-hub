@@ -346,6 +346,7 @@ function buildClientOrderResponse(params: {
     upiUri: params.youpiOrder.upiUri,
     upiTrRef: params.youpiOrder.activeAttempt?.upiTrRef || null,
     payeeName: params.youpiOrder.payeeName,
+    payeeVpa: params.youpiOrder.activeAttempt?.payeeVpa || null,
     checkoutUrl: params.youpiOrder.checkoutUrl,
     ...(params.youpiOrder.externalProvider ? { externalProvider: params.youpiOrder.externalProvider } : {}),
     ...(params.youpiOrder.providerPaymentLinks ? { providerPaymentLinks: params.youpiOrder.providerPaymentLinks } : {}),
@@ -581,6 +582,35 @@ export async function handleYoupiCreateOrder(
         { error: 'Fee is already fully settled; overpayment prevented', code: 'FEE_ALREADY_SETTLED' },
         { status: 400 }
       );
+    }
+
+    const existingGatewayIds = ((existingPayments || []) as Array<Record<string, unknown>>)
+      .filter((r) => r.payment_mode === 'gateway' && r.id)
+      .map((r) => String(r.id));
+    if (existingGatewayIds.length > 0) {
+      try {
+        const { data: utrHoldLogs } = await serviceClient
+          .from('payment_gateway_audit_logs')
+          .select('payment_id')
+          .in('payment_id', existingGatewayIds)
+          .eq('action', 'STUDENT_UTR_SUBMITTED')
+          .limit(1);
+        const submittedHold = Array.isArray(utrHoldLogs) ? utrHoldLogs[0] : null;
+        if (submittedHold?.payment_id) {
+          return NextResponse.json(
+            {
+              error:
+                'A UTR reference has already been submitted on a previous payment attempt for this fee and is awaiting verification.',
+              code: 'LATE_PAYMENT_EVIDENCE_PENDING_VERIFICATION',
+              conflict_type: 'LATE_UTR_HOLD',
+              active_payment_id: String(submittedHold.payment_id),
+            },
+            { status: 409 }
+          );
+        }
+      } catch {
+        // Non-fatal in minimal test mocks without audit table
+      }
     }
 
     // Never trust client merchantId / hostelId / ownerId — resolve exclusively from fee.hostel_id
@@ -1156,6 +1186,12 @@ export async function handleYoupiGetOrderStatus(
             },
           ]);
           const smsCrossVerification = crossCheckMap.get(stored.id) ?? null;
+          const hasLateCrossHold = Boolean(
+            smsCrossVerification &&
+              ['WAITING_FOR_SMS', 'SMS_MATCHED', 'SMS_MISSING_UTR', 'UTR_MISMATCH'].includes(
+                smsCrossVerification.status
+              )
+          );
           return NextResponse.json({
             paymentId: stored.id,
             feeId: stored.student_fees_id || stored.fee_id,
@@ -1170,8 +1206,8 @@ export async function handleYoupiGetOrderStatus(
             alreadyProcessed: syncOutcome.alreadyProcessed,
             reservationHeld: syncOutcome.reservationHeld,
             isUncertain: syncOutcome.isUncertain,
-            awaitingReconciliation: lookup.order.awaitingReconciliation,
-            canRetry: !syncOutcome.isUncertain && lookup.order.canRetry,
+            awaitingReconciliation: hasLateCrossHold || lookup.order.awaitingReconciliation,
+            canRetry: !hasLateCrossHold && !syncOutcome.isUncertain && lookup.order.canRetry,
             canCancel: lookup.order.canCancel,
             amount: lookup.order.amount,
             amountPaise: lookup.order.amountPaise,
@@ -1179,6 +1215,7 @@ export async function handleYoupiGetOrderStatus(
             upiUri: lookup.order.status === 'PENDING' || lookup.order.status === 'INITIATED' ? lookup.order.upiUri : null,
             upiTrRef: lookup.order.activeAttempt?.upiTrRef || stored.gateway_upi_tr_ref || null,
             payeeName: lookup.order.payeeName ?? runtime.payeeName ?? null,
+            payeeVpa: lookup.order.activeAttempt?.payeeVpa ?? runtime.payeeVpa ?? null,
             utr: syncOutcome.utr || lookup.order.activeAttempt?.utr || stored.gateway_utr || null,
             smsCrossVerification,
             failureReason: lookup.order.activeAttempt?.failureReason || stored.gateway_last_error || null,
@@ -1206,6 +1243,12 @@ export async function handleYoupiGetOrderStatus(
       },
     ]);
     const smsCrossVerification = crossCheckMap.get(stored.id) ?? null;
+    const hasLateCrossHold = Boolean(
+      smsCrossVerification &&
+        ['WAITING_FOR_SMS', 'SMS_MATCHED', 'SMS_MISSING_UTR', 'UTR_MISMATCH'].includes(
+          smsCrossVerification.status
+        )
+    );
 
     return NextResponse.json({
       paymentId: stored.id,
@@ -1222,8 +1265,8 @@ export async function handleYoupiGetOrderStatus(
         stored.gateway_status === 'RECONCILED',
       reservationHeld: Boolean(stored.gateway_reservation_held),
       isUncertain: Boolean(stored.gateway_is_uncertain),
-      awaitingReconciliation: isHoldOrUncertainYoupiStatus(stored.gateway_status),
-      canRetry: isYoupiRetryPermittedStatus(stored.gateway_status),
+      awaitingReconciliation: hasLateCrossHold || isHoldOrUncertainYoupiStatus(stored.gateway_status),
+      canRetry: !hasLateCrossHold && isYoupiRetryPermittedStatus(stored.gateway_status),
       amount: paiseBigIntToFixedRupeesString(localPaise),
       amountPaise: localPaise.toString(),
       currency: 'INR',
@@ -1321,17 +1364,6 @@ export async function handleYoupiCustomerSubmitted(
       body = {};
     }
 
-    const currentGwStatus = String(stored.gateway_status || '').toUpperCase();
-    if (['RECONCILED', 'REFUNDED', 'REFUND_PENDING', 'FAILED', 'EXPIRED', 'CANCELLED'].includes(currentGwStatus)) {
-      return NextResponse.json(
-        {
-          error: `Payment order in ${currentGwStatus} state cannot accept payment completion submissions.`,
-          code: 'ORDER_NOT_ACCEPTING_SUBMISSION',
-        },
-        { status: 409 }
-      );
-    }
-
     const hasExplicitUtr =
       Object.prototype.hasOwnProperty.call(body, 'utr') || body.requireUtr === true;
     let utr: string | null = null;
@@ -1344,6 +1376,28 @@ export async function handleYoupiCustomerSubmitted(
         );
       }
       utr = validated.normalized;
+    }
+
+    const currentGwStatus = String(stored.gateway_status || '').toUpperCase();
+    const expiredRefMs = Date.parse(String(stored.gateway_expires_at || stored.created_at || ''));
+    const isWithinExpiredRecoveryWindow =
+      currentGwStatus === 'EXPIRED' &&
+      Boolean(hasExplicitUtr && utr) &&
+      Number.isFinite(expiredRefMs) &&
+      Date.now() - expiredRefMs <= 48 * 60 * 60 * 1000 &&
+      Date.now() >= expiredRefMs - 120_000;
+
+    if (
+      ['RECONCILED', 'REFUNDED', 'REFUND_PENDING', 'FAILED', 'CANCELLED'].includes(currentGwStatus) ||
+      (currentGwStatus === 'EXPIRED' && !isWithinExpiredRecoveryWindow)
+    ) {
+      return NextResponse.json(
+        {
+          error: `Payment order in ${currentGwStatus} state cannot accept payment completion submissions.`,
+          code: 'ORDER_NOT_ACCEPTING_SUBMISSION',
+        },
+        { status: 409 }
+      );
     }
 
     const payerVpa = typeof body.payerVpa === 'string' && body.payerVpa.trim() ? body.payerVpa.trim().toLowerCase() : null;
@@ -1480,6 +1534,7 @@ export async function handleYoupiCustomerSubmitted(
             submittedAt: submittedAtIso,
             clientChannel,
             provisionalOnly: true,
+            ...(isWithinExpiredRecoveryWindow ? { latePostExpiryEvidence: true } : {}),
           },
         });
       } catch {
@@ -1501,11 +1556,36 @@ export async function handleYoupiCustomerSubmitted(
           gatewayStatus: nextGwStatus,
           gatewaySettlementState: stored.gateway_settlement_state,
           createdAt: stored.created_at ?? null,
+          expiresAt: stored.gateway_expires_at ?? null,
         },
         studentSubmittedUtr: utr,
         submittedAt: submittedAtIso,
       });
     };
+
+    // Safe post-expiry provisional evidence recovery: allows student UTR submission without reactivating expired QR or settling fee
+    if (isWithinExpiredRecoveryWindow && utr) {
+      await recordStudentUtrAudit();
+      const smsCrossVerification = await runPostSubmitCrossCheck(currentGwStatus);
+      return NextResponse.json(
+        {
+          settled: false,
+          status: stored.payment_status || stored.status || 'expired',
+          gatewayStatus: 'EXPIRED',
+          settlementState: stored.gateway_settlement_state || 'NOT_RECONCILED',
+          reservationHeld: false,
+          isUncertain: false,
+          canRetry: false,
+          canCancel: false,
+          upiUri: null,
+          awaitingReconciliation: true,
+          latePostExpiryRecovery: true,
+          utr: stored.gateway_utr || null,
+          smsCrossVerification,
+        },
+        { status: 202 }
+      );
+    }
 
     // If order already moved to PROCESSING/PENDING_VERIFICATION/OBSERVED_SUCCESS without a student UTR,
     // allow adding the student UTR cleanly without repeating a PENDING -> PROCESSING upstream transition.

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
@@ -273,6 +274,7 @@ function buildInMemoryObserverDb(options?: {
     observations,
     auditLogs,
     gatewayAuditLogs,
+    orders,
     studentFeesTouched,
     electricityTouched,
   };
@@ -779,6 +781,7 @@ describe('Real Gmail + Android SMS Payment Observers & Verification Security', (
                     senderOrBank: 'HDFCBK',
                     receivingVpa: '9257266461@ybl',
                     observedAt: '2026-12-13T20:11:10Z',
+                    ingestedAt: '2026-12-13T20:18:00Z',
                     paymentReference: 'SK_7CEE9921_MXMA323X_797094',
                     matchedPaymentId: PAY_1,
                     matchedFeeId: FEE_1,
@@ -811,6 +814,7 @@ describe('Real Gmail + Android SMS Payment Observers & Verification Security', (
     expect(screen.getByText('₹1.00')).toBeInTheDocument();
     expect(screen.getByText('434890123456')).toBeInTheDocument();
     expect(screen.getByText('SMS')).toBeInTheDocument();
+    expect(screen.getByText(/Ingested:/i)).toBeInTheDocument();
     expect(screen.getByText('Awaiting Authoritative Verification')).toBeInTheDocument();
 
     // Opening Gmail consent modal displays exact scope & exclusion disclosures
@@ -993,5 +997,334 @@ describe('Real Gmail + Android SMS Payment Observers & Verification Security', (
     });
     expect(mismatchRes.status).toBe('UTR_MISMATCH');
     expect(db.studentFeesTouched.length).toBe(0);
+  });
+
+  it('18. Extracts exact 12-digit ICICI & bank-suffixed UTRs without inventing missing VPA or account tail', () => {
+    const iciciRaw =
+      'Dear Customer, Acct XX571 is credited with Rs 1.00 on 17-Dec-26 from Raghav Sharma. UPI:635180018301-ICICI Bank.';
+    const parsedIcici = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'AX-ICICIT-S',
+      text: iciciRaw,
+      receivedAt: '2026-12-17T18:11:48.506Z',
+    });
+    expect(parsedIcici.accepted).toBe(true);
+    if (!parsedIcici.accepted) return;
+    expect(parsedIcici.parsed.amountPaise).toBe(100n);
+    expect(parsedIcici.parsed.direction).toBe('CREDIT');
+    expect(parsedIcici.parsed.utrNormalized).toBe('635180018301');
+    expect(parsedIcici.parsed.senderOrBank).toBe('ICICI');
+    expect(parsedIcici.parsed.receivingVpa).toBeNull();
+    expect(parsedIcici.parsed.receivingAccountLast4).toBeNull();
+    expect(parsedIcici.parsed.observedAt).toBe('2026-12-17T18:11:48.506Z');
+
+    // Other bank-suffix formats strip cleanly too without harming alphanumeric UTRs
+    const variants = [
+      { sender: 'HDFCBK', text: 'Rs 1.00 credited to a/c **1234. UPI:612345678901-HDFC Bank', utr: '612345678901', last4: '1234' },
+      { sender: 'SBIINB', text: 'INR 5000.00 credited via UPI:609988776655-SBI on 17-12-26', utr: '609988776655', last4: null },
+      { sender: 'AXISBK', text: 'INR 1.00 credited Ref No 601122334455-AXIS', utr: '601122334455', last4: null },
+    ];
+    for (const v of variants) {
+      const p = parseTransactionNotification({ source: 'ANDROID_SMS', sender: v.sender, text: v.text });
+      expect(p.accepted).toBe(true);
+      if (p.accepted) {
+        expect(p.parsed.utrNormalized).toBe(v.utr);
+        expect(p.parsed.receivingVpa).toBeNull();
+        expect(p.parsed.receivingAccountLast4).toBe(v.last4);
+      }
+    }
+  });
+
+  it('19. Authenticates swiped-away Android background uploads via encrypted device HMAC while preserving consent, revocation, and hostel isolation', async () => {
+    process.env.MERCHANT_CREDENTIALS_ENCRYPTION_KEY =
+      process.env.MERCHANT_CREDENTIALS_ENCRYPTION_KEY || 'a'.repeat(64);
+    const db = buildInMemoryObserverDb();
+
+    // Register Android device via owner session -> receives raw deviceIngestSecret once, stored encrypted
+    const regRes = await handleOwnerYoupiObserversPost(
+      new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-observers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hostelId: HOSTEL_A,
+          action: 'android_register_device',
+          consentAccepted: true,
+          deviceKey: 'poco_f1_hmac_01',
+          deviceName: 'Xiaomi POCO F1',
+          captureMode: 'SMS_OBSERVER',
+          permissionStatus: 'CONNECTED',
+        }),
+      }),
+      { getAuthUser: async () => ({ id: OWNER_A }), getServiceClient: () => db.client }
+    );
+    expect(regRes.status).toBe(200);
+    const regJson = (await regRes.json()) as { device: { id: string }; deviceIngestSecret?: string };
+    expect(regJson.device.id).toBeTruthy();
+    expect(regJson.deviceIngestSecret).toMatch(/^sk_devsec_/);
+    expect(String(db.devices[0]?.device_secret_encrypted)).toMatch(/^enc:v1:/);
+    expect(String(db.devices[0]?.device_secret_encrypted)).not.toContain(regJson.deviceIngestSecret!);
+
+    // Owner GET endpoint NEVER leaks deviceIngestSecret or encrypted secret
+    const ownerGet = await handleOwnerYoupiObserversGet(
+      new NextRequest(`https://staykosh-phi.vercel.app/api/owner/payments/youpi-observers?hostelId=${HOSTEL_A}`),
+      { getAuthUser: async () => ({ id: OWNER_A }), getServiceClient: () => db.client }
+    );
+    const ownerGetText = await ownerGet.text();
+    expect(ownerGetText).not.toContain(regJson.deviceIngestSecret!);
+    expect(ownerGetText).not.toContain('device_secret_encrypted');
+    expect(ownerGetText).not.toContain('enc:v1:');
+
+    const signReq = (bodyObj: Record<string, unknown>, tsOffsetMs = 0) => {
+      const rawBody = JSON.stringify(bodyObj);
+      const ts = String(Date.now() + tsOffsetMs);
+      const canonical = `${ts}.POST./api/owner/payments/youpi-observers.${rawBody}`;
+      const sig = createHmac('sha256', regJson.deviceIngestSecret!).update(canonical, 'utf8').digest('hex');
+      return new NextRequest('https://staykosh-phi.vercel.app/api/owner/payments/youpi-observers', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-staykosh-device-id': regJson.device.id,
+          'x-staykosh-timestamp': ts,
+          'x-staykosh-signature': sig,
+        },
+        body: rawBody,
+      });
+    };
+
+    // Background SMS upload WITHOUT user session succeeds with valid HMAC & dedupes safely
+    const smsPayload = {
+      hostelId: HOSTEL_A,
+      action: 'android_ingest_event',
+      signalKind: 'SMS',
+      externalEventId: 'native_bg_icici_1',
+      sender: 'AX-ICICIT-S',
+      receivedAt: '2026-12-17T18:11:48.506Z',
+      text: 'Dear Customer, Acct XX571 is credited with Rs 1.00 on 17-Dec-26 from Raghav Sharma. UPI:635180018301-ICICI Bank.',
+    };
+    const bgRes = await handleOwnerYoupiObserversPost(signReq(smsPayload), {
+      getAuthUser: async () => null,
+      getServiceClient: () => db.client,
+    });
+    expect(bgRes.status).toBe(200);
+    const bgJson = (await bgRes.json()) as { accepted: boolean; duplicate: boolean };
+    expect(bgJson.accepted).toBe(true);
+    expect(bgJson.duplicate).toBe(false);
+
+    // Retry of same queued native SMS after network recovery deduplicates idempotently
+    const retryRes = await handleOwnerYoupiObserversPost(
+      signReq({ ...smsPayload, externalEventId: 'native_bg_icici_retry_1' }),
+      { getAuthUser: async () => null, getServiceClient: () => db.client }
+    );
+    expect(retryRes.status).toBe(200);
+    expect(((await retryRes.json()) as { duplicate: boolean }).duplicate).toBe(true);
+    expect(db.observations.length).toBe(1);
+
+    // Cross-hostel upload via stolen HOSTEL_B ID is rejected 403
+    const crossHostelRes = await handleOwnerYoupiObserversPost(
+      signReq({ ...smsPayload, hostelId: HOSTEL_B, externalEventId: 'native_cross_hostel' }),
+      { getAuthUser: async () => null, getServiceClient: () => db.client }
+    );
+    expect(crossHostelRes.status).toBe(403);
+    expect(((await crossHostelRes.json()) as { code: string }).code).toBe('DEVICE_HOSTEL_MISMATCH');
+
+    // Privileged action via device HMAC is rejected 403
+    const privRes = await handleOwnerYoupiObserversPost(
+      signReq({ hostelId: HOSTEL_A, action: 'revoke_consent', observerType: 'ANDROID_SMS' }),
+      { getAuthUser: async () => null, getServiceClient: () => db.client }
+    );
+    expect(privRes.status).toBe(403);
+    expect(((await privRes.json()) as { code: string }).code).toBe('DEVICE_ACTION_FORBIDDEN');
+
+    // Stale timestamp (> 5m old) rejected 401
+    const staleRes = await handleOwnerYoupiObserversPost(signReq(smsPayload, -10 * 60_000), {
+      getAuthUser: async () => null,
+      getServiceClient: () => db.client,
+    });
+    expect(staleRes.status).toBe(401);
+
+    // Revoking owner SMS consent immediately blocks subsequent device HMAC uploads with 403
+    await revokeObserverConsentAndPurge(db.client, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      observerType: 'ANDROID_SMS',
+    });
+    const afterRevokeRes = await handleOwnerYoupiObserversPost(
+      signReq({ ...smsPayload, externalEventId: 'native_after_revoke' }),
+      { getAuthUser: async () => null, getServiceClient: () => db.client }
+    );
+    expect(afterRevokeRes.status).toBe(403);
+    expect(db.studentFeesTouched.length).toBe(0);
+    expect(db.electricityTouched.length).toBe(0);
+  });
+
+  it('20. Recovers post-expiry pre-cutoff SMS provisionally with separate observedAt vs ingestedAt while keeping multiple concurrent orders ambiguous', async () => {
+    const expiredOrderCreated = '2026-12-17T18:10:19.000Z';
+    const expiredOrderExpires = '2026-12-17T18:15:19.815Z';
+    const smsObservedPreExpiry = '2026-12-17T18:11:48.506Z';
+    const delayedUploadAt = '2026-12-17T18:30:00.000Z';
+
+    const db = buildInMemoryObserverDb({
+      initialOrders: [
+        {
+          id: PAY_1,
+          student_fees_id: FEE_1,
+          fee_id: FEE_1,
+          hostel_id: HOSTEL_A,
+          payment_mode: 'gateway',
+          gateway_provider: 'youpi',
+          reference_number: 'SK_7CEE_EXP_1',
+          gateway_order_id: 'ord_25f2d55b86a54fcfac099af79044c872',
+          gateway_status: 'EXPIRED',
+          gateway_settlement_state: 'NOT_RECONCILED',
+          status: 'expired',
+          amount: 1,
+          amount_paid: 0,
+          amount_paise: 100,
+          gateway_upi_tr_ref: 'YPIMERCH_EXP_001',
+          gateway_expires_at: expiredOrderExpires,
+          created_at: expiredOrderCreated,
+        },
+      ],
+    });
+
+    const parsedSms = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'AX-ICICIT-S',
+      text: 'Dear Customer, Acct XX571 is credited with Rs 1.00 on 17-Dec-26 from Raghav Sharma. UPI:635180018301-ICICI Bank.',
+      receivedAt: smsObservedPreExpiry,
+    });
+    expect(parsedSms.accepted).toBe(true);
+    if (!parsedSms.accepted) return;
+
+    // A) Late ingest on single EXPIRED order paid before expiry -> candidate only (POSSIBLE_PAYMENT_MATCH), preserves observedAt != ingestedAt
+    const lateIngest = await ingestAndMatchTransactionObservation(db.client, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'sms_icici_post_expiry_recover',
+      parsed: parsedSms.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+      ingestedAt: delayedUploadAt,
+    });
+    expect(lateIngest.duplicate).toBe(false);
+    expect(lateIngest.match.verificationStatus).toBe('POSSIBLE_PAYMENT_MATCH');
+    expect(lateIngest.match.matchReason).toBe('POST_EXPIRY_CANDIDATE_AMOUNT_WINDOW_UNCONFIRMED_IDENTITY');
+    expect(lateIngest.observation?.observedAt).toBe(smsObservedPreExpiry);
+    expect(lateIngest.observation?.ingestedAt).toBe(delayedUploadAt);
+    expect(lateIngest.observation?.receivingVpa).toBeNull();
+    expect(db.orders[0]?.gateway_status).toBe('EXPIRED'); // NEVER reactivates expired QR
+    expect(db.studentFeesTouched.length).toBe(0);
+
+    // B) Student late UTR cross-check succeeds cleanly against the recovered pre-expiry SMS
+    const cross = await reconcileStudentUtrWithHostelObservations(db.client, {
+      payment: {
+        id: PAY_1,
+        feeId: FEE_1,
+        hostelId: HOSTEL_A,
+        studentId: 'stu_gotiya',
+        paymentReference: 'SK_7CEE_EXP_1',
+        gatewayOrderId: 'ord_25f2d55b86a54fcfac099af79044c872',
+        amountPaise: 100n,
+        gatewayStatus: 'EXPIRED',
+        gatewaySettlementState: 'NOT_RECONCILED',
+        createdAt: expiredOrderCreated,
+        expiresAt: expiredOrderExpires,
+      },
+      studentSubmittedUtr: '635180018301',
+      submittedAt: delayedUploadAt,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(cross.status).toBe('SMS_MATCHED');
+    expect(cross.provisionalOnly).toBe(true);
+    expect(db.observations[0]?.match_reason).toBe('POST_EXPIRY_STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL');
+    expect(db.studentFeesTouched.length).toBe(0);
+    expect(db.electricityTouched.length).toBe(0);
+
+    // C) Payment occurring AFTER order expiry (outside expiry window) MUST NOT match EXPIRED order
+    const outOfWindowParsed = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'AX-ICICIT-S',
+      text: 'Dear Customer, Acct XX571 is credited with Rs 1.00 on 17-Dec-26. UPI:635180099999-ICICI Bank.',
+      receivedAt: '2026-12-17T18:22:00.000Z', // 7 minutes after 18:15:19 expiry
+    });
+    expect(outOfWindowParsed.accepted).toBe(true);
+    if (outOfWindowParsed.accepted) {
+      const outRes = evaluateObservationMatch({
+        parsed: outOfWindowParsed.parsed,
+        expectedReceivingVpa: '9257266461@ybl',
+        hostelOrders: [
+          {
+            paymentId: PAY_1,
+            feeId: FEE_1,
+            hostelId: HOSTEL_A,
+            paymentReference: 'SK_7CEE_EXP_1',
+            gatewayOrderId: 'ord_25f2d55b86a54fcfac099af79044c872',
+            gatewayAttemptId: null,
+            gatewayStatus: 'EXPIRED',
+            gatewaySettlementState: 'NOT_RECONCILED',
+            localStatus: 'expired',
+            amountPaise: 100n,
+            upiTrRef: null,
+            utr: null,
+            studentSubmittedUtr: '635180099999',
+            createdAt: expiredOrderCreated,
+            expiresAt: expiredOrderExpires,
+          },
+        ],
+      });
+      expect(outRes.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+      expect(outRes.matchReason).toBe('POST_EXPIRY_TRANSACTION_OUTSIDE_ORDER_WINDOW');
+    }
+
+    // D) Multiple concurrent / overlapping orders of same amount MUST remain ambiguous without UTR/TR
+    const parsedNoUtrOrder = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'AX-ICICIT-S',
+      text: 'Dear Customer, Acct XX571 is credited with Rs 1.00 on 17-Dec-26. UPI:635180088888-ICICI Bank.',
+      receivedAt: smsObservedPreExpiry,
+    });
+    if (parsedNoUtrOrder.accepted) {
+      const ambRes = evaluateObservationMatch({
+        parsed: parsedNoUtrOrder.parsed,
+        expectedReceivingVpa: '9257266461@ybl',
+        hostelOrders: [
+          {
+            paymentId: PAY_1,
+            feeId: FEE_1,
+            hostelId: HOSTEL_A,
+            paymentReference: 'SK_A',
+            gatewayOrderId: 'ord_A',
+            gatewayAttemptId: null,
+            gatewayStatus: 'EXPIRED',
+            gatewaySettlementState: 'NOT_RECONCILED',
+            localStatus: 'expired',
+            amountPaise: 100n,
+            upiTrRef: null,
+            utr: null,
+            createdAt: expiredOrderCreated,
+            expiresAt: expiredOrderExpires,
+          },
+          {
+            paymentId: PAY_2,
+            feeId: 'fee_2',
+            hostelId: HOSTEL_A,
+            paymentReference: 'SK_B',
+            gatewayOrderId: 'ord_B',
+            gatewayAttemptId: null,
+            gatewayStatus: 'PENDING',
+            gatewaySettlementState: 'NOT_RECONCILED',
+            localStatus: 'pending',
+            amountPaise: 100n,
+            upiTrRef: null,
+            utr: null,
+            createdAt: '2026-12-17T18:10:50.000Z',
+            expiresAt: '2026-12-17T18:20:50.000Z',
+          },
+        ],
+      });
+      expect(ambRes.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+      expect(ambRes.matchReason).toContain('AMBIGUOUS_MULTIPLE_CONCURRENT_ORDERS (2)');
+      expect(ambRes.matchedOrder).toBeNull();
+    }
   });
 });

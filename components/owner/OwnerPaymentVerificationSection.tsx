@@ -612,6 +612,7 @@ export function OwnerPaymentVerificationSection({
                   <th className="py-2.5 px-3">Amount</th>
                   <th className="py-2.5 px-3">Transaction Ref / UTR</th>
                   <th className="py-2.5 px-3">Evidence Source</th>
+                  <th className="py-2.5 px-3">Observed / Uploaded</th>
                   <th className="py-2.5 px-3">Verification Status</th>
                 </tr>
               </thead>
@@ -635,6 +636,14 @@ export function OwnerPaymentVerificationSection({
                     <td className="py-2.5 px-3 font-medium">
                       {formatEvidenceSourceLabel(obs.source)}
                     </td>
+                    <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      <div>Tx: {new Date(obs.observedAt).toLocaleString()}</div>
+                      {obs.ingestedAt && obs.ingestedAt !== obs.observedAt && (
+                        <div className="text-[10px] text-slate-400">
+                          Ingested: {new Date(obs.ingestedAt).toLocaleString()}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3">
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${getVerificationBadgeClass(
@@ -650,6 +659,11 @@ export function OwnerPaymentVerificationSection({
                         )}
                         {obs.verificationStatusLabel}
                       </span>
+                      {obs.verificationStatus === 'POSSIBLE_PAYMENT_MATCH' && (
+                        <div className="text-[10px] text-amber-700 mt-0.5">
+                          Candidate match (amount/time only) — awaiting UTR &amp; bank statement
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}

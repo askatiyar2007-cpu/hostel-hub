@@ -47,6 +47,7 @@ export interface CandidateGatewayPaymentOrder {
   studentSubmittedUtr?: string | null;
   receivingVpa?: string | null;
   createdAt: string | null;
+  expiresAt?: string | null;
 }
 
 export interface StoredObservationSummary {
@@ -62,6 +63,7 @@ export interface StoredObservationSummary {
   senderOrBank: string | null;
   receivingVpa: string | null;
   observedAt: string;
+  ingestedAt?: string | null;
   paymentReference: string | null;
   matchedPaymentId: string | null;
   matchedFeeId: string | null;
@@ -142,6 +144,46 @@ export function isObservationWithinPaymentWindow(
   // Allow observation from 2 minutes before order creation (clock skew) up to 24h after
   const diffMs = obsMs - createdMs;
   return diffMs >= -120_000 && diffMs <= 24 * 60 * 60 * 1000;
+}
+
+/**
+ * Checks whether the original bank transaction timestamp occurred while an EXPIRED order
+ * was actually open (with bounded +/-2m clock/SMS-delivery skew), preventing stale reuse
+ * of expired orders for later unrelated payments while recovering late-arriving evidence.
+ */
+export function isTransactionWithinExpiredOrderWindow(
+  observedAt: string | null | undefined,
+  orderCreatedAt: string | null | undefined,
+  orderExpiresAt?: string | null | undefined
+): boolean {
+  if (!orderCreatedAt || !observedAt) return false;
+  const obsMs = Date.parse(observedAt);
+  const createdMs = Date.parse(orderCreatedAt);
+  if (!Number.isFinite(obsMs) || !Number.isFinite(createdMs)) return false;
+
+  const lowerMs = createdMs - 120_000;
+  const fallbackExpiryMs = createdMs + 15 * 60_000;
+  const parsedExpiryMs = orderExpiresAt ? Date.parse(orderExpiresAt) : NaN;
+  const effectiveExpiryMs = Number.isFinite(parsedExpiryMs) ? parsedExpiryMs : fallbackExpiryMs;
+  const upperMs = effectiveExpiryMs + 120_000;
+
+  return obsMs >= lowerMs && obsMs <= upperMs;
+}
+
+export function isOrderEligibleForTransactionTime(
+  order: Pick<CandidateGatewayPaymentOrder, 'gatewayStatus' | 'createdAt' | 'expiresAt'>,
+  observedAt: string | null | undefined
+): { eligible: boolean; postExpiryRecovery: boolean } {
+  const gs = String(order.gatewayStatus || '').toUpperCase();
+  if (['FAILED', 'CANCELLED', 'REFUNDED', 'REFUND_PENDING'].includes(gs)) {
+    return { eligible: false, postExpiryRecovery: false };
+  }
+  if (gs === 'EXPIRED') {
+    const within = isTransactionWithinExpiredOrderWindow(observedAt, order.createdAt, order.expiresAt);
+    return { eligible: within, postExpiryRecovery: within };
+  }
+  const within = isObservationWithinPaymentWindow(observedAt, order.createdAt);
+  return { eligible: within, postExpiryRecovery: false };
 }
 
 function getEffectiveOrderUtrUpper(o: CandidateGatewayPaymentOrder): string | null {
@@ -225,6 +267,21 @@ export function evaluateObservationMatch(input: {
     }
     if (trMatches.length === 1) {
       const order = trMatches[0];
+      const trElig = isOrderEligibleForTransactionTime(order, parsed.observedAt);
+      if (!trElig.eligible) {
+        const gs = String(order.gatewayStatus || '').toUpperCase();
+        return {
+          verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
+          verificationStatusLabel: VERIFICATION_STATUS_LABELS.REJECTED_DUPLICATE_MISMATCH,
+          matchedOrder: null,
+          matchReason:
+            gs === 'EXPIRED'
+              ? 'POST_EXPIRY_TRANSACTION_OUTSIDE_ORDER_WINDOW'
+              : `INELIGIBLE_ORDER_STATE_${gs || 'UNKNOWN'}`,
+          provisionalOnly: true,
+          conflicting: true,
+        };
+      }
       if (order.amountPaise !== parsed.amountPaise) {
         return {
           verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
@@ -260,6 +317,11 @@ export function evaluateObservationMatch(input: {
       const isAlreadyReconciled =
         order.gatewayStatus === 'RECONCILED' && order.gatewaySettlementState === 'RECONCILED';
       const studentMatched = Boolean(obsUtr && studentUtr && obsUtr === studentUtr);
+      const baseTrReason = studentMatched
+        ? 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL'
+        : obsUtr
+        ? 'EXACT_TR_AND_AMOUNT_PROVISIONAL'
+        : 'EXACT_TR_WITHOUT_BANK_UTR_PROVISIONAL';
       return {
         verificationStatus: isAlreadyReconciled
           ? 'PAYMENT_RECONCILED'
@@ -268,11 +330,7 @@ export function evaluateObservationMatch(input: {
           ? VERIFICATION_STATUS_LABELS.PAYMENT_RECONCILED
           : VERIFICATION_STATUS_LABELS.AWAITING_AUTHORITATIVE_VERIFICATION,
         matchedOrder: order,
-        matchReason: studentMatched
-          ? 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL'
-          : obsUtr
-          ? 'EXACT_TR_AND_AMOUNT_PROVISIONAL'
-          : 'EXACT_TR_WITHOUT_BANK_UTR_PROVISIONAL',
+        matchReason: trElig.postExpiryRecovery ? `POST_EXPIRY_${baseTrReason}` : baseTrReason,
         provisionalOnly: true,
         conflicting: false,
       };
@@ -282,16 +340,28 @@ export function evaluateObservationMatch(input: {
   // Priority 2: Exact UTR match against payment order, student-submitted UTR, or previously bound observation
   if (obsUtr) {
     const allBoundOrders = hostelOrders.filter((o) => getEffectiveOrderUtrUpper(o) === obsUtr);
-    const activeBoundOrders = allBoundOrders.filter((o) => {
-      const gs = String(o.gatewayStatus || '').toUpperCase();
-      if (['FAILED', 'EXPIRED', 'CANCELLED', 'REFUNDED', 'REFUND_PENDING'].includes(gs)) {
-        return false;
-      }
-      return isObservationWithinPaymentWindow(parsed.observedAt, o.createdAt);
-    });
+    const eligibleBoundMatches = allBoundOrders
+      .map((o) => ({ order: o, elig: isOrderEligibleForTransactionTime(o, parsed.observedAt) }))
+      .filter((entry) => entry.elig.eligible);
+
+    if (allBoundOrders.length === 1 && eligibleBoundMatches.length === 0) {
+      const boundStatus = String(allBoundOrders[0].gatewayStatus || '').toUpperCase();
+      return {
+        verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
+        verificationStatusLabel: VERIFICATION_STATUS_LABELS.REJECTED_DUPLICATE_MISMATCH,
+        matchedOrder: null,
+        matchReason:
+          boundStatus === 'EXPIRED'
+            ? 'POST_EXPIRY_TRANSACTION_OUTSIDE_ORDER_WINDOW'
+            : 'TRANSACTION_OUTSIDE_ORDER_WINDOW',
+        provisionalOnly: true,
+        conflicting: true,
+      };
+    }
+
     if (
       allBoundOrders.length > 1 ||
-      (activeBoundOrders.length === 0 && isUtrBoundElsewhere(obsUtr, null))
+      (eligibleBoundMatches.length === 0 && isUtrBoundElsewhere(obsUtr, null))
     ) {
       return {
         verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
@@ -302,8 +372,8 @@ export function evaluateObservationMatch(input: {
         conflicting: true,
       };
     }
-    if (activeBoundOrders.length === 1) {
-      const order = activeBoundOrders[0];
+    if (eligibleBoundMatches.length === 1) {
+      const { order, elig } = eligibleBoundMatches[0];
       if (isUtrBoundElsewhere(obsUtr, order.paymentId)) {
         return {
           verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
@@ -328,6 +398,9 @@ export function evaluateObservationMatch(input: {
         order.gatewayStatus === 'RECONCILED' && order.gatewaySettlementState === 'RECONCILED';
       const studentUtr = normStr(order.studentSubmittedUtr)?.toUpperCase();
       const studentMatched = Boolean(studentUtr && obsUtr === studentUtr);
+      const baseReason = studentMatched
+        ? 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL'
+        : 'EXACT_UTR_AND_AMOUNT_PROVISIONAL';
       return {
         verificationStatus: isAlreadyReconciled
           ? 'PAYMENT_RECONCILED'
@@ -336,38 +409,33 @@ export function evaluateObservationMatch(input: {
           ? VERIFICATION_STATUS_LABELS.PAYMENT_RECONCILED
           : VERIFICATION_STATUS_LABELS.AWAITING_AUTHORITATIVE_VERIFICATION,
         matchedOrder: order,
-        matchReason: studentMatched
-          ? 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL'
-          : 'EXACT_UTR_AND_AMOUNT_PROVISIONAL',
+        matchReason: elig.postExpiryRecovery ? `POST_EXPIRY_${baseReason}` : baseReason,
         provisionalOnly: true,
         conflicting: false,
       };
     }
   }
 
-  // Priority 3: Amount + open/held time-window match (ALWAYS provisional, NEVER settles!)
-  const windowOrders = hostelOrders.filter((o) => {
-    if (o.amountPaise !== parsed.amountPaise) return false;
-    const gs = String(o.gatewayStatus || '').toUpperCase();
-    if (['FAILED', 'EXPIRED', 'CANCELLED', 'REFUNDED', 'REFUND_PENDING'].includes(gs)) {
-      return false;
-    }
-    return isObservationWithinPaymentWindow(parsed.observedAt, o.createdAt);
-  });
+  // Priority 3: Amount + transaction-time candidate identification (ALWAYS provisional, NEVER settles!)
+  // Includes EXPIRED orders ONLY when bank transaction time occurred before order expiry (+ 2m skew).
+  const eligibleWindowEntries = hostelOrders
+    .filter((o) => o.amountPaise === parsed.amountPaise)
+    .map((o) => ({ order: o, elig: isOrderEligibleForTransactionTime(o, parsed.observedAt) }))
+    .filter((entry) => entry.elig.eligible);
 
-  if (windowOrders.length > 1) {
+  if (eligibleWindowEntries.length > 1) {
     return {
       verificationStatus: 'REJECTED_DUPLICATE_MISMATCH',
       verificationStatusLabel: VERIFICATION_STATUS_LABELS.REJECTED_DUPLICATE_MISMATCH,
       matchedOrder: null,
-      matchReason: `AMBIGUOUS_MULTIPLE_CONCURRENT_ORDERS (${windowOrders.length})`,
+      matchReason: `AMBIGUOUS_MULTIPLE_CONCURRENT_ORDERS (${eligibleWindowEntries.length})`,
       provisionalOnly: true,
       conflicting: true,
     };
   }
 
-  if (windowOrders.length === 1) {
-    const candidate = windowOrders[0];
+  if (eligibleWindowEntries.length === 1) {
+    const { order: candidate, elig } = eligibleWindowEntries[0];
     if (obsUtr) {
       // If candidate already has conflicting non-null UTR on order, student submission, or prior observations -> reject/flag
       const candidateUtr = getEffectiveOrderUtrUpper(candidate);
@@ -400,13 +468,14 @@ export function evaluateObservationMatch(input: {
       }
     }
 
+    const baseCandidateReason = obsUtr
+      ? 'CANDIDATE_AMOUNT_WINDOW_UNCONFIRMED_IDENTITY'
+      : 'AMOUNT_MATCH_MISSING_UTR_REQUIRES_BANK_STATEMENT';
     return {
       verificationStatus: 'POSSIBLE_PAYMENT_MATCH',
       verificationStatusLabel: VERIFICATION_STATUS_LABELS.POSSIBLE_PAYMENT_MATCH,
       matchedOrder: candidate,
-      matchReason: obsUtr
-        ? 'SINGLE_ORDER_AMOUNT_AND_UTR_AWAITING_STATEMENT'
-        : 'AMOUNT_MATCH_MISSING_UTR_REQUIRES_BANK_STATEMENT',
+      matchReason: elig.postExpiryRecovery ? `POST_EXPIRY_${baseCandidateReason}` : baseCandidateReason,
       provisionalOnly: true,
       conflicting: false,
     };
@@ -616,6 +685,7 @@ export async function ingestAndMatchTransactionObservation(
     externalEventId: string;
     parsed: ParsedTransactionNotification;
     expectedReceivingVpa: string | null;
+    ingestedAt?: string;
   }
 ): Promise<{
   schemaReady: boolean;
@@ -624,12 +694,13 @@ export async function ingestAndMatchTransactionObservation(
   match: MatchEvaluationResult;
 }> {
   const obsType: ObserverType = params.source === 'GMAIL' ? 'GMAIL' : 'ANDROID_SMS';
+  const ingestedAtIso = params.ingestedAt || new Date().toISOString();
 
   // Fetch current hostel gateway orders (NEVER includes student_electricity_charges!)
   const { data: rawOrders, error: ordErr } = await serviceClient
     .from('payments')
     .select(
-      'id, student_fees_id, fee_id, hostel_id, reference_number, gateway_order_id, gateway_attempt_id, gateway_status, gateway_settlement_state, status, amount, amount_paid, amount_paise, gateway_upi_tr_ref, gateway_utr, created_at'
+      'id, student_fees_id, fee_id, hostel_id, reference_number, gateway_order_id, gateway_attempt_id, gateway_status, gateway_settlement_state, status, amount, amount_paid, amount_paise, gateway_upi_tr_ref, gateway_utr, gateway_expires_at, created_at'
     )
     .eq('hostel_id', params.hostelId)
     .eq('payment_mode', 'gateway')
@@ -683,6 +754,7 @@ export async function ingestAndMatchTransactionObservation(
     utr: (r.gateway_utr as string | null) || null,
     studentSubmittedUtr: studentUtrByPaymentId.get(String(r.id)) || null,
     createdAt: (r.created_at as string | null) || null,
+    expiresAt: (r.gateway_expires_at as string | null) || null,
   }));
 
   // Check duplicate / existing observations on this hostel cleanly
@@ -775,7 +847,8 @@ export async function ingestAndMatchTransactionObservation(
   });
 
   const studentUtrMatched = Boolean(
-    match.matchReason === 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL' &&
+    (match.matchReason === 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL' ||
+      match.matchReason === 'POST_EXPIRY_STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL') &&
       match.matchedOrder?.studentSubmittedUtr &&
       params.parsed.utrNormalized
   );
@@ -806,11 +879,15 @@ export async function ingestAndMatchTransactionObservation(
     metadata: {
       redactedSnippet: params.parsed.redactedSnippet,
       receivingAccountLast4: params.parsed.receivingAccountLast4,
+      ingestedAt: ingestedAtIso,
+      observedAt: params.parsed.observedAt,
+      postExpiryRecovery: match.matchReason.startsWith('POST_EXPIRY_'),
+      hasReceivingVpaInNotification: Boolean(params.parsed.receivingVpa),
       ...(studentUtrMatched
         ? {
             studentUtrCrossVerified: true,
             studentSubmittedUtr: match.matchedOrder?.studentSubmittedUtr || null,
-            studentUtrMatchedAt: new Date().toISOString(),
+            studentUtrMatchedAt: ingestedAtIso,
           }
         : {}),
     },
@@ -935,7 +1012,8 @@ export function mapObservationRow(row: Record<string, unknown>): StoredObservati
   const meta = (row.metadata as Record<string, unknown> | null) || null;
   const studentUtrMatched =
     Boolean(meta?.studentUtrCrossVerified) ||
-    row.match_reason === 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL';
+    row.match_reason === 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL' ||
+    row.match_reason === 'POST_EXPIRY_STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL';
   const studentSubmittedUtrRaw =
     typeof meta?.studentSubmittedUtr === 'string' ? meta.studentSubmittedUtr : null;
   return {
@@ -951,6 +1029,10 @@ export function mapObservationRow(row: Record<string, unknown>): StoredObservati
     senderOrBank: (row.sender_or_bank as string | null) || null,
     receivingVpa: (row.receiving_vpa as string | null) || null,
     observedAt: String(row.observed_at || row.created_at || ''),
+    ingestedAt:
+      (typeof meta?.ingestedAt === 'string' && meta.ingestedAt) ||
+      (row.created_at as string | null) ||
+      null,
     paymentReference: (row.payment_reference as string | null) || null,
     matchedPaymentId: (row.matched_payment_id as string | null) || null,
     matchedFeeId: (row.matched_fee_id as string | null) || null,
@@ -986,6 +1068,7 @@ export async function reconcileStudentUtrWithHostelObservations(
       gatewayStatus: string | null;
       gatewaySettlementState: string | null;
       createdAt: string | null;
+      expiresAt?: string | null;
     };
     studentSubmittedUtr: string;
     submittedAt: string;
@@ -1097,7 +1180,15 @@ export async function reconcileStudentUtrWithHostelObservations(
       return false;
     }
     const obsTime = String(r.observed_at || r.created_at || '');
-    if (!isObservationWithinPaymentWindow(obsTime, params.payment.createdAt)) {
+    const elig = isOrderEligibleForTransactionTime(
+      {
+        gatewayStatus: params.payment.gatewayStatus,
+        createdAt: params.payment.createdAt,
+        expiresAt: params.payment.expiresAt ?? null,
+      },
+      obsTime
+    );
+    if (!elig.eligible) {
       return false;
     }
     // Either already linked to this payment, OR unlinked and carrying exact matching UTR
@@ -1153,6 +1244,7 @@ export async function reconcileStudentUtrWithHostelObservations(
     const nowIso = new Date().toISOString();
     const priorStatus = String(obs.verification_status || 'NOTIFICATION_DETECTED');
     const prevMeta = (obs.metadata as Record<string, unknown> | null) || {};
+    const isPostExpiry = String(params.payment.gatewayStatus || '').toUpperCase() === 'EXPIRED';
     await serviceClient
       .from('payment_transaction_observations')
       .update({
@@ -1161,13 +1253,16 @@ export async function reconcileStudentUtrWithHostelObservations(
         payment_reference: params.payment.paymentReference,
         gateway_order_id: params.payment.gatewayOrderId,
         verification_status: 'AWAITING_AUTHORITATIVE_VERIFICATION',
-        match_reason: 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL',
+        match_reason: isPostExpiry
+          ? 'POST_EXPIRY_STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL'
+          : 'STUDENT_UTR_AND_BANK_SMS_MATCHED_PROVISIONAL',
         provisional_only: true,
         metadata: {
           ...prevMeta,
           studentUtrCrossVerified: true,
           studentSubmittedUtr: cleanUtr,
           studentUtrMatchedAt: nowIso,
+          ...(isPostExpiry ? { postExpiryRecovery: true } : {}),
         },
         updated_at: nowIso,
       })

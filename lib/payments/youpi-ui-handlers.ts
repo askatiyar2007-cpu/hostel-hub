@@ -33,6 +33,7 @@ import {
   type StoredGatewayPaymentRow,
 } from './youpi-handlers';
 import {
+  authenticateAndroidDeviceHmacRequest,
   handleStaykoshLocalObserverAction,
   loadStaykoshObserverOverview,
 } from './observer-handlers';
@@ -79,6 +80,7 @@ export interface StudentYoupiOrderSummary {
   paymentId: string;
   feeId: string | null;
   hostelId: string | null;
+  hostelName?: string | null;
   paymentOrderId: string | null;
   merchantOrderId: string | null;
   attemptId: string | null;
@@ -97,6 +99,8 @@ export interface StudentYoupiOrderSummary {
   currency: 'INR';
   utr: string | null;
   upiTrRef: string | null;
+  payeeVpa?: string | null;
+  payeeName?: string | null;
   smsCrossVerification?: StudentUtrCrossCheckSummary | null;
   failureReason: string | null;
   expiresAt: string | null;
@@ -543,6 +547,54 @@ export async function handleYoupiStudentOrdersGet(
       }
     }
 
+    const hostelDisplayById = new Map<
+      string,
+      { hostelName: string | null; payeeVpa: string | null; payeeName: string | null }
+    >();
+    const lookupHostelIds = Array.from(
+      new Set(
+        [
+          targetHostelId,
+          ...rows.map((r) => (typeof r.hostel_id === 'string' ? r.hostel_id : null)),
+        ].filter((id): id is string => Boolean(id))
+      )
+    );
+    if (lookupHostelIds.length > 0) {
+      try {
+        const [{ data: hostelRows }, { data: haRows }] = await Promise.all([
+          serviceClient.from('hostels').select('id, name').in('id', lookupHostelIds),
+          serviceClient
+            .from('payment_gateway_hostel_accounts')
+            .select('hostel_id, payee_vpa, payee_name, is_active')
+            .in('hostel_id', lookupHostelIds)
+            .eq('is_active', true),
+        ]);
+        for (const h of (hostelRows || []) as Array<Record<string, unknown>>) {
+          const hid = String(h.id || '');
+          if (!hid) continue;
+          hostelDisplayById.set(hid, {
+            hostelName: typeof h.name === 'string' ? h.name : null,
+            payeeVpa: null,
+            payeeName: null,
+          });
+        }
+        for (const ha of (haRows || []) as Array<Record<string, unknown>>) {
+          const hid = String(ha.hostel_id || '');
+          if (!hid) continue;
+          const cur = hostelDisplayById.get(hid) || {
+            hostelName: null,
+            payeeVpa: null,
+            payeeName: null,
+          };
+          cur.payeeVpa = typeof ha.payee_vpa === 'string' ? ha.payee_vpa : cur.payeeVpa;
+          cur.payeeName = typeof ha.payee_name === 'string' ? ha.payee_name : cur.payeeName;
+          hostelDisplayById.set(hid, cur);
+        }
+      } catch {
+        // Non-fatal in minimal test mocks without hostels / account display tables
+      }
+    }
+
     const crossCheckMap = await loadStudentUtrCrossCheckForPayments(
       serviceClient,
       rows.map((row) => ({
@@ -578,10 +630,19 @@ export async function handleYoupiStudentOrdersGet(
         gwStatus === 'RECONCILED' &&
         (row.status === 'completed' || row.status === 'verified');
 
+      const crossCheck = crossCheckMap.get(paymentId) ?? null;
+      const hasLateProvisionalHold = Boolean(
+        crossCheck &&
+          ['WAITING_FOR_SMS', 'SMS_MATCHED', 'SMS_MISSING_UTR', 'UTR_MISMATCH'].includes(crossCheck.status)
+      );
+      const rowHostelId = (row.hostel_id as string | null) ?? null;
+      const hostelMeta = rowHostelId ? hostelDisplayById.get(rowHostelId) : undefined;
+
       return {
         paymentId,
         feeId: ((row.student_fees_id || row.fee_id) as string | null) ?? null,
-        hostelId: (row.hostel_id as string | null) ?? null,
+        hostelId: rowHostelId,
+        hostelName: hostelMeta?.hostelName ?? null,
         paymentOrderId: (row.gateway_order_id as string | null) ?? null,
         merchantOrderId: (row.reference_number as string | null) ?? null,
         attemptId: (row.gateway_attempt_id as string | null) ?? latestAttempt?.externalAttemptId ?? null,
@@ -594,8 +655,9 @@ export async function handleYoupiStudentOrdersGet(
         settlementState,
         reservationHeld,
         isUncertain,
-        awaitingReconciliation: isHoldOrUncertainYoupiStatus(gwStatus),
-        canRetry: !isUncertain && !reservationHeld && isYoupiRetryPermittedStatus(gwStatus),
+        awaitingReconciliation: hasLateProvisionalHold || isHoldOrUncertainYoupiStatus(gwStatus),
+        canRetry:
+          !hasLateProvisionalHold && !isUncertain && !reservationHeld && isYoupiRetryPermittedStatus(gwStatus),
         canCancel:
           !isUncertain &&
           !reservationHeld &&
@@ -606,7 +668,9 @@ export async function handleYoupiStudentOrdersGet(
         currency: 'INR',
         utr: (row.gateway_utr as string | null) ?? (row.gateway_payment_id as string | null) ?? null,
         upiTrRef: (row.gateway_upi_tr_ref as string | null) ?? latestAttempt?.upiTrRef ?? null,
-        smsCrossVerification: crossCheckMap.get(paymentId) ?? null,
+        payeeVpa: hostelMeta?.payeeVpa ?? null,
+        payeeName: hostelMeta?.payeeName ?? null,
+        smsCrossVerification: crossCheck,
         failureReason: latestAttempt?.failureReason ?? (row.gateway_last_error as string | null) ?? null,
         expiresAt: (row.gateway_expires_at as string | null) ?? null,
         observedAt: (row.gateway_observed_at as string | null) ?? null,
@@ -617,11 +681,15 @@ export async function handleYoupiStudentOrdersGet(
       };
     });
 
+    const targetHostelMeta = targetHostelId ? hostelDisplayById.get(targetHostelId) : undefined;
     return NextResponse.json({
       gatewayEnabled: enabled,
       mode,
       youpiConfigured: enabled && Boolean(baseUrl),
       hostelReady,
+      hostelName: targetHostelMeta?.hostelName ?? null,
+      payeeVpa: targetHostelMeta?.payeeVpa ?? null,
+      payeeName: targetHostelMeta?.payeeName ?? null,
       schemaReady: true,
       orders,
     });
@@ -1642,14 +1710,14 @@ export async function handleOwnerYoupiObserversPost(
   deps: YoupiUiRouteDeps = {}
 ): Promise<NextResponse> {
   try {
-    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
-    if (!authUser) {
-      return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
-    }
-
+    let rawBody = '';
     let body: Record<string, unknown>;
     try {
-      body = (await req.json()) as Record<string, unknown>;
+      rawBody =
+        typeof (req as { text?: unknown }).text === 'function'
+          ? await req.text()
+          : JSON.stringify(await req.json());
+      body = JSON.parse(rawBody) as Record<string, unknown>;
     } catch {
       return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
     }
@@ -1661,10 +1729,79 @@ export async function handleOwnerYoupiObserversPost(
     }
 
     const serviceClient = (deps.getServiceClient ?? getPaymentServiceClient)();
+    const reqUrl = new URL(req.url);
+    const origin = reqUrl.origin;
+
+    const devIdHeader = req.headers.get('x-staykosh-device-id')?.trim() || '';
+    const devTsHeader = req.headers.get('x-staykosh-timestamp')?.trim() || '';
+    const devSigHeader = req.headers.get('x-staykosh-signature')?.trim() || '';
+    const hasDeviceHmacHeaders = Boolean(devIdHeader || devTsHeader || devSigHeader);
+
+    const authUser = await (deps.getAuthUser ?? getAuthenticatedUserDefault)(req);
+    if (!authUser) {
+      if (!hasDeviceHmacHeaders) {
+        return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
+      }
+      if (action !== 'android_ingest_event' && action !== 'android_heartbeat') {
+        return NextResponse.json(
+          {
+            error: 'Device credentials may only submit SMS observations and heartbeats.',
+            code: 'DEVICE_ACTION_FORBIDDEN',
+          },
+          { status: 403 }
+        );
+      }
+
+      const devAuth = await authenticateAndroidDeviceHmacRequest(serviceClient, {
+        deviceId: devIdHeader,
+        timestampHeader: devTsHeader,
+        signatureHeader: devSigHeader,
+        rawBody,
+        method: req.method || 'POST',
+        path: reqUrl.pathname,
+      });
+      if (!devAuth.ok) {
+        return NextResponse.json({ error: devAuth.error, code: devAuth.code }, { status: devAuth.status });
+      }
+      if (devAuth.hostelId !== hostelId) {
+        return NextResponse.json(
+          {
+            error: 'Device credential is not authorized for this hostel.',
+            code: 'DEVICE_HOSTEL_MISMATCH',
+          },
+          { status: 403 }
+        );
+      }
+
+      let expectedVpa: string | null = null;
+      try {
+        const { data: haRow } = await serviceClient
+          .from('payment_gateway_hostel_accounts')
+          .select('payee_vpa')
+          .eq('hostel_id', hostelId)
+          .eq('is_active', true)
+          .maybeSingle();
+        expectedVpa = (haRow as { payee_vpa?: string | null } | null)?.payee_vpa ?? null;
+      } catch {
+        expectedVpa = null;
+      }
+
+      const deviceResult = await handleStaykoshLocalObserverAction(serviceClient, {
+        action,
+        hostelId: devAuth.hostelId,
+        ownerId: devAuth.ownerId,
+        expectedReceivingVpa: expectedVpa,
+        body: { ...body, deviceId: devAuth.deviceId },
+        origin,
+        fetchImpl: deps.fetchImpl,
+        viaDeviceHmac: true,
+      });
+      return NextResponse.json(deviceResult.payload, { status: deviceResult.status });
+    }
+
     const ctx = await resolveOwnerYoupiObserverContext(serviceClient, authUser.id, hostelId, deps);
     if ('errorResponse' in ctx && ctx.errorResponse) return ctx.errorResponse;
 
-    const origin = new URL(req.url).origin;
     const expectedVpa = ctx.runtime?.payeeVpa || null;
 
     const localResult = await handleStaykoshLocalObserverAction(serviceClient, {

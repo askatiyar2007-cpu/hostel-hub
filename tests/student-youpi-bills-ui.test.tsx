@@ -13,6 +13,11 @@ import {
 } from '@/components/student/StudentYoupiPayAction';
 import { StudentYoupiCheckoutDialog } from '@/components/student/StudentYoupiCheckoutDialog';
 import {
+  deriveCheckoutProgressPresentation,
+  detectCheckoutClientPlatform,
+  parseAndValidateUpiUri,
+} from '@/lib/payments/upi-intent';
+import {
   handleYoupiCreateOrder,
   handleYoupiCustomerSubmitted,
   handleYoupiGetOrderStatus,
@@ -1525,6 +1530,588 @@ describe('StudentYoupiCheckoutDialog — QR Stability, Polling Separation & Sett
       srvDeps
     );
     expect(otherRes.status).toBe(403);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('12. Supports post-expiry student UTR cross-check without reactivating expired QR or double-paying, keeping fee pending', async () => {
+    const expiredCreated = new Date(Date.now() - 15 * 60_000).toISOString();
+    const expiredAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    const smsObservedPreExpiry = new Date(Date.now() - 12 * 60_000).toISOString();
+
+    const obsRows: Array<Record<string, unknown>> = [
+      {
+        id: 'obs_post_exp_1',
+        hostel_id: HOSTEL_A,
+        owner_id: 'owner_test',
+        source: 'ANDROID_SMS',
+        amount_paise: '100',
+        direction: 'CREDIT',
+        utr_normalized: '635180018301',
+        observed_at: smsObservedPreExpiry,
+        created_at: new Date().toISOString(),
+        matched_payment_id: 'pay_exp_1',
+        verification_status: 'POSSIBLE_PAYMENT_MATCH',
+        match_reason: 'POST_EXPIRY_CANDIDATE_AMOUNT_WINDOW_UNCONFIRMED_IDENTITY',
+        is_duplicate: false,
+        provisional_only: true,
+        metadata: {},
+      },
+    ];
+    const auditRows: Array<Record<string, unknown>> = [];
+    const expPaymentRow: Record<string, unknown> = {
+      id: 'pay_exp_1',
+      student_fees_id: FEE_RENT,
+      fee_id: FEE_RENT,
+      student_id: STU_1,
+      hostel_id: HOSTEL_A,
+      amount: 1,
+      amount_paid: 0,
+      amount_paise: 100,
+      payment_mode: 'gateway',
+      gateway_provider: 'youpi',
+      gateway_order_id: 'ord_exp_1',
+      reference_number: 'SK_EXP_1',
+      gateway_status: 'EXPIRED',
+      gateway_settlement_state: 'NOT_RECONCILED',
+      gateway_utr: null,
+      status: 'expired',
+      payment_status: 'expired',
+      gateway_expires_at: expiredAt,
+      created_at: expiredCreated,
+    };
+
+    const makeSrvChain = (table: string) => {
+      const filters: Array<[string, unknown]> = [];
+      let inVals: [string, unknown[]] | null = null;
+      let mode: 'select' | 'insert' | 'update' = 'select';
+      let payload: Record<string, unknown> | null = null;
+      const run = async () => {
+        if (table === 'students') return { data: [{ id: STU_1, profile_id: PROF_STU_1 }], error: null };
+        if (table === 'profiles') return { data: [{ id: PROF_STU_1, user_id: USER_STU_1 }], error: null };
+        if (table === 'payment_gateway_hostel_accounts') {
+          return { data: [{ id: HA_ROW_ID, hostel_id: HOSTEL_A, payee_vpa: '9257266461@ybl', is_active: true }], error: null };
+        }
+        const sourceList =
+          table === 'payments'
+            ? [expPaymentRow]
+            : table === 'payment_gateway_audit_logs'
+            ? auditRows
+            : table === 'payment_transaction_observations'
+            ? obsRows
+            : [];
+        if (mode === 'insert' && payload) {
+          const row = { id: `row_${sourceList.length + 1}`, created_at: new Date().toISOString(), ...payload };
+          sourceList.push(row);
+          return { data: [row], error: null };
+        }
+        const matched = sourceList.filter((r) => {
+          for (const [k, v] of filters) {
+            if (r[k] !== v) return false;
+          }
+          if (inVals && !inVals[1].includes(r[inVals[0]])) return false;
+          return true;
+        });
+        if (mode === 'update' && payload) {
+          for (const r of matched) Object.assign(r, payload);
+        }
+        return { data: matched, error: null };
+      };
+      const ch: Record<string, unknown> = {
+        select: () => ch,
+        eq: (c: string, v: unknown) => {
+          filters.push([c, v]);
+          return ch;
+        },
+        in: (c: string, vs: unknown[]) => {
+          inVals = [c, vs];
+          return ch;
+        },
+        or: () => ch,
+        order: () => ch,
+        limit: () => ch,
+        insert: (p: Record<string, unknown>) => {
+          mode = 'insert';
+          payload = p;
+          return ch;
+        },
+        update: (p: Record<string, unknown>) => {
+          mode = 'update';
+          payload = p;
+          return ch;
+        },
+        maybeSingle: async () => {
+          const r = await run();
+          return { data: (r.data as Array<Record<string, unknown>>)[0] ?? null, error: null };
+        },
+        single: async () => {
+          const r = await run();
+          return { data: (r.data as Array<Record<string, unknown>>)[0] ?? null, error: null };
+        },
+        then: (res: (v: unknown) => void) => run().then(res),
+      };
+      return ch;
+    };
+
+    const srvMock = { from: (t: string) => makeSrvChain(t) } as unknown as SupabaseClient;
+    const postExpRes = await handleYoupiCustomerSubmitted(
+      new NextRequest('https://staykosh-phi.vercel.app/api/payments/youpi/orders/ord_exp_1/customer-submitted', {
+        method: 'POST',
+        body: JSON.stringify({ utr: '635180018301', requireUtr: true }),
+      }),
+      'ord_exp_1',
+      {
+        isGatewayEnabled: () => true,
+        getBaseUrl: () => 'https://youpi.example',
+        getAuthUser: async () => ({ id: USER_STU_1 }),
+        getServiceClient: () => srvMock,
+      }
+    );
+    expect(postExpRes.status).toBe(202);
+    const postExpJson = (await postExpRes.json()) as {
+      gatewayStatus: string;
+      upiUri: string | null;
+      canRetry: boolean;
+      settled: boolean;
+      latePostExpiryRecovery: boolean;
+      smsCrossVerification: { status: string; studentSubmittedUtr: string };
+    };
+    expect(postExpJson.gatewayStatus).toBe('EXPIRED');
+    expect(postExpJson.upiUri).toBeNull();
+    expect(postExpJson.canRetry).toBe(false);
+    expect(postExpJson.settled).toBe(false);
+    expect(postExpJson.latePostExpiryRecovery).toBe(true);
+    expect(postExpJson.smsCrossVerification.status).toBe('SMS_MATCHED');
+    expect(postExpJson.smsCrossVerification.studentSubmittedUtr).toBe('635180018301');
+
+    // Dialog State 6 allows post-expiry UTR submission -> shows green Bank SMS Matched card without expired QR or Start Fresh button
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes('/status?sync=true')) {
+        return new Response(
+          JSON.stringify({
+            paymentId: 'pay_exp_1',
+            feeId: FEE_RENT,
+            paymentOrderId: 'ord_exp_1',
+            merchantOrderId: 'SK_EXP_1',
+            status: 'expired',
+            gatewayStatus: 'EXPIRED',
+            settlementState: 'NOT_RECONCILED',
+            reservationHeld: false,
+            isUncertain: false,
+            canRetry: false,
+            canCancel: false,
+            settled: false,
+            amount: '1.00',
+            amountPaise: '100',
+            upiUri: null,
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('/customer-submitted') && init?.method === 'POST') {
+        return new Response(JSON.stringify(postExpJson), { status: 202 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fee1 = {
+      id: FEE_RENT,
+      month_year: 'December 2026',
+      due_date: '2026-12-31',
+      rent_amount: 1,
+      electricity_amount: 0,
+      balance_due: 1,
+      is_deposit: false,
+    };
+
+    render(
+      <StudentYoupiCheckoutDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        fee={fee1}
+        existingOrder={{
+          paymentId: 'pay_exp_1',
+          feeId: FEE_RENT,
+          hostelId: HOSTEL_A,
+          paymentOrderId: 'ord_exp_1',
+          merchantOrderId: 'SK_EXP_1',
+          attemptId: 'att_1',
+          attemptNumber: 1,
+          localStatus: 'expired',
+          gatewayStatus: 'EXPIRED',
+          settlementState: 'NOT_RECONCILED',
+          reservationHeld: false,
+          isUncertain: false,
+          awaitingReconciliation: false,
+          canRetry: true,
+          canCancel: false,
+          isSettled: false,
+          amount: '1.00',
+          amountPaise: '100',
+          currency: 'INR',
+          utr: null,
+          upiTrRef: null,
+          failureReason: 'Order expired',
+          expiresAt: expiredAt,
+          observedAt: null,
+          reconciledAt: null,
+          lastError: null,
+          createdAt: expiredCreated,
+          attempts: [],
+        }}
+        hostelReady={true}
+        gatewayEnabled={true}
+        onPaymentStateChanged={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Payment Session Expired')).toBeInTheDocument();
+      expect(screen.getByTestId('youpi-student-utr-input')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('youpi-qr-container')).toBeNull();
+
+    fireEvent.change(screen.getByTestId('youpi-student-utr-input'), {
+      target: { value: '635180018301' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Submit UTR for Verification/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-sms-matched-banner')).toBeInTheDocument();
+      expect(screen.getByText('Bank SMS Matched')).toBeInTheDocument();
+      expect(screen.getByText('635180018301')).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: /Start Fresh Payment Order/i })).toBeNull();
+    expect(screen.queryByTestId('youpi-qr-container')).toBeNull();
+    expect(screen.queryByText(/Payment Successful/i)).toBeNull();
+
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('Student UPI Intent Checkout — App Chooser, QR Switch, Integrity & Return Refresh', () => {
+  const sampleHostelFee = {
+    id: FEE_RENT,
+    month_year: 'December 2026',
+    amount: 1,
+    amount_paid: 0,
+    amount_due: 1,
+    rent_amount: 1,
+    electricity_amount: 0,
+    balance_due: 1,
+    is_deposit: false,
+    due_date: '2026-12-31',
+    status: 'pending',
+  };
+
+  function makeIntentOrderResponse(overrides: Record<string, unknown> = {}) {
+    return {
+      paymentId: 'pay_intent_1',
+      paymentOrderId: 'ord_intent_1',
+      merchantOrderId: 'SK_INTENT_1',
+      gatewayStatus: 'PENDING',
+      settlementState: 'NOT_RECONCILED',
+      settled: false,
+      amount: '1.00',
+      upiUri: 'upi://pay?pa=9257266461@ybl&pn=Blue%20Sky&am=1.00&cu=INR&tr=YP_INTENT_1&tn=SK_INTENT_1',
+      payeeVpa: '9257266461@ybl',
+      payeeName: 'Blue Sky',
+      hostelName: 'Blue Sky Hostel',
+      upiTrRef: 'YP_INTENT_1',
+      attemptNumber: 1,
+      canCancel: true,
+      canRetry: false,
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      ...overrides,
+    };
+  }
+
+  it('parseAndValidateUpiUri validates authoritative generic upi://pay URIs and blocks amount/VPA/tr/scheme tampering', () => {
+    const valid = parseAndValidateUpiUri(
+      'upi://pay?pa=9257266461@ybl&pn=Blue%20Sky&am=1.00&cu=INR&tr=YP_INTENT_1',
+      { amount: '1.00', expectedVpa: '9257266461@ybl', expectedTrRef: 'YP_INTENT_1' }
+    );
+    expect(valid.valid).toBe(true);
+    if (valid.valid) {
+      expect(valid.payeeVpa).toBe('9257266461@ybl');
+      expect(valid.amount).toBe('1.00');
+      expect(valid.transactionRef).toBe('YP_INTENT_1');
+    }
+
+    const badAmount = parseAndValidateUpiUri(
+      'upi://pay?pa=9257266461@ybl&am=5000.00&cu=INR&tr=YP_INTENT_1',
+      { amount: '1.00', expectedVpa: '9257266461@ybl' }
+    );
+    expect(badAmount.valid).toBe(false);
+
+    const badVpa = parseAndValidateUpiUri(
+      'upi://pay?pa=fraudster@ybl&am=1.00&cu=INR&tr=YP_INTENT_1',
+      { amount: '1.00', expectedVpa: '9257266461@ybl' }
+    );
+    expect(badVpa.valid).toBe(false);
+
+    const badTr = parseAndValidateUpiUri(
+      'upi://pay?pa=9257266461@ybl&am=1.00&cu=INR&tr=YP_OTHER',
+      { amount: '1.00', expectedVpa: '9257266461@ybl', expectedTrRef: 'YP_INTENT_1' }
+    );
+    expect(badTr.valid).toBe(false);
+
+    expect(parseAndValidateUpiUri('phonepe://pay?pa=9257266461@ybl&am=1.00&cu=INR').valid).toBe(false);
+    expect(parseAndValidateUpiUri('https://evil.example/pay?am=1.00').valid).toBe(false);
+  });
+
+  it('deriveCheckoutProgressPresentation enforces distinct honest states and never marks settled before RECONCILED', () => {
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'INITIATED',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).label
+    ).toBe('Payment initiated');
+
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'PENDING',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).label
+    ).toBe('Waiting for confirmation');
+
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'PENDING_VERIFICATION',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).label
+    ).toBe('Payment verification pending');
+
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'FAILED',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).label
+    ).toBe('Payment failed');
+
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'EXPIRED',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).label
+    ).toBe('Payment expired');
+
+    // Never mark successful when isSettled is false even if gatewayStatus reports RECONCILED
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'RECONCILED',
+        settlementState: 'NOT_RECONCILED',
+        isSettled: false,
+      }).code
+    ).not.toBe('PAYMENT_SUCCESSFUL');
+
+    expect(
+      deriveCheckoutProgressPresentation({
+        gatewayStatus: 'RECONCILED',
+        settlementState: 'RECONCILED',
+        isSettled: true,
+      }).label
+    ).toBe('Payment successful');
+  });
+
+  it('detectCheckoutClientPlatform selects UPI intent primary on Android mobile and QR primary on desktop/iOS', () => {
+    expect(
+      detectCheckoutClientPlatform(
+        'Mozilla/5.0 (Linux; Android 10; POCO F1) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36'
+      ).defaultPayMethod
+    ).toBe('intent');
+    expect(
+      detectCheckoutClientPlatform(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
+      ).defaultPayMethod
+    ).toBe('qr');
+    expect(
+      detectCheckoutClientPlatform(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36'
+      ).defaultPayMethod
+    ).toBe('qr');
+  });
+
+  it('Android browser shows Pay with any UPI app primary, switches to QR on same order, handles return refresh without premature paid state, and triggers fallback cleanly', async () => {
+    let createCount = 0;
+    let statusSyncCount = 0;
+    const launchedUris: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/payments/youpi/create-order') {
+        createCount += 1;
+        return new Response(JSON.stringify(makeIntentOrderResponse()), { status: 201 });
+      }
+      if (url.includes('/api/payments/youpi/orders/ord_intent_1/status?sync=true')) {
+        statusSyncCount += 1;
+        return new Response(
+          JSON.stringify(
+            makeIntentOrderResponse({
+              gatewayStatus: 'PENDING',
+              settlementState: 'NOT_RECONCILED',
+              settled: false,
+            })
+          ),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onLaunchUpiUri = vi.fn(async (uri: string) => {
+      launchedUris.push(uri);
+      return true;
+    });
+
+    render(
+      <StudentYoupiCheckoutDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        fee={sampleHostelFee}
+        hostelName="Blue Sky Hostel"
+        existingOrder={null}
+        hostelReady={true}
+        gatewayEnabled={true}
+        onPaymentStateChanged={vi.fn()}
+        userAgentOverride="Mozilla/5.0 (Linux; Android 10; POCO F1) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
+        onLaunchUpiUri={onLaunchUpiUri}
+      />
+    );
+
+    expect(screen.getByTestId('youpi-checkout-hostel-name')).toHaveTextContent('Blue Sky Hostel');
+    expect(screen.getByTestId('youpi-what-happens-next')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-pay-with-upi-app-btn')).toBeInTheDocument();
+      expect(screen.getByTestId('youpi-method-switcher')).toBeInTheDocument();
+    });
+    expect(createCount).toBe(1);
+    // Primary Android mode starts on Pay with any UPI app panel (generic chooser), not fake QR-only view
+    expect(screen.getByTestId('youpi-android-intent-panel')).toBeInTheDocument();
+
+    // Tapping Pay with any UPI app validates and triggers generic upi://pay chooser
+    fireEvent.click(screen.getByTestId('youpi-pay-with-upi-app-btn'));
+    await waitFor(() => {
+      expect(launchedUris.length).toBe(1);
+      expect(launchedUris[0].startsWith('upi://pay?')).toBe(true);
+    });
+
+    // Simulate returning from UPI app -> triggers server status sync on the exact same order without marking settled
+    fireEvent(window, new Event('blur'));
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    fireEvent(document, new Event('visibilitychange'));
+
+    await waitFor(() => {
+      expect(statusSyncCount).toBeGreaterThanOrEqual(1);
+      expect(screen.getByTestId('youpi-upi-returned-banner')).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Payment Successful/i)).toBeNull();
+    expect(createCount).toBe(1);
+
+    // Switching to secondary "Pay by QR code" reuses the exact same order without creating a second order
+    fireEvent.click(screen.getByRole('button', { name: /^Pay by QR code$/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-qr-container')).toBeInTheDocument();
+    });
+    expect(createCount).toBe(1);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('Android fallback displays no-UPI-app guidance and switches to QR without recreating the order', async () => {
+    let createCount = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/payments/youpi/create-order') {
+        createCount += 1;
+        return new Response(JSON.stringify(makeIntentOrderResponse()), { status: 201 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <StudentYoupiCheckoutDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        fee={sampleHostelFee}
+        hostelName="Blue Sky Hostel"
+        existingOrder={null}
+        hostelReady={true}
+        gatewayEnabled={true}
+        onPaymentStateChanged={vi.fn()}
+        userAgentOverride="Mozilla/5.0 (Linux; Android 10; POCO F1) Chrome/126.0 Mobile Safari/537.36"
+        onLaunchUpiUri={async () => false}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+    await waitFor(() => expect(screen.getByTestId('youpi-pay-with-upi-app-btn')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('youpi-pay-with-upi-app-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-no-app-fallback')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Pay by QR code/i }));
+    await waitFor(() => expect(screen.getByTestId('youpi-qr-container')).toBeInTheDocument());
+    expect(createCount).toBe(1);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('Desktop browser renders clean QR experience without mobile app chooser and blocks tampered server UPI URIs', async () => {
+    const onLaunchUpiUri = vi.fn(async () => true);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/payments/youpi/create-order') {
+        return new Response(
+          JSON.stringify(
+            makeIntentOrderResponse({
+              // Simulate compromised/mismatched URI amount vs server ₹1.00 order
+              upiUri: 'upi://pay?pa=9257266461@ybl&pn=Blue%20Sky&am=9999.00&cu=INR&tr=YP_INTENT_1',
+            })
+          ),
+          { status: 201 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <StudentYoupiCheckoutDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        fee={sampleHostelFee}
+        hostelName="Blue Sky Hostel"
+        existingOrder={null}
+        hostelReady={true}
+        gatewayEnabled={true}
+        onPaymentStateChanged={vi.fn()}
+        userAgentOverride="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0 Safari/537.36"
+        onLaunchUpiUri={onLaunchUpiUri}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('youpi-uri-security-error')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('youpi-pay-with-upi-app-btn')).toBeNull();
+    expect(screen.queryByTestId('youpi-qr-container')).toBeNull();
+    expect(onLaunchUpiUri).not.toHaveBeenCalled();
 
     vi.unstubAllGlobals();
   });

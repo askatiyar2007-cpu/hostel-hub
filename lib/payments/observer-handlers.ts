@@ -1,6 +1,6 @@
-import { randomBytes } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { encryptMerchantSecret } from './credentials-crypto';
+import { decryptMerchantSecret, encryptMerchantSecret } from './credentials-crypto';
 import {
   GMAIL_OBSERVER_CONSENT_DISCLOSURE,
   OBSERVER_CONSENT_VERSION,
@@ -423,6 +423,7 @@ export async function handleStaykoshLocalObserverAction(
     body: Record<string, unknown>;
     origin: string;
     fetchImpl?: typeof fetch;
+    viaDeviceHmac?: boolean;
   }
 ): Promise<{ handled: boolean; status: number; payload: Record<string, unknown> }> {
   const { action, hostelId, ownerId, expectedReceivingVpa, body, origin } = params;
@@ -547,9 +548,10 @@ export async function handleStaykoshLocalObserverAction(
         ? 'ERROR'
         : 'PERMISSION_REQUIRED';
 
+    const rawDeviceSecret = `sk_devsec_${randomBytes(24).toString('hex')}`;
     let encryptedSecret: string | null = null;
     try {
-      encryptedSecret = encryptMerchantSecret(randomBytes(24).toString('hex'));
+      encryptedSecret = encryptMerchantSecret(rawDeviceSecret);
     } catch {
       encryptedSecret = null;
     }
@@ -633,6 +635,7 @@ export async function handleStaykoshLocalObserverAction(
           permissionStatus: permStatus,
           isActive: true,
         },
+        ...(encryptedSecret ? { deviceIngestSecret: rawDeviceSecret } : {}),
         disclosures: SMS_OBSERVER_CONSENT_DISCLOSURE,
       },
     };
@@ -655,7 +658,7 @@ export async function handleStaykoshLocalObserverAction(
 
     const { data: devRow, error: devErr } = await serviceClient
       .from('payment_observer_devices')
-      .select('id, is_active, permission_status')
+      .select('id, is_active, permission_status, consent_granted, device_secret_encrypted')
       .eq('id', deviceId)
       .eq('hostel_id', hostelId)
       .eq('owner_id', ownerId)
@@ -672,12 +675,40 @@ export async function handleStaykoshLocalObserverAction(
     if (!devRow) {
       return { handled: true, status: 404, payload: { error: 'Android observer device not found' } };
     }
-    if (!(devRow as { is_active?: boolean }).is_active) {
+    const typedDev = devRow as {
+      id: string;
+      is_active?: boolean;
+      consent_granted?: boolean;
+      device_secret_encrypted?: string | null;
+    };
+    if (!typedDev.is_active) {
       return {
         handled: true,
         status: 403,
         payload: { error: 'Android observer device has been revoked by owner.', code: 'DEVICE_REVOKED' },
       };
+    }
+
+    let issuedDeviceSecret: string | null = null;
+    let encryptedUpdate: string | null = null;
+    if (body.requestDeviceIngestSecret === true && typedDev.consent_granted && params.viaDeviceHmac !== true) {
+      if (typedDev.device_secret_encrypted) {
+        try {
+          issuedDeviceSecret = decryptMerchantSecret(typedDev.device_secret_encrypted);
+        } catch {
+          issuedDeviceSecret = null;
+        }
+      }
+      if (!issuedDeviceSecret) {
+        const fresh = `sk_devsec_${randomBytes(24).toString('hex')}`;
+        try {
+          encryptedUpdate = encryptMerchantSecret(fresh);
+          issuedDeviceSecret = fresh;
+        } catch {
+          encryptedUpdate = null;
+          issuedDeviceSecret = null;
+        }
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -688,6 +719,7 @@ export async function handleStaykoshLocalObserverAction(
         permission_status: permissionStatus,
         last_heartbeat_at: nowIso,
         ...(body.scanCompleted ? { last_scan_at: nowIso } : {}),
+        ...(encryptedUpdate ? { device_secret_encrypted: encryptedUpdate } : {}),
         last_error: lastError,
         updated_at: nowIso,
       })
@@ -707,7 +739,12 @@ export async function handleStaykoshLocalObserverAction(
     return {
       handled: true,
       status: 200,
-      payload: { ok: true, permissionStatus, syncedAt: nowIso },
+      payload: {
+        ok: true,
+        permissionStatus,
+        syncedAt: nowIso,
+        ...(issuedDeviceSecret ? { deviceIngestSecret: issuedDeviceSecret } : {}),
+      },
     };
   }
 
@@ -802,6 +839,7 @@ export async function handleStaykoshLocalObserverAction(
       externalEventId: extId,
       parsed: parsedOutcome.parsed,
       expectedReceivingVpa,
+      ingestedAt: new Date().toISOString(),
     });
 
     if (deviceId && !ingested.duplicate) {
@@ -910,4 +948,160 @@ export async function handleStaykoshLocalObserverAction(
   }
 
   return { handled: false, status: 200, payload: {} };
+}
+
+const MAX_DEVICE_CLOCK_SKEW_MS = 300_000;
+
+export async function authenticateAndroidDeviceHmacRequest(
+  serviceClient: SupabaseClient,
+  params: {
+    deviceId: string;
+    timestampHeader: string;
+    signatureHeader: string;
+    rawBody: string;
+    method: string;
+    path: string;
+  }
+): Promise<
+  | { ok: true; deviceId: string; hostelId: string; ownerId: string }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const deviceId = params.deviceId.trim();
+  const tsRaw = params.timestampHeader.trim();
+  const sigHex = params.signatureHeader.trim().toLowerCase();
+
+  if (!deviceId || !tsRaw || !/^[0-9a-f]{64}$/.test(sigHex)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_DEVICE_AUTH_HEADERS',
+      error: 'Valid Android device ID, timestamp, and HMAC signature headers are required.',
+    };
+  }
+
+  const tsNum = Number(tsRaw);
+  if (!Number.isFinite(tsNum) || tsNum <= 0) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_DEVICE_TIMESTAMP',
+      error: 'Invalid Android device request timestamp.',
+    };
+  }
+  const tsMs = tsRaw.length <= 10 ? tsNum * 1000 : tsNum;
+  if (Math.abs(Date.now() - tsMs) > MAX_DEVICE_CLOCK_SKEW_MS) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'STALE_DEVICE_TIMESTAMP',
+      error: 'Android device request timestamp is outside the permitted 5-minute window.',
+    };
+  }
+
+  const { data: devRow, error: devErr } = await serviceClient
+    .from('payment_observer_devices')
+    .select('id, hostel_id, owner_id, is_active, consent_granted, device_secret_encrypted')
+    .eq('id', deviceId)
+    .maybeSingle();
+
+  if (devErr) {
+    if (isMissingObserverSchemaError(devErr)) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'OBSERVER_SCHEMA_NOT_READY',
+        error: 'Observer database schema is not ready.',
+      };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: 'DEVICE_LOOKUP_FAILED',
+      error: devErr.message || 'Unable to verify Android observer device.',
+    };
+  }
+
+  const typed = (devRow as {
+    id?: string;
+    hostel_id?: string;
+    owner_id?: string;
+    is_active?: boolean;
+    consent_granted?: boolean;
+    device_secret_encrypted?: string | null;
+  } | null) || null;
+
+  if (!typed || !typed.id || !typed.is_active) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'DEVICE_REVOKED',
+      error: 'Android observer device is inactive or revoked.',
+    };
+  }
+  if (!typed.consent_granted) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'SMS_CONSENT_REQUIRED',
+      error: 'Owner SMS consent is not granted for this device.',
+    };
+  }
+  if (!typed.device_secret_encrypted || !typed.hostel_id || !typed.owner_id) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'DEVICE_CREDENTIAL_NOT_CONFIGURED',
+      error: 'Device background upload credential is not provisioned.',
+    };
+  }
+
+  const { data: connRow } = await serviceClient
+    .from('payment_observer_connections')
+    .select('consent_granted, status')
+    .eq('hostel_id', typed.hostel_id)
+    .eq('observer_type', 'ANDROID_SMS')
+    .maybeSingle();
+
+  const conn = (connRow as { consent_granted?: boolean; status?: string } | null) || null;
+  if (!conn?.consent_granted || conn.status === 'REVOKED') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'SMS_CONSENT_REQUIRED',
+      error: 'Owner Android SMS observer consent is revoked or inactive.',
+    };
+  }
+
+  let deviceSecret: string;
+  try {
+    deviceSecret = decryptMerchantSecret(typed.device_secret_encrypted);
+  } catch {
+    return {
+      ok: false,
+      status: 401,
+      code: 'DEVICE_CREDENTIAL_UNREADABLE',
+      error: 'Device background credential could not be decrypted.',
+    };
+  }
+
+  const canonical = `${tsRaw}.${params.method.toUpperCase()}.${params.path}.${params.rawBody}`;
+  const expectedHex = createHmac('sha256', deviceSecret).update(canonical, 'utf8').digest('hex');
+
+  const sigBuf = Buffer.from(sigHex, 'hex');
+  const expBuf = Buffer.from(expectedHex, 'hex');
+  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_DEVICE_SIGNATURE',
+      error: 'Android device HMAC signature verification failed.',
+    };
+  }
+
+  return {
+    ok: true,
+    deviceId: typed.id,
+    hostelId: typed.hostel_id,
+    ownerId: typed.owner_id,
+  };
 }
