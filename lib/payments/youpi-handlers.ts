@@ -15,6 +15,7 @@ import {
   type HostelYoupiRuntimeConfig,
 } from './youpi-merchant-store';
 import {
+  formatYoupiDiagnosticsSummary,
   verifyAndParseYoupiWebhook,
   YoupiPaymentGatewayAdapter,
   type YoupiOrderViewDto,
@@ -767,7 +768,16 @@ export async function handleYoupiCreateOrder(
     }
 
     if (!youpiRes.accepted || !youpiRes.order) {
-      // Network timeout / 5xx / malformed response MUST retain reservation as uncertain
+      // Network timeout / 5xx / malformed response MUST retain reservation as uncertain.
+      // Only sanitized diagnostic scalars are written to the internal audit note (never returned to students).
+      let diagSummary = '';
+      try {
+        if (youpiRes.diagnostics) {
+          diagSummary = ` | ${formatYoupiDiagnosticsSummary(youpiRes.diagnostics)}`;
+        }
+      } catch {
+        diagSummary = '';
+      }
       const { data: holdRes, error: holdErr } = await serviceClient.rpc('apply_youpi_gateway_progress_state', {
         p_order_id: activeMerchantOrderId,
         p_gateway_status: 'PENDING_VERIFICATION',
@@ -776,7 +786,7 @@ export async function handleYoupiCreateOrder(
         p_external_merchant_id: runtime.externalMerchantId,
         p_amount_paise: remainingPaise.toString(),
         p_currency: 'INR',
-        p_notes: `[AMBIGUOUS CREATE-ORDER: ${youpiRes.errorCode || youpiRes.httpStatus}] Reservation held pending status sync.`,
+        p_notes: `[AMBIGUOUS CREATE-ORDER: ${youpiRes.errorCode || youpiRes.httpStatus}${diagSummary}] Reservation held pending status sync.`,
         p_actor_type: 'SYSTEM',
       });
       if (holdErr || !holdRes || holdRes.success !== true) {
@@ -1440,18 +1450,35 @@ export async function handleYoupiCustomerSubmitted(
     }
 
     if (utr) {
-      // Prevent cross-order or cross-student UTR reuse anywhere in StayKosh
+      const isTerminalPaymentForUtr = (r: Record<string, unknown>) => {
+        const st = String(r.status ?? '').trim().toLowerCase();
+        const ps = String(r.payment_status ?? '').trim().toLowerCase();
+        const gs = String(r.gateway_status ?? '').trim().toUpperCase();
+        return (
+          ['failed', 'expired', 'cancelled', 'rejected', 'refunded'].includes(st) ||
+          ['failed', 'expired', 'cancelled', 'rejected', 'refunded'].includes(ps) ||
+          ['FAILED', 'EXPIRED', 'CANCELLED', 'REFUNDED'].includes(gs)
+        );
+      };
+      const isTerminalPaymentForClaim = (r: Record<string, unknown>) => {
+        // Keep 'expired' held because late post-expiry UTR submissions remain provisional holds
+        const st = String(r.status ?? '').trim().toLowerCase();
+        const ps = String(r.payment_status ?? '').trim().toLowerCase();
+        const gs = String(r.gateway_status ?? '').trim().toUpperCase();
+        return (
+          ['failed', 'cancelled', 'rejected', 'refunded'].includes(st) ||
+          ['failed', 'cancelled', 'rejected', 'refunded'].includes(ps) ||
+          ['FAILED', 'CANCELLED', 'REFUNDED'].includes(gs)
+        );
+      };
+
+      // Prevent cross-order or cross-student UTR reuse anywhere in StayKosh (unbounded targeted lookup)
       const { data: conflictingPayments } = await serviceClient
         .from('payments')
-        .select('id, status, gateway_status')
-        .eq('gateway_utr', utr)
-        .limit(5);
+        .select('id, status, payment_status, gateway_status')
+        .eq('gateway_utr', utr);
       const hasPayConflict = ((conflictingPayments || []) as Array<Record<string, unknown>>).some(
-        (r) =>
-          String(r.id) !== stored.id &&
-          !['failed', 'expired', 'cancelled', 'refunded'].includes(
-            String(r.status || r.gateway_status || '').toLowerCase()
-          )
+        (r) => String(r.id) !== stored.id && !isTerminalPaymentForUtr(r)
       );
       if (hasPayConflict) {
         return NextResponse.json(
@@ -1465,15 +1492,10 @@ export async function handleYoupiCustomerSubmitted(
 
       const { data: manualRefConflicts } = await serviceClient
         .from('payments')
-        .select('id, status')
-        .eq('reference_number', utr)
-        .limit(5);
+        .select('id, status, payment_status, gateway_status')
+        .eq('reference_number', utr);
       const hasManualConflict = ((manualRefConflicts || []) as Array<Record<string, unknown>>).some(
-        (r) =>
-          String(r.id) !== stored.id &&
-          !['failed', 'expired', 'cancelled', 'refunded', 'rejected'].includes(
-            String(r.status || '').toLowerCase()
-          )
+        (r) => String(r.id) !== stored.id && !isTerminalPaymentForUtr(r)
       );
       if (hasManualConflict) {
         return NextResponse.json(
@@ -1489,8 +1511,7 @@ export async function handleYoupiCustomerSubmitted(
         const { data: obsConflicts } = await serviceClient
           .from('payment_transaction_observations')
           .select('id, matched_payment_id, verification_status')
-          .eq('utr_normalized', utr)
-          .limit(5);
+          .eq('utr_normalized', utr);
         const hasObsConflict = ((obsConflicts || []) as Array<Record<string, unknown>>).some(
           (r) =>
             Boolean(r.matched_payment_id) &&
@@ -1508,6 +1529,48 @@ export async function handleYoupiCustomerSubmitted(
         }
       } catch {
         // Non-fatal in minimal test mocks without observer schema
+      }
+
+      try {
+        const { data: submittedLogs } = await serviceClient
+          .from('payment_gateway_audit_logs')
+          .select('payment_id, details')
+          .eq('action', 'STUDENT_UTR_SUBMITTED');
+        const conflictingClaimIds = Array.from(
+          new Set(
+            ((submittedLogs || []) as Array<Record<string, unknown>>)
+              .filter((log) => {
+                const pid = String(log.payment_id || '');
+                const details = (log.details as Record<string, unknown> | null) || null;
+                const claimedUtr =
+                  typeof details?.studentSubmittedUtr === 'string'
+                    ? details.studentSubmittedUtr.replace(/[\s-]+/g, '').toUpperCase()
+                    : '';
+                return Boolean(pid && pid !== stored.id && claimedUtr === utr);
+              })
+              .map((log) => String(log.payment_id))
+          )
+        );
+        if (conflictingClaimIds.length > 0) {
+          const { data: claimedPayments } = await serviceClient
+            .from('payments')
+            .select('id, status, payment_status, gateway_status')
+            .in('id', conflictingClaimIds);
+          const hasActiveClaim = ((claimedPayments || []) as Array<Record<string, unknown>>).some(
+            (r) => !isTerminalPaymentForClaim(r)
+          );
+          if (hasActiveClaim || !claimedPayments || claimedPayments.length === 0) {
+            return NextResponse.json(
+              {
+                error: 'This UTR / transaction reference is already claimed by another payment submission.',
+                code: 'DUPLICATE_UTR_ALREADY_USED',
+              },
+              { status: 409 }
+            );
+          }
+        }
+      } catch {
+        // Non-fatal in minimal test mocks without audit table
       }
     }
 

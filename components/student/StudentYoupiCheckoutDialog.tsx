@@ -32,11 +32,21 @@ import type { StudentYoupiOrderSummary } from '@/lib/payments/youpi-ui-handlers'
 import type { StudentUtrCrossCheckSummary } from '@/lib/payments/observer-matching';
 import { validateStudentUtrInput } from '@/lib/payments/utr-utils';
 import {
+  INITIAL_UTR_VERIFICATION_DELAYS_MS,
+  NO_COMPATIBLE_UPI_APP_MESSAGE,
+  UTR_FIELD_LABEL,
   deriveCheckoutProgressPresentation,
   detectCheckoutClientPlatform,
   launchBrowserGenericUpiIntent,
   parseAndValidateUpiUri,
+  toFriendlyCheckoutError,
 } from '@/lib/payments/upi-intent';
+import {
+  PREFLIGHT_CONNECTING_MESSAGE,
+  PREFLIGHT_UNAVAILABLE_MESSAGE,
+  runBoundedCheckoutPreflight,
+  type YoupiPreflightState,
+} from '@/lib/payments/youpi-preflight-client';
 
 export interface ActiveCheckoutOrderState {
   paymentId: string;
@@ -273,13 +283,16 @@ export function StudentYoupiCheckoutDialog({
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [utrInput, setUtrInput] = useState<string>('');
   const [utrValidationError, setUtrValidationError] = useState<string | null>(null);
-  const [payMethod, setPayMethod] = useState<'intent' | 'qr'>(() =>
-    detectCheckoutClientPlatform(userAgentOverride).defaultPayMethod
-  );
+  const [qrExpanded, setQrExpanded] = useState<boolean>(true);
   const [upiLaunchState, setUpiLaunchState] = useState<
     'idle' | 'launching' | 'returned' | 'no_app_detected' | 'launch_error'
   >('idle');
   const [upiLaunchNote, setUpiLaunchNote] = useState<string | null>(null);
+  const [verificationWindowState, setVerificationWindowState] = useState<
+    'idle' | 'checking' | 'queued_for_owner'
+  >('idle');
+  const [preflightState, setPreflightState] = useState<'idle' | YoupiPreflightState>('idle');
+  const [preflightMessage, setPreflightMessage] = useState<string>(PREFLIGHT_CONNECTING_MESSAGE);
 
   const createAttemptIdemRef = useRef<string>('');
   const feeRef = useRef(fee);
@@ -294,13 +307,95 @@ export function StudentYoupiCheckoutDialog({
   const launchInFlightRef = useRef(false);
   const leftDocumentDuringLaunchRef = useRef(false);
   const launchFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const utrCheckTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const preflightAbortRef = useRef<AbortController | null>(null);
   const expirySyncKeyRef = useRef<string | null>(null);
   const prevSessionRef = useRef<{ open: boolean; feeId: string | null; orderKey: string | null }>({
     open: false,
     feeId: null,
     orderKey: null,
   });
+
+  const clearUtrCheckTimers = useCallback(() => {
+    for (const id of utrCheckTimersRef.current) {
+      clearTimeout(id);
+    }
+    utrCheckTimersRef.current = [];
+  }, []);
+
+  const stopPreflight = useCallback(() => {
+    if (preflightAbortRef.current) {
+      preflightAbortRef.current.abort();
+      preflightAbortRef.current = null;
+    }
+  }, []);
+
+  const runCheckoutPreflight = useCallback(async () => {
+    stopPreflight();
+    const controller = new AbortController();
+    preflightAbortRef.current = controller;
+    setPreflightState('starting');
+    setPreflightMessage(PREFLIGHT_CONNECTING_MESSAGE);
+
+    try {
+      await runBoundedCheckoutPreflight({
+        probe: async (signal) => {
+          const res = await fetch('/api/payments/youpi/preflight', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            ...(signal ? { signal } : {}),
+          });
+          if (!res.ok) {
+            return {
+              ready: false,
+              state:
+                res.status === 401 || res.status === 403 || res.status === 404
+                  ? 'unavailable'
+                  : 'starting',
+              message:
+                res.status === 401 || res.status === 403 || res.status === 404
+                  ? PREFLIGHT_UNAVAILABLE_MESSAGE
+                  : PREFLIGHT_CONNECTING_MESSAGE,
+              retryAfterMs: 2500,
+            };
+          }
+          const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+          const state =
+            json.state === 'ready' || json.state === 'unavailable' || json.state === 'starting'
+              ? json.state
+              : 'starting';
+          return {
+            ready: Boolean(json.ready === true && state === 'ready'),
+            state,
+            message:
+              typeof json.message === 'string' && json.message.trim()
+                ? json.message.trim()
+                : state === 'ready'
+                ? 'Payment service is ready.'
+                : state === 'unavailable'
+                ? PREFLIGHT_UNAVAILABLE_MESSAGE
+                : PREFLIGHT_CONNECTING_MESSAGE,
+            retryAfterMs:
+              typeof json.retryAfterMs === 'number' && Number.isFinite(json.retryAfterMs)
+                ? json.retryAfterMs
+                : null,
+          };
+        },
+        signal: controller.signal,
+        onStateChange: (next) => {
+          if (controller.signal.aborted || preflightAbortRef.current !== controller) return;
+          setPreflightState(next.state);
+          setPreflightMessage(next.message);
+        },
+      });
+    } finally {
+      if (preflightAbortRef.current === controller) {
+        preflightAbortRef.current = null;
+      }
+    }
+  }, [stopPreflight]);
 
   const setStableOrder = useCallback(
     (
@@ -368,7 +463,14 @@ export function StudentYoupiCheckoutDialog({
 
         setNetworkWarning(null);
         const nextStatus = (nextOrder as ActiveCheckoutOrderState | null)?.gatewayStatus || null;
+        const nextCrossStatus =
+          (nextOrder as ActiveCheckoutOrderState | null)?.smsCrossVerification?.status || null;
         const settledNow = Boolean((nextOrder as ActiveCheckoutOrderState | null)?.isSettled);
+
+        if (settledNow || nextStatus === 'RECONCILED' || nextCrossStatus === 'SMS_MATCHED') {
+          clearUtrCheckTimers();
+          setVerificationWindowState('idle');
+        }
 
         if (settledNow || nextStatus === 'RECONCILED') {
           toast.success('Rent payment confirmed and reconciled!');
@@ -386,9 +488,10 @@ export function StudentYoupiCheckoutDialog({
         const isAbort = err instanceof Error && err.name === 'AbortError';
         const message = isAbort
           ? 'Status check timed out waiting for gateway response.'
-          : err instanceof Error
-          ? err.message
-          : 'Unable to reach server for status check.';
+          : toFriendlyCheckoutError(
+              err instanceof Error ? err.message : null,
+              'Unable to reach server for status check.'
+            );
         // Keep existing QR intact and show calm Retry Status action without regenerating the order
         setNetworkWarning(
           `${message} Please do NOT pay again — wait a moment and click "Refresh Status" to verify your transaction safely.`
@@ -402,7 +505,30 @@ export function StudentYoupiCheckoutDialog({
         if (!silent) setBusyAction(null);
       }
     },
-    [setStableOrder]
+    [setStableOrder, clearUtrCheckTimers]
+  );
+
+  const scheduleBoundedUtrVerificationChecks = useCallback(
+    (targetOrderKey: string) => {
+      clearUtrCheckTimers();
+      setVerificationWindowState('checking');
+      let cumulativeMs = 0;
+      const totalSteps = INITIAL_UTR_VERIFICATION_DELAYS_MS.length;
+      INITIAL_UTR_VERIFICATION_DELAYS_MS.forEach((delayMs, idx) => {
+        cumulativeMs += delayMs;
+        const timerId = setTimeout(() => {
+          void syncOrderStatus(targetOrderKey, true).finally(() => {
+            if (idx === totalSteps - 1) {
+              setVerificationWindowState((prev) =>
+                prev === 'checking' ? 'queued_for_owner' : prev
+              );
+            }
+          });
+        }, cumulativeMs);
+        utrCheckTimersRef.current.push(timerId);
+      });
+    },
+    [clearUtrCheckTimers, syncOrderStatus]
   );
 
   const feeId = fee?.id ?? null;
@@ -419,6 +545,8 @@ export function StudentYoupiCheckoutDialog({
         clearTimeout(launchFallbackTimerRef.current);
         launchFallbackTimerRef.current = null;
       }
+      clearUtrCheckTimers();
+      stopPreflight();
       syncInFlightRef.current = false;
       actionInFlightRef.current = false;
       launchInFlightRef.current = false;
@@ -431,9 +559,12 @@ export function StudentYoupiCheckoutDialog({
       setErrorBanner(null);
       setUtrInput('');
       setUtrValidationError(null);
+      setVerificationWindowState('idle');
       setUpiLaunchState('idle');
       setUpiLaunchNote(null);
-      setPayMethod(clientPlatform.defaultPayMethod);
+      setQrExpanded(true);
+      setPreflightState('idle');
+      setPreflightMessage(PREFLIGHT_CONNECTING_MESSAGE);
       return;
     }
 
@@ -441,14 +572,16 @@ export function StudentYoupiCheckoutDialog({
     const isFreshOpenOrFeeSwitch = !prevSession.open || prevSession.feeId !== feeId;
 
     if (isFreshOpenOrFeeSwitch) {
+      clearUtrCheckTimers();
       prevSessionRef.current = { open: true, feeId, orderKey: existingOrderKey };
       expirySyncKeyRef.current = null;
       createAttemptIdemRef.current = `sk_web_${feeId.slice(0, 8)}_${Date.now()}`;
       setUtrInput('');
       setUtrValidationError(null);
+      setVerificationWindowState('idle');
       setUpiLaunchState('idle');
       setUpiLaunchNote(null);
-      setPayMethod(clientPlatform.defaultPayMethod);
+      setQrExpanded(true);
       if (existingOrder) {
         const initial = fromSummary(existingOrder);
         setStableOrder(initial);
@@ -527,7 +660,48 @@ export function StudentYoupiCheckoutDialog({
         );
       }
     }
-  }, [open, feeId, existingOrder, existingOrderKey, setStableOrder, syncOrderStatus, clientPlatform.defaultPayMethod]);
+  }, [open, feeId, existingOrder, existingOrderKey, setStableOrder, syncOrderStatus, clearUtrCheckTimers, stopPreflight]);
+
+  const preflightCandidate = order ?? existingOrder ?? null;
+  const preflightCandidateStatus = preflightCandidate?.gatewayStatus ?? null;
+  const preflightCandidateUncertain = Boolean(
+    preflightCandidate &&
+      (preflightCandidate.isUncertain ||
+        preflightCandidate.reservationHeld ||
+        ['PROCESSING', 'PENDING_VERIFICATION', 'OBSERVED_SUCCESS', 'MANUAL_REVIEW'].includes(
+          preflightCandidateStatus || ''
+        ))
+  );
+  const preflightCandidatePostExpiryHold = Boolean(
+    preflightCandidateStatus === 'EXPIRED' &&
+      preflightCandidate?.smsCrossVerification &&
+      preflightCandidate.smsCrossVerification.status !== 'NOT_SUBMITTED'
+  );
+  const needsCreatePreflight = Boolean(
+    open &&
+      feeId &&
+      gatewayEnabled &&
+      hostelReady &&
+      (!preflightCandidate ||
+        preflightCandidateStatus === 'EXPIRED' ||
+        preflightCandidateStatus === 'FAILED' ||
+        preflightCandidateStatus === 'CANCELLED') &&
+      !preflightCandidateUncertain &&
+      !preflightCandidatePostExpiryHold
+  );
+
+  // Bounded read-only GET preflight before exposing Continue to Payment / Start Fresh Payment Order.
+  // Opening, polling, retrying preflight, closing, and unmounting NEVER create an order.
+  useEffect(() => {
+    if (!needsCreatePreflight) {
+      stopPreflight();
+      return;
+    }
+    void runCheckoutPreflight();
+    return () => {
+      stopPreflight();
+    };
+  }, [needsCreatePreflight, feeId, runCheckoutPreflight, stopPreflight]);
 
   const activeOrderKey = getOrderIdentityKey(order);
   const activeGatewayStatus = order?.gatewayStatus ?? null;
@@ -633,6 +807,9 @@ export function StudentYoupiCheckoutDialog({
       toast.error('Only positive outstanding rent ledger balances can be paid online.');
       return;
     }
+    if (preflightState !== 'ready') {
+      return;
+    }
     if (actionInFlightRef.current) return;
     const current = latestOrderRef.current;
     if (
@@ -651,8 +828,12 @@ export function StudentYoupiCheckoutDialog({
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       const returnUrl = origin ? `${origin}/student/bills?youpiFeeId=${encodeURIComponent(fee.id)}` : undefined;
-      if (!createAttemptIdemRef.current) {
-        createAttemptIdemRef.current = `sk_web_${fee.id.slice(0, 8)}_${Date.now()}`;
+      const shouldForceFreshKey = Boolean(
+        current && ['EXPIRED', 'FAILED', 'CANCELLED'].includes(current.gatewayStatus || '')
+      );
+      if (shouldForceFreshKey || !createAttemptIdemRef.current) {
+        const randSuffix = Math.random().toString(36).slice(2, 8);
+        createAttemptIdemRef.current = `sk_web_${fee.id.slice(0, 8)}_${Date.now()}_${randSuffix}`;
       }
 
       const res = await fetch('/api/payments/youpi/create-order', {
@@ -733,18 +914,29 @@ export function StudentYoupiCheckoutDialog({
 
       if (!res.ok) {
         throw new Error(
-          (typeof json.error === 'string' && json.error) || 'Failed to initiate online UPI payment.'
+          toFriendlyCheckoutError(
+            typeof json.error === 'string' ? json.error : null,
+            'Failed to initiate online UPI payment.'
+          )
         );
       }
 
       const next = mergeOrderResponse(null, json, fee.id);
       prevSessionRef.current.orderKey = getOrderIdentityKey(next);
       expirySyncKeyRef.current = null;
+      clearUtrCheckTimers();
+      setVerificationWindowState('idle');
+      setUpiLaunchState('idle');
+      setUpiLaunchNote(null);
+      setQrExpanded(true);
       setStableOrder(next);
-      toast.success('UPI payment session ready. Scan QR or launch your UPI app.');
+      toast.success('Checkout ready. Choose a UPI app or scan the QR code.');
       void onPaymentStateChangedRef.current();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to start payment';
+      const message = toFriendlyCheckoutError(
+        err instanceof Error ? err.message : null,
+        'Unable to start payment right now.'
+      );
       setErrorBanner(message);
       toast.error(message);
     } finally {
@@ -753,27 +945,21 @@ export function StudentYoupiCheckoutDialog({
     }
   };
 
-  const handleCustomerSubmitted = async (opts?: { requireUtr?: boolean }) => {
+  const handleCustomerSubmitted = async () => {
     if (!order || actionInFlightRef.current) return;
     if (order.smsCrossVerification?.studentSubmittedUtr) {
-      toast.info('Your UTR reference has already been submitted for this payment.');
+      toast.info('Your reference number has already been submitted for this payment.');
       return;
     }
     const key = getOrderIdentityKey(order);
     if (!key) return;
 
-    const rawTrimmed = utrInput.trim();
-    const shouldValidateUtr = Boolean(opts?.requireUtr || rawTrimmed.length > 0);
-    let normalizedUtr: string | undefined;
-
-    if (shouldValidateUtr) {
-      const check = validateStudentUtrInput(utrInput);
-      if (!check.valid) {
-        setUtrValidationError(check.error);
-        return;
-      }
-      normalizedUtr = check.normalized;
+    const check = validateStudentUtrInput(utrInput);
+    if (!check.valid) {
+      setUtrValidationError(check.error);
+      return;
     }
+    const normalizedUtr = check.normalized;
     setUtrValidationError(null);
 
     actionInFlightRef.current = true;
@@ -788,41 +974,43 @@ export function StudentYoupiCheckoutDialog({
           credentials: 'same-origin',
           body: JSON.stringify({
             clientChannel: 'WEB',
-            ...(normalizedUtr ? { utr: normalizedUtr, requireUtr: true } : {}),
+            utr: normalizedUtr,
+            requireUtr: true,
           }),
         }
       );
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (res.status === 400 || res.status === 409) {
-        const msg =
-          (typeof json.error === 'string' && json.error) ||
-          'Unable to accept UTR submission for this payment.';
+        const msg = toFriendlyCheckoutError(
+          typeof json.error === 'string' ? json.error : null,
+          'Unable to accept this reference for verification.'
+        );
         setUtrValidationError(msg);
         toast.error(msg);
         return;
       }
       if (!res.ok && res.status !== 202) {
         throw new Error(
-          (typeof json.error === 'string' && json.error) || 'Unable to confirm payment submission.'
+          toFriendlyCheckoutError(
+            typeof json.error === 'string' ? json.error : null,
+            'Unable to save your reference right now.'
+          )
         );
       }
 
       setUtrInput('');
-      const fallbackCrossCheck: StudentUtrCrossCheckSummary | null =
-        (json.smsCrossVerification as StudentUtrCrossCheckSummary | null | undefined) ??
-        (normalizedUtr
-          ? {
-              status: 'WAITING_FOR_SMS',
-              studentSubmittedUtr: normalizedUtr,
-              submittedAt: new Date().toISOString(),
-              matchedSource: null,
-              maskedTransactionRef: null,
-              detectionTime: null,
-              provisionalOnly: true,
-              message:
-                'Your transaction reference has been recorded. Waiting for incoming bank credit SMS to cross-verify.',
-            }
-          : null);
+      const fallbackCrossCheck: StudentUtrCrossCheckSummary =
+        (json.smsCrossVerification as StudentUtrCrossCheckSummary | null | undefined) ?? {
+          status: 'WAITING_FOR_SMS',
+          studentSubmittedUtr: normalizedUtr,
+          submittedAt: new Date().toISOString(),
+          matchedSource: null,
+          maskedTransactionRef: null,
+          detectionTime: null,
+          provisionalOnly: true,
+          message:
+            'Your transaction reference has been recorded. Checking incoming bank credit evidence.',
+        };
 
       const isPostExpiryResponse = json.gatewayStatus === 'EXPIRED';
       setStableOrder((prev) =>
@@ -841,16 +1029,20 @@ export function StudentYoupiCheckoutDialog({
           fee.id
         )
       );
-      if (fallbackCrossCheck?.status === 'SMS_MATCHED') {
-        toast.success('Bank SMS matched with your submitted UTR! Final confirmation is pending.');
-      } else if (normalizedUtr) {
-        toast.success('UTR recorded. Waiting for bank SMS verification.');
+      if (fallbackCrossCheck.status === 'SMS_MATCHED') {
+        clearUtrCheckTimers();
+        setVerificationWindowState('idle');
+        toast.success('Bank SMS matched with your reference! Final confirmation is pending.');
       } else {
-        toast.success('Payment submitted for bank verification. Please do not pay again.');
+        toast.success('Reference saved. Checking bank credit evidence for up to 15 seconds.');
+        scheduleBoundedUtrVerificationChecks(key);
       }
       await onPaymentStateChangedRef.current();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to update submission status';
+      const message = toFriendlyCheckoutError(
+        err instanceof Error ? err.message : null,
+        'Unable to save your reference right now.'
+      );
       setNetworkWarning(
         `${message} If money left your bank account, do NOT pay again — use Refresh Status below.`
       );
@@ -881,15 +1073,28 @@ export function StudentYoupiCheckoutDialog({
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error((typeof json.error === 'string' && json.error) || 'Retry not permitted right now.');
+        throw new Error(
+          toFriendlyCheckoutError(
+            typeof json.error === 'string' ? json.error : null,
+            'Retry not permitted right now.'
+          )
+        );
       }
 
       expirySyncKeyRef.current = null;
+      clearUtrCheckTimers();
+      setVerificationWindowState('idle');
+      setUpiLaunchState('idle');
+      setUpiLaunchNote(null);
+      setQrExpanded(true);
       setStableOrder((prev) => mergeOrderResponse(prev, json, fee.id));
-      toast.success('Fresh UPI payment attempt created.');
+      toast.success('Fresh payment session ready.');
       void onPaymentStateChangedRef.current();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Retry failed';
+      const message = toFriendlyCheckoutError(
+        err instanceof Error ? err.message : null,
+        'Unable to retry payment right now.'
+      );
       setErrorBanner(message);
       toast.error(message);
     } finally {
@@ -914,13 +1119,23 @@ export function StudentYoupiCheckoutDialog({
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        throw new Error((typeof json.error === 'string' && json.error) || 'Unable to cancel order.');
+        throw new Error(
+          toFriendlyCheckoutError(
+            typeof json.error === 'string' ? json.error : null,
+            'Unable to cancel session.'
+          )
+        );
       }
+      clearUtrCheckTimers();
+      setVerificationWindowState('idle');
       setStableOrder((prev) => mergeOrderResponse(prev, { ...json, upiUri: null }, fee.id));
-      toast.success('Open payment session cancelled.');
+      toast.success('Open payment session cancelled. Your rent remains due.');
       await onPaymentStateChangedRef.current();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Cancel failed';
+      const message = toFriendlyCheckoutError(
+        err instanceof Error ? err.message : null,
+        'Unable to cancel session right now.'
+      );
       setErrorBanner(message);
       toast.error(message);
     } finally {
@@ -977,7 +1192,7 @@ export function StudentYoupiCheckoutDialog({
     setErrorBanner(null);
     setUpiLaunchState('launching');
     setUpiLaunchNote(
-      'Opening Android UPI app chooser (PhonePe, Google Pay, Paytm, BHIM, etc.). Complete or cancel payment cleanly, then return to StayKosh.'
+      'Opening your device selector for compatible UPI apps. Complete or cancel payment, then return to StayKosh.'
     );
 
     try {
@@ -987,22 +1202,22 @@ export function StudentYoupiCheckoutDialog({
       } else {
         const res = launchBrowserGenericUpiIntent(validatedUpi.uri);
         launched = res.launched;
-        if (!launched && res.error) {
+        if (!launched) {
           setUpiLaunchState('launch_error');
-          setUpiLaunchNote(res.error);
+          setUpiLaunchNote(NO_COMPATIBLE_UPI_APP_MESSAGE);
+          setQrExpanded(true);
           return;
         }
       }
 
       if (!launched) {
         setUpiLaunchState('no_app_detected');
-        setUpiLaunchNote(
-          'No compatible UPI app could be launched automatically. Use "Pay by QR code" or copy the UPI link on the same order below.'
-        );
+        setUpiLaunchNote(NO_COMPATIBLE_UPI_APP_MESSAGE);
+        setQrExpanded(true);
         return;
       }
 
-      // If browser stays visible after ~2.2s and never blurred/backgrounded, likely no handler app exists on device
+      // If browser stays visible after ~2.2s and never blurred/backgrounded, likely no active UPI handler exists
       launchFallbackTimerRef.current = setTimeout(() => {
         if (
           typeof document !== 'undefined' &&
@@ -1010,9 +1225,8 @@ export function StudentYoupiCheckoutDialog({
           !leftDocumentDuringLaunchRef.current
         ) {
           setUpiLaunchState((prev) => (prev === 'launching' ? 'no_app_detected' : prev));
-          setUpiLaunchNote(
-            'If the Android UPI app chooser did not appear, switch to "Pay by QR code" below without creating a new order.'
-          );
+          setUpiLaunchNote(NO_COMPATIBLE_UPI_APP_MESSAGE);
+          setQrExpanded(true);
         }
       }, 2200);
     } finally {
@@ -1055,7 +1269,7 @@ export function StudentYoupiCheckoutDialog({
             )}
           </div>
           <DialogDescription className="text-xs text-slate-500 dark:text-slate-400">
-            Powered by YouPI-PG · Amount locked from your hostel rent ledger. Final settlement requires verified bank confirmation.
+            Rent amount locked from your hostel ledger. Rent updates to Paid only after bank confirmation.
           </DialogDescription>
         </DialogHeader>
 
@@ -1153,18 +1367,48 @@ export function StudentYoupiCheckoutDialog({
             </div>
           )}
 
-          {/* State 1: No active order yet -> Launch confirmation */}
+          {/* State 1: No active order yet -> Preflight readiness then explicit launch confirmation */}
           {!order && (
             <div className="space-y-4">
               {!gatewayEnabled || !hostelReady ? (
                 <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800">
                   Online UPI gateway payment is currently unavailable for this hostel. Please use offline payment proof submission or contact your hostel owner.
                 </div>
+              ) : preflightState === 'idle' || preflightState === 'starting' ? (
+                <div
+                  data-testid="youpi-preflight-connecting"
+                  className="p-4 rounded-xl border border-teal-200 bg-teal-50/50 text-teal-900 flex items-center gap-2.5"
+                >
+                  <Loader2 size={16} className="animate-spin text-teal-600 shrink-0" />
+                  <span className="font-medium">
+                    {preflightMessage || PREFLIGHT_CONNECTING_MESSAGE}
+                  </span>
+                </div>
+              ) : preflightState === 'unavailable' ? (
+                <div
+                  data-testid="youpi-preflight-unavailable"
+                  className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                    <span>{preflightMessage || PREFLIGHT_UNAVAILABLE_MESSAGE}</span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => void runCheckoutPreflight()}
+                    data-testid="youpi-preflight-retry-btn"
+                    className="w-full bg-white border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold"
+                  >
+                    <RefreshCw size={13} className="mr-1.5" />
+                    Retry Connection
+                  </Button>
+                </div>
               ) : (
                 <div className="p-4 rounded-xl border border-teal-200 bg-teal-50/50 space-y-2">
                   <p className="font-semibold text-teal-900">Ready to pay ₹{Number(fee.balance_due).toFixed(2)}</p>
                   <p className="text-teal-800/90">
-                    Clicking below creates a unique tracking order, QR code, and UPI intent link for your rent invoice.
+                    Continue to create your verified StayKosh payment order—pay using any UPI app on mobile or scan the QR code on desktop.
                   </p>
                   <Button
                     type="button"
@@ -1177,7 +1421,7 @@ export function StudentYoupiCheckoutDialog({
                         <Loader2 size={14} className="mr-2 animate-spin" /> Creating Payment Session...
                       </>
                     ) : (
-                      'Generate UPI QR & Pay Now'
+                      'Continue to Payment'
                     )}
                   </Button>
                 </div>
@@ -1196,8 +1440,8 @@ export function StudentYoupiCheckoutDialog({
                 Your ₹{formatRupeesDisplay(order.amount)} rent payment is authoritatively settled.
               </p>
               <div className="font-mono text-[11px] bg-white/80 rounded-lg p-2.5 border border-emerald-200 space-y-1">
-                <div>Order Ref: {order.merchantOrderId || order.paymentOrderId}</div>
-                {order.utr && <div>Bank UTR: <strong>{order.utr}</strong></div>}
+                {order.merchantOrderId && <div>Reference: {order.merchantOrderId}</div>}
+                {order.utr && <div>Bank UTR/RRN: <strong>{order.utr}</strong></div>}
                 {order.reconciledAt && <div>Settled: {new Date(order.reconciledAt).toLocaleString()}</div>}
               </div>
               <Button
@@ -1330,14 +1574,22 @@ export function StudentYoupiCheckoutDialog({
                         className="p-2.5 rounded-lg bg-white/90 border border-amber-300 text-amber-900 space-y-1"
                       >
                         <div className="font-bold flex items-center gap-1.5">
-                          <Loader2 size={12} className="animate-spin text-amber-700" />
-                          Waiting for bank SMS evidence...
+                          {verificationWindowState === 'checking' ? (
+                            <Loader2 size={12} className="animate-spin text-amber-700" />
+                          ) : (
+                            <Clock size={12} className="text-amber-700" />
+                          )}
+                          {verificationWindowState === 'checking'
+                            ? 'Checking bank credit evidence (up to 15 seconds)...'
+                            : 'Pending owner verification'}
                         </div>
                         <div className="font-mono text-[11px]">
-                          Student-submitted UTR: <strong>{smsCross.studentSubmittedUtr}</strong>
+                          Submitted UTR/RRN: <strong>{smsCross.studentSubmittedUtr}</strong>
                         </div>
                         <p className="text-[11px] text-amber-800">
-                          Your reference is recorded and locked against duplicate submissions. Status refreshes automatically.
+                          {verificationWindowState === 'queued_for_owner'
+                            ? 'Automatic bank credit evidence is not available yet. Your reference is saved in the owner verification queue — you do not need to pay again.'
+                            : 'Your reference is recorded and locked against duplicate submissions.'}
                         </p>
                       </div>
                     )}
@@ -1350,7 +1602,7 @@ export function StudentYoupiCheckoutDialog({
                         <div className="space-y-0.5">
                           <div className="font-bold text-slate-900">Have you completed the payment?</div>
                           <p className="text-[11px] text-slate-600">
-                            Enter the UTR / bank transaction reference shown in your UPI app (e.g. 12-digit UPI Ref ID) to cross-check bank SMS evidence.
+                            Enter your reference number from your UPI app to start verification.
                           </p>
                         </div>
                         <div className="space-y-1">
@@ -1358,7 +1610,7 @@ export function StudentYoupiCheckoutDialog({
                             htmlFor="youpi-held-utr-input"
                             className="block text-[11px] font-semibold text-slate-700"
                           >
-                            UTR / Bank Transaction Reference
+                            {UTR_FIELD_LABEL}
                           </label>
                           <input
                             id="youpi-held-utr-input"
@@ -1371,7 +1623,7 @@ export function StudentYoupiCheckoutDialog({
                             }}
                             disabled={busyAction !== null}
                             placeholder="e.g. 612345678901"
-                            maxLength={40}
+                            maxLength={35}
                             className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
                           />
                           {utrValidationError && (
@@ -1381,31 +1633,30 @@ export function StudentYoupiCheckoutDialog({
                         <Button
                           type="button"
                           disabled={busyAction !== null}
-                          onClick={() => void handleCustomerSubmitted({ requireUtr: true })}
+                          onClick={() => void handleCustomerSubmitted()}
                           className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold h-9 text-xs"
                         >
                           {busyAction === 'submitted' ? (
                             <>
-                              <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting UTR...
+                              <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting Reference...
                             </>
                           ) : (
-                            'Submit UTR Reference'
+                            'Submit Reference for Verification'
                           )}
                         </Button>
                         <p className="text-[10px] text-slate-500">
-                          Submitting a UTR does not settle rent on its own; bank SMS + authoritative confirmation are required.
+                          Submitting a reference does not settle rent on its own; bank confirmation is required.
                         </p>
                       </div>
                     )}
 
                     <div className="font-mono text-[11px] bg-white/80 rounded-lg p-2.5 border border-current/15 space-y-1">
-                      <div>Status: <strong>{gwStatus}</strong></div>
-                      <div>Tracking Ref: {order.merchantOrderId || '—'}</div>
-                      {order.paymentOrderId && <div>Order ID: {order.paymentOrderId}</div>}
+                      <div>Status: <strong>{progressPresentation.label}</strong></div>
+                      {order.merchantOrderId && <div>Reference: {order.merchantOrderId}</div>}
                       {smsCross?.studentSubmittedUtr && (
-                        <div>Submitted UTR: {smsCross.studentSubmittedUtr}</div>
+                        <div>Submitted UTR/RRN: {smsCross.studentSubmittedUtr}</div>
                       )}
-                      {order.utr && !smsCross?.studentSubmittedUtr && <div>Observed UTR: {order.utr}</div>}
+                      {order.utr && !smsCross?.studentSubmittedUtr && <div>Bank UTR/RRN: {order.utr}</div>}
                     </div>
                   </>
                 )}
@@ -1437,24 +1688,27 @@ export function StudentYoupiCheckoutDialog({
                   ? 'This online payment was refunded and does not settle this rent invoice.'
                   : 'A refund is currently being processed for this payment.'}
               </p>
-              <div className="font-mono text-[11px]">Ref: {order.merchantOrderId || order.paymentOrderId}</div>
+              {order.merchantOrderId && (
+                <div className="font-mono text-[11px]">Reference: {order.merchantOrderId}</div>
+              )}
             </div>
           )}
 
-          {/* State 5: Open Payable (INITIATED / PENDING) */}
+          {/* State 5: Open Payable (INITIATED / PENDING) — Awaiting payment */}
           {order && (gwStatus === 'INITIATED' || gwStatus === 'PENDING') && !isUncertainHold && (
             <div className="space-y-4">
-              <div className="p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-[#1a3d52] bg-slate-50/70 dark:bg-white/[0.02] flex flex-col items-center text-center space-y-3">
+              {/* Session status + countdown + payee bar */}
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-[#1a3d52] bg-slate-50/70 dark:bg-white/[0.02] space-y-2.5">
                 <div className="flex items-center justify-between w-full gap-2 flex-wrap text-[11px] text-slate-600 dark:text-slate-300">
                   <div className="flex items-center gap-2">
-                    <span className="font-semibold">
-                      Attempt #{order.attemptNumber ?? 1}
-                    </span>
                     <span
                       data-testid="youpi-checkout-status-badge"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200"
                     >
-                      <Clock size={10} /> Waiting for payment...
+                      <Clock size={10} /> {progressPresentation.label}
+                    </span>
+                    <span className="font-semibold text-slate-500">
+                      Rent Only · Excludes Electricity
                     </span>
                   </div>
                   <div className="min-w-[84px] text-right">
@@ -1467,19 +1721,18 @@ export function StudentYoupiCheckoutDialog({
                   </div>
                 </div>
 
-                {/* Payee & Payable Summary Bar */}
                 <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 text-left bg-white dark:bg-[#0e222e] rounded-lg border border-slate-200/90 dark:border-white/10 px-3 py-2">
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
                       Payable Amount
                     </div>
                     <div className="text-sm font-black text-teal-700 dark:text-teal-400">
-                      ₹{order.amount}
+                      ₹{Number.isFinite(Number(order.amount)) ? Number(order.amount).toFixed(2) : order.amount}
                     </div>
                   </div>
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                      Receiving UPI / Payee
+                      Receiving Payee
                     </div>
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
                       {order.payeeVpa || order.payeeName || 'Verified Hostel UPI'}
@@ -1489,191 +1742,157 @@ export function StudentYoupiCheckoutDialog({
                     )}
                   </div>
                 </div>
+              </div>
 
-                {order.upiUri ? (
-                  validatedUpi && !validatedUpi.valid ? (
-                    <div
-                      data-testid="youpi-uri-security-error"
-                      className="w-full p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1.5 text-left"
-                    >
-                      <div className="font-bold flex items-center gap-1.5">
-                        <ShieldAlert size={15} className="text-rose-600" />
-                        UPI Payload Integrity Check Failed
-                      </div>
-                      <p>{validatedUpi.error}</p>
+              {order.upiUri ? (
+                validatedUpi && !validatedUpi.valid ? (
+                  <div
+                    data-testid="youpi-uri-security-error"
+                    className="w-full p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 space-y-1.5 text-left"
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <ShieldAlert size={15} className="text-rose-600" />
+                      Payment Link Integrity Check Failed
                     </div>
-                  ) : (
-                    <>
-                      {/* Mobile/Android Chooser vs Desktop QR Switcher (reuses the SAME active order — zero duplicate order creation) */}
-                      {clientPlatform.mode === 'android_browser' && (
-                        <div
-                          data-testid="youpi-method-switcher"
-                          className="w-full grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-[#122b3b]"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setPayMethod('intent')}
-                            className={`h-8 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                              payMethod === 'intent'
-                                ? 'bg-white dark:bg-[#0e222e] text-teal-700 dark:text-teal-300 shadow-xs'
-                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                            }`}
-                          >
-                            <Smartphone size={13} />
-                            Pay with any UPI app
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPayMethod('qr')}
-                            className={`h-8 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                              payMethod === 'qr'
-                                ? 'bg-white dark:bg-[#0e222e] text-teal-700 dark:text-teal-300 shadow-xs'
-                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                            }`}
-                          >
-                            <QrCode size={13} />
-                            Pay by QR code
-                          </button>
-                        </div>
-                      )}
-
-                      {clientPlatform.mode === 'android_browser' && payMethod === 'intent' ? (
-                        <div
-                          data-testid="youpi-android-intent-panel"
-                          className="w-full p-4 rounded-xl bg-white dark:bg-[#0e222e] border border-teal-200/90 dark:border-teal-800/60 space-y-3 text-center"
-                        >
-                          <div className="space-y-1">
+                    <p>{validatedUpi.error}</p>
+                  </div>
+                ) : (
+                  <div className="space-y-3" data-testid="youpi-dual-payment-methods">
+                    {/* Mobile Web: BOTH Option A (Any UPI App) and Option B (QR Code) visible without hidden tabs */}
+                    {clientPlatform.isMobileBrowser && (
+                      <div
+                        data-testid="youpi-mobile-intent-card"
+                        className="w-full p-4 rounded-xl bg-white dark:bg-[#0e222e] border border-teal-200/90 dark:border-teal-800/60 space-y-3 text-left shadow-xs"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div className="h-9 w-9 rounded-lg bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+                            <Smartphone size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                              Option A
+                            </div>
                             <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                              Choose Any Installed UPI App
+                              Pay Using Any UPI App
                             </div>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Tap below to open your Android UPI chooser — pick Google Pay, PhonePe, Paytm, BHIM, or any compatible UPI app. Your UPI PIN stays strictly in your bank app.
+                              Opens your phone&apos;s selector for any compatible UPI app. Your PIN stays inside your banking app.
                             </p>
                           </div>
+                        </div>
 
-                          <div className="flex flex-wrap items-center justify-center gap-1.5">
-                            {['PhonePe', 'Google Pay', 'Paytm', 'BHIM', 'Other UPI Apps'].map((label) => (
-                              <span
-                                key={label}
-                                className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 border border-slate-200/80 dark:border-white/10"
-                              >
-                                {label}
-                              </span>
-                            ))}
-                          </div>
+                        <Button
+                          type="button"
+                          data-testid="youpi-pay-with-upi-app-btn"
+                          disabled={busyAction !== null}
+                          onClick={() => void handlePayWithAnyUpiApp()}
+                          className="w-full h-11 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-sm shadow-sm"
+                        >
+                          <Smartphone size={16} className="mr-2" />
+                          Pay with any UPI app
+                        </Button>
 
-                          <Button
-                            type="button"
-                            data-testid="youpi-pay-with-upi-app-btn"
-                            disabled={busyAction !== null}
-                            onClick={() => void handlePayWithAnyUpiApp()}
-                            className="w-full h-11 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-sm shadow-sm"
+                        {upiLaunchState === 'returned' && (
+                          <div
+                            data-testid="youpi-upi-returned-banner"
+                            className="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-left space-y-1"
                           >
-                            <Smartphone size={16} className="mr-2" />
-                            Pay with any UPI app
-                          </Button>
-
-                          {upiLaunchState === 'returned' && (
-                            <div
-                              data-testid="youpi-upi-returned-banner"
-                              className="p-3 rounded-lg bg-sky-50 border border-sky-200 text-sky-950 text-left space-y-1.5"
-                            >
-                              <div className="font-bold flex items-center gap-1.5">
-                                <Clock size={13} className="text-sky-700 shrink-0" />
-                                Returned from UPI app — Verification Pending
-                              </div>
-                              <p className="text-[11px] text-sky-900">
-                                {upiLaunchNote ||
-                                  'Returning from your UPI app does not settle rent automatically. If payment succeeded, enter your 12-digit UTR below. If cancelled, try another UPI app or pay by QR.'}
-                              </p>
+                            <div className="font-bold flex items-center gap-1.5">
+                              <Clock size={13} className="text-sky-700 shrink-0" />
+                              Returned from UPI app — rent remains due until verified
                             </div>
-                          )}
+                            <p className="text-[11px] text-sky-900">
+                              {upiLaunchNote ||
+                                'If payment completed, enter your reference number below. If you cancelled, try again or scan the QR code below.'}
+                            </p>
+                          </div>
+                        )}
 
-                          {(upiLaunchState === 'no_app_detected' || upiLaunchState === 'launch_error') && (
-                            <div
-                              data-testid="youpi-no-app-fallback"
-                              className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-left space-y-2"
-                            >
-                              <div className="font-bold flex items-center gap-1.5">
-                                <AlertCircle size={13} className="text-amber-700 shrink-0" />
-                                No UPI App Opened?
+                        {(upiLaunchState === 'no_app_detected' || upiLaunchState === 'launch_error') && (
+                          <div
+                            data-testid="youpi-no-app-fallback"
+                            className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-left flex items-start gap-2"
+                          >
+                            <AlertCircle size={14} className="text-amber-700 shrink-0 mt-0.5" />
+                            <p className="text-[11px] text-amber-900 leading-relaxed">
+                              {upiLaunchNote || NO_COMPATIBLE_UPI_APP_MESSAGE}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Option B (Primary on Desktop, Always-Visible Card on Mobile Web) — Same Order, Zero Duplicates */}
+                    <div
+                      data-testid="youpi-qr-card"
+                      className="w-full p-4 rounded-xl bg-white dark:bg-[#0e222e] border border-slate-200 dark:border-[#1a3d52] space-y-3 text-left shadow-xs"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0 flex-1">
+                          <div className="h-9 w-9 rounded-lg bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+                            <QrCode size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            {clientPlatform.isMobileBrowser && (
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                                Option B
                               </div>
-                              <p className="text-[11px] text-amber-900">
-                                {upiLaunchNote ||
-                                  'No compatible UPI app intercepted the launch on this device. Switch cleanly to QR using the exact same payment order.'}
-                              </p>
-                              <div className="flex flex-wrap gap-2">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => setPayMethod('qr')}
-                                  className="bg-white border-amber-300 text-amber-900 font-semibold h-7 text-[11px]"
-                                >
-                                  <QrCode size={12} className="mr-1" /> Switch to Pay by QR code
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => {
-                                    navigator.clipboard?.writeText(order.upiUri || '');
-                                    toast.success('UPI payment link copied');
-                                  }}
-                                  className="bg-white border-amber-300 text-amber-900 font-semibold h-7 text-[11px]"
-                                >
-                                  <Copy size={12} className="mr-1" /> Copy UPI Link
-                                </Button>
-                              </div>
+                            )}
+                            <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                              Pay Using QR Code
                             </div>
-                          )}
-
-                          <div className="pt-1 flex items-center justify-center">
-                            <button
-                              type="button"
-                              onClick={() => setPayMethod('qr')}
-                              className="text-[11px] font-semibold text-teal-700 hover:underline inline-flex items-center gap-1"
-                            >
-                              <QrCode size={12} /> Prefer scanning? Pay by QR code instead
-                            </button>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {clientPlatform.isMobileBrowser
+                                ? 'Scan using any compatible UPI app on another phone. Uses this exact same order.'
+                                : `Scan this QR code from your phone using any compatible UPI app to pay ₹${
+                                    Number.isFinite(Number(order.amount))
+                                      ? Number(order.amount).toFixed(2)
+                                      : order.amount
+                                  }.`}
+                            </p>
                           </div>
                         </div>
-                      ) : (
-                        <>
+
+                        {clientPlatform.isMobileBrowser && (
+                          <button
+                            type="button"
+                            data-testid="youpi-toggle-qr-btn"
+                            onClick={() => setQrExpanded((prev) => !prev)}
+                            className="shrink-0 px-2.5 py-1 rounded-lg border border-teal-200 bg-teal-50 text-teal-800 text-[11px] font-bold hover:bg-teal-100"
+                          >
+                            {qrExpanded ? 'Hide QR' : 'Show QR Code'}
+                          </button>
+                        )}
+                      </div>
+
+                      {(!clientPlatform.isMobileBrowser || qrExpanded) && (
+                        <div className="flex flex-col items-center space-y-3 pt-1">
                           <div
                             data-testid="youpi-qr-container"
-                            className="min-h-[252px] w-full flex flex-col items-center justify-center"
+                            className="min-h-[248px] w-full flex flex-col items-center justify-center"
                           >
                             <div className="p-4 bg-white rounded-2xl border-2 border-teal-200/90 shadow-xs">
-                              <QRCodeSVG value={validatedUpi ? validatedUpi.uri : order.upiUri} size={220} />
+                              <QRCodeSVG
+                                value={validatedUpi ? validatedUpi.uri : order.upiUri}
+                                size={220}
+                              />
                             </div>
                           </div>
-                          <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
-                            {clientPlatform.mode === 'desktop'
-                              ? 'Scan this QR code from your phone using Google Pay, PhonePe, Paytm, BHIM, or any UPI app.'
-                              : 'Scan using any UPI app on another device or switch back to open an installed UPI app on this phone.'}
-                          </p>
+
                           <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            {clientPlatform.mode === 'android_browser' ? (
-                              <button
-                                type="button"
-                                onClick={() => setPayMethod('intent')}
-                                className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs"
-                              >
-                                <Smartphone size={13} /> Pay with any UPI app
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  navigator.clipboard?.writeText(order.payeeVpa || order.upiUri || '');
-                                  toast.success(order.payeeVpa ? 'Receiving UPI ID copied' : 'Payment details copied');
-                                }}
-                                className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs"
-                              >
-                                <Copy size={13} /> {order.payeeVpa ? 'Copy Receiving UPI ID' : 'Copy Payment Details'}
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(order.payeeVpa || order.upiUri || '');
+                                toast.success(
+                                  order.payeeVpa ? 'Receiving UPI ID copied' : 'Payment link copied'
+                                );
+                              }}
+                              className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs"
+                            >
+                              <Copy size={13} />{' '}
+                              {order.payeeVpa ? 'Copy Receiving UPI ID' : 'Copy UPI Link'}
+                            </button>
 
                             {order.checkoutUrl ? (
                               <a
@@ -1697,85 +1916,43 @@ export function StudentYoupiCheckoutDialog({
                               </button>
                             )}
                           </div>
-                          {clientPlatform.mode === 'desktop' && (
-                            <div className="w-full flex items-center justify-between gap-2 text-[10px] text-slate-500 pt-0.5">
-                              <span>Opening on Android gives one-tap UPI app chooser directly.</span>
-                              <a
-                                href={validatedUpi ? validatedUpi.uri : order.upiUri}
-                                className="font-semibold text-teal-700 hover:underline shrink-0"
-                              >
-                                Open UPI App
-                              </a>
-                            </div>
-                          )}
-                        </>
-                      )}
-
-                      {order.providerPaymentLinks && (
-                        <div className="w-full flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                          {(['gpay', 'phonepe', 'paytm', 'bhim'] as const)
-                            .filter((k) => Boolean(order.providerPaymentLinks?.[k]))
-                            .map((appKey) => (
-                              <a
-                                key={appKey}
-                                href={order.providerPaymentLinks?.[appKey]}
-                                className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold uppercase text-slate-700"
-                              >
-                                {appKey}
-                              </a>
-                            ))}
                         </div>
                       )}
-                      {order.externalProvider === 'CASHFREE_PG' && (
-                        <p className="text-[10px] font-medium text-emerald-700">
-                          Processed via RBI-authorized Payment Aggregator (Cashfree PG) — automatic UTR verification active.
-                        </p>
-                      )}
-                    </>
-                  )
-                ) : (
-                  <div className="min-h-[252px] flex flex-col items-center justify-center py-4 text-slate-600 space-y-2">
-                    <Loader2 size={20} className="animate-spin text-teal-600" />
-                    <p>Fetching live UPI QR details for your active order...</p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={busyAction !== null}
-                      onClick={() =>
-                        syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
-                      }
-                    >
-                      <RefreshCw size={12} className="mr-1.5" /> Load Active QR
-                    </Button>
+                    </div>
                   </div>
-                )}
-
-                <div className="w-full text-[10px] font-mono text-slate-400 flex flex-wrap justify-between gap-2 pt-1 border-t border-slate-200 dark:border-white/10">
-                  <span>Ref: {order.merchantOrderId}</span>
-                  {order.upiTrRef && <span>TR: {order.upiTrRef}</span>}
+                )
+              ) : (
+                <div className="min-h-[220px] flex flex-col items-center justify-center py-4 text-slate-600 space-y-2 rounded-xl border border-slate-200 bg-slate-50/70">
+                  <Loader2 size={20} className="animate-spin text-teal-600" />
+                  <p>Loading live payment details for your active order...</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      syncOrderStatus(order.paymentOrderId || order.merchantOrderId || order.paymentId)
+                    }
+                  >
+                    <RefreshCw size={12} className="mr-1.5" /> Refresh Status
+                  </Button>
                 </div>
-              </div>
+              )}
 
-              {/* Have you completed the payment? -> Student UTR entry */}
+              {/* Have you completed the payment? -> Single UTR/RRN field */}
               <div
                 data-testid="youpi-utr-entry-card"
                 className="p-3.5 rounded-xl border border-slate-200 dark:border-[#1a3d52] bg-white dark:bg-[#0e222e] space-y-2.5"
               >
-                <div className="space-y-0.5">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">
-                    Have you completed the payment?
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    After scanning and paying via UPI, enter the UTR / bank transaction reference shown in your UPI app below, then confirm. Entering a UTR does not settle rent by itself.
-                  </p>
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  Have you completed the payment?
                 </div>
                 <div className="space-y-1">
                   <label
                     htmlFor="youpi-open-utr-input"
                     className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
                   >
-                    UTR / Bank Transaction Reference
+                    {UTR_FIELD_LABEL}
                   </label>
                   <input
                     id="youpi-open-utr-input"
@@ -1787,8 +1964,8 @@ export function StudentYoupiCheckoutDialog({
                       if (utrValidationError) setUtrValidationError(null);
                     }}
                     disabled={busyAction !== null}
-                    placeholder="Enter 12-digit UPI UTR / Bank Ref No. (e.g. 612345678901)"
-                    maxLength={40}
+                    placeholder="Enter 12-digit UPI reference (e.g. 612345678901)"
+                    maxLength={35}
                     className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-[#1a3d52] bg-white dark:bg-[#122b3b] font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
                   {utrValidationError && (
@@ -1805,12 +1982,10 @@ export function StudentYoupiCheckoutDialog({
                   >
                     {busyAction === 'submitted' ? (
                       <>
-                        <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting Verification...
+                        <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting Reference...
                       </>
-                    ) : utrInput.trim() ? (
-                      'I Have Completed Payment (Submit UTR)'
                     ) : (
-                      'I Have Completed Payment'
+                      'Submit Reference for Verification'
                     )}
                   </Button>
                   <Button
@@ -1822,9 +1997,12 @@ export function StudentYoupiCheckoutDialog({
                     }
                   >
                     <RefreshCw size={12} className={`mr-1 ${busyAction === 'sync' ? 'animate-spin' : ''}`} />
-                    {busyAction === 'sync' ? 'Checking...' : 'Refresh'}
+                    {busyAction === 'sync' ? 'Checking...' : 'Refresh Status'}
                   </Button>
                 </div>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                  Submitting a reference starts verification and does not mark rent paid by itself.
+                </p>
               </div>
 
               {order.canCancel && (
@@ -1968,7 +2146,7 @@ export function StudentYoupiCheckoutDialog({
                         htmlFor="youpi-expired-utr-input"
                         className="block text-[11px] font-semibold text-slate-700"
                       >
-                        UTR / Bank Transaction Reference
+                        {UTR_FIELD_LABEL}
                       </label>
                       <input
                         id="youpi-expired-utr-input"
@@ -1980,8 +2158,8 @@ export function StudentYoupiCheckoutDialog({
                           if (utrValidationError) setUtrValidationError(null);
                         }}
                         disabled={busyAction !== null}
-                        placeholder="Enter 12-digit UPI UTR / Bank Ref No. (e.g. 612345678901)"
-                        maxLength={40}
+                        placeholder="Enter 12-digit UPI reference (e.g. 612345678901)"
+                        maxLength={35}
                         className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
                       />
                       {utrValidationError && (
@@ -1990,15 +2168,15 @@ export function StudentYoupiCheckoutDialog({
                       <Button
                         type="button"
                         disabled={busyAction !== null}
-                        onClick={() => void handleCustomerSubmitted({ requireUtr: true })}
+                        onClick={() => void handleCustomerSubmitted()}
                         className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold h-9 text-xs"
                       >
                         {busyAction === 'submitted' ? (
                           <>
-                            <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting UTR...
+                            <Loader2 size={13} className="mr-1.5 animate-spin" /> Submitting Reference...
                           </>
                         ) : (
-                          'Submit UTR for Verification'
+                          'Submit Reference for Verification'
                         )}
                       </Button>
                     </div>
@@ -2016,7 +2194,41 @@ export function StudentYoupiCheckoutDialog({
                         {busyAction === 'retry' ? 'Starting Retry...' : 'Retry Same Order (New Attempt)'}
                       </Button>
                     )}
-                    {canStartFresh && (
+                    {canStartFresh && preflightState !== 'ready' && (
+                      <div
+                        data-testid={
+                          preflightState === 'unavailable'
+                            ? 'youpi-preflight-unavailable'
+                            : 'youpi-preflight-connecting'
+                        }
+                        className="flex-1 flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900"
+                      >
+                        <span className="flex items-center gap-1.5 text-[11px] font-medium">
+                          {preflightState === 'unavailable' ? (
+                            <AlertCircle size={13} className="shrink-0 text-amber-600" />
+                          ) : (
+                            <Loader2 size={13} className="shrink-0 animate-spin text-teal-600" />
+                          )}
+                          {preflightMessage ||
+                            (preflightState === 'unavailable'
+                              ? PREFLIGHT_UNAVAILABLE_MESSAGE
+                              : PREFLIGHT_CONNECTING_MESSAGE)}
+                        </span>
+                        {preflightState === 'unavailable' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void runCheckoutPreflight()}
+                            data-testid="youpi-preflight-retry-btn"
+                            className="shrink-0 bg-white border-amber-300 text-amber-900 hover:bg-amber-100 text-[11px] h-7"
+                          >
+                            Retry Connection
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {canStartFresh && preflightState === 'ready' && (
                       <Button
                         type="button"
                         variant={
@@ -2051,7 +2263,7 @@ export function StudentYoupiCheckoutDialog({
           >
             <div className="font-bold text-slate-800 dark:text-slate-100">What happens after you pay</div>
             <p>
-              1. Complete the transfer in your UPI app or by scanning the QR. 2. Return here to enter your UTR / bank reference for provisional SMS check. 3. Your rent ledger marks <strong>Paid</strong> only after authoritative bank statement verification.
+              Closing this screen or cancelling a UPI app leaves your rent due. Submitting your reference starts verification, and your rent updates to <strong>Paid</strong> only after bank credit confirmation.
             </p>
           </div>
         </div>

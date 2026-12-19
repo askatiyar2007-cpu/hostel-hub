@@ -16,6 +16,7 @@ import {
   mapObservationRow,
   recordObserverConsentAudit,
   revokeObserverConsentAndPurge,
+  validateExternalEventId,
   type ObserverType,
   type StoredObservationSummary,
 } from './observer-matching';
@@ -826,10 +827,25 @@ export async function handleStaykoshLocalObserverAction(
       };
     }
 
-    const extId =
-      typeof body.externalEventId === 'string' && body.externalEventId.trim()
-        ? body.externalEventId.trim().slice(0, 128)
-        : `mob_${parsedOutcome.parsed.fingerprint.slice(0, 32)}`;
+    let extId: string;
+    const rawExtId = body.externalEventId;
+    if (rawExtId === undefined || rawExtId === null || rawExtId === '') {
+      extId = `mob_${parsedOutcome.parsed.fingerprint.slice(0, 32)}`;
+    } else {
+      const extIdCheck = validateExternalEventId(rawExtId);
+      if (!extIdCheck.valid) {
+        return {
+          handled: true,
+          status: 400,
+          payload: {
+            ok: false,
+            error: 'Invalid externalEventId format. Only 1–128 characters from [a-zA-Z0-9._:-] are permitted.',
+            code: 'INVALID_EXTERNAL_EVENT_ID',
+          },
+        };
+      }
+      extId = extIdCheck.value;
+    }
 
     const ingested = await ingestAndMatchTransactionObservation(serviceClient, {
       hostelId,

@@ -1327,4 +1327,537 @@ describe('Real Gmail + Android SMS Payment Observers & Verification Security', (
       expect(ambRes.matchedOrder).toBeNull();
     }
   });
+
+  it('21. Validates externalEventId strictly, eliminates .or() interpolation, and accepts legitimate event IDs', async () => {
+    const { validateExternalEventId } = await import('@/lib/payments/observer-matching');
+    const baseSms = 'Rs. 1.00 credited to a/c **1234 via UPI Ref no 434890123999';
+    const parsed = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'HDFCBK',
+      text: baseSms,
+      receivedAt: '2026-12-18T10:00:00Z',
+    });
+    expect(parsed.accepted).toBe(true);
+    if (!parsed.accepted) return;
+
+    const badIds = [
+      'evt,fingerprint.eq.injected',
+      'evt)and(hostel_id.eq.other',
+      "evt'quote",
+      'evt"double',
+      'evt with space',
+      ' evt_leading',
+      'evt_trailing ',
+      'evt\nnewline',
+      'a'.repeat(129),
+    ];
+    for (const bad of badIds) {
+      expect(validateExternalEventId(bad).valid).toBe(false);
+    }
+    expect(validateExternalEventId('').valid).toBe(false);
+    expect(validateExternalEventId(12345 as unknown as string).valid).toBe(false);
+
+    const goodIds = [
+      'and_0123456789abcdef0123456789abcdef',
+      'gmail:193a8f7b0c123456',
+      'mob_deadbeef12345678',
+      'stmt-2026.12_01:row2',
+    ];
+    for (const good of goodIds) {
+      expect(validateExternalEventId(good)).toEqual({ valid: true, value: good });
+    }
+
+    const db = buildInMemoryObserverDb({
+      initialConnections: [
+        {
+          hostel_id: HOSTEL_A,
+          owner_id: OWNER_A,
+          observer_type: 'ANDROID_SMS',
+          consent_granted: true,
+          status: 'CONNECTED',
+        },
+      ],
+    });
+    const orCalls: string[] = [];
+    const spyingClient = {
+      from: (tableName: string) => {
+        const inner = (db.client as unknown as { from: (t: string) => Record<string, unknown> }).from(tableName);
+        const origOr = inner.or as (expr: string) => unknown;
+        inner.or = (expr: string) => {
+          orCalls.push(`${tableName}:${expr}`);
+          return origOr(expr);
+        };
+        return inner;
+      },
+    } as unknown as SupabaseClient;
+
+    // API rejects malformed externalEventId with 400 before DB insert
+    for (const bad of badIds) {
+      const res = await handleOwnerYoupiObserversPost(
+        new NextRequest('http://localhost:3000/api/owner/payments/youpi-observers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hostelId: HOSTEL_A,
+            action: 'android_ingest_event',
+            signalKind: 'SMS',
+            externalEventId: bad,
+            sender: 'HDFCBK',
+            text: baseSms,
+            observedAt: '2026-12-18T10:00:00Z',
+          }),
+        }),
+        { getAuthUser: async () => ({ id: OWNER_A }), getServiceClient: () => spyingClient }
+      );
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.code).toBe('INVALID_EXTERNAL_EVENT_ID');
+    }
+
+    // Direct call to ingestAndMatchTransactionObservation fails closed with zero DB writes and zero .or() calls
+    const directBad = await ingestAndMatchTransactionObservation(spyingClient, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'bad,id)inject',
+      parsed: parsed.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(directBad.observation).toBeNull();
+    expect(directBad.match.matchReason).toBe('INVALID_EXTERNAL_EVENT_ID');
+    expect(db.observations.length).toBe(0);
+
+    // Legitimate IDs ingest and deduplicate cleanly using parameterized .eq() queries only
+    const first = await ingestAndMatchTransactionObservation(spyingClient, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'and_0123456789abcdef0123456789abcdef',
+      parsed: parsed.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(first.duplicate).toBe(false);
+    expect(first.observation?.externalEventId).toBe('and_0123456789abcdef0123456789abcdef');
+    expect(orCalls.length).toBe(0);
+
+    const replay = await ingestAndMatchTransactionObservation(spyingClient, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'and_0123456789abcdef0123456789abcdef',
+      parsed: parsed.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(replay.duplicate).toBe(true);
+    expect(db.studentFeesTouched.length).toBe(0);
+    expect(db.electricityTouched.length).toBe(0);
+  });
+
+  it('22. Protects UTR replay beyond latest-50 observations/orders, handles 23505 races, enforces cross-hostel isolation, and checks proposed unique index SQL', async () => {
+    const oldObsTime = '2026-12-01T10:00:00.000Z';
+    const initialOrders: Array<Record<string, unknown>> = [
+      {
+        id: 'pay_old_hostel_a',
+        student_fees_id: 'fee_old_a',
+        fee_id: 'fee_old_a',
+        hostel_id: HOSTEL_A,
+        payment_mode: 'gateway',
+        gateway_provider: 'youpi',
+        reference_number: 'SK_OLD_A',
+        gateway_order_id: 'ord_old_a',
+        gateway_status: 'RECONCILED',
+        gateway_settlement_state: 'RECONCILED',
+        status: 'completed',
+        amount: 100,
+        amount_paid: 100,
+        amount_paise: 10000,
+        gateway_utr: '434800000001',
+        created_at: oldObsTime,
+      },
+      {
+        id: 'pay_hostel_b',
+        student_fees_id: 'fee_b',
+        fee_id: 'fee_b',
+        hostel_id: HOSTEL_B,
+        payment_mode: 'gateway',
+        gateway_provider: 'youpi',
+        reference_number: 'SK_B',
+        gateway_order_id: 'ord_b',
+        gateway_status: 'PENDING_VERIFICATION',
+        gateway_settlement_state: 'NOT_RECONCILED',
+        status: 'pending_verification',
+        amount: 100,
+        amount_paid: 0,
+        amount_paise: 10000,
+        gateway_utr: '434800000099',
+        created_at: '2026-12-18T09:00:00.000Z',
+      },
+      {
+        id: 'pay_new_a_1',
+        student_fees_id: 'fee_new_a_1',
+        fee_id: 'fee_new_a_1',
+        hostel_id: HOSTEL_A,
+        payment_mode: 'gateway',
+        gateway_provider: 'youpi',
+        reference_number: 'SK_NEW_A_1',
+        gateway_order_id: 'ord_new_a_1',
+        gateway_status: 'PENDING',
+        gateway_settlement_state: 'NOT_RECONCILED',
+        status: 'pending',
+        amount: 100,
+        amount_paid: 0,
+        amount_paise: 10000,
+        gateway_utr: null,
+        created_at: '2026-12-18T10:00:00.000Z',
+      },
+      {
+        id: 'pay_new_a_2',
+        student_fees_id: 'fee_new_a_2',
+        fee_id: 'fee_new_a_2',
+        hostel_id: HOSTEL_A,
+        payment_mode: 'gateway',
+        gateway_provider: 'youpi',
+        reference_number: 'SK_NEW_A_2',
+        gateway_order_id: 'ord_new_a_2',
+        gateway_status: 'PENDING',
+        gateway_settlement_state: 'NOT_RECONCILED',
+        status: 'pending',
+        amount: 200,
+        amount_paid: 0,
+        amount_paise: 20000,
+        gateway_utr: null,
+        created_at: '2026-12-18T10:05:00.000Z',
+      },
+    ];
+    // Push 60 newer unrelated orders so pay_old_hostel_a falls outside latest-50!
+    for (let i = 0; i < 60; i++) {
+      initialOrders.push({
+        id: `pay_filler_${i}`,
+        student_fees_id: `fee_filler_${i}`,
+        fee_id: `fee_filler_${i}`,
+        hostel_id: HOSTEL_A,
+        payment_mode: 'gateway',
+        gateway_provider: 'youpi',
+        reference_number: `SK_FILL_${i}`,
+        gateway_order_id: `ord_fill_${i}`,
+        gateway_status: 'PENDING',
+        gateway_settlement_state: 'NOT_RECONCILED',
+        status: 'pending',
+        amount: 900 + i,
+        amount_paid: 0,
+        amount_paise: (900 + i) * 100,
+        gateway_utr: null,
+        created_at: `2026-12-18T11:${String(i % 60).padStart(2, '0')}:00.000Z`,
+      });
+    }
+
+    const initialObservations: Array<Record<string, unknown>> = [
+      {
+        id: 'obs_old_bound_a',
+        hostel_id: HOSTEL_A,
+        owner_id: OWNER_A,
+        source: 'ANDROID_SMS',
+        external_event_id: 'and_old_bound_a',
+        fingerprint: 'fp_old_bound_a',
+        amount_paise: '10000',
+        direction: 'CREDIT',
+        utr_normalized: '434800000001',
+        observed_at: oldObsTime,
+        matched_payment_id: 'pay_old_hostel_a',
+        verification_status: 'PAYMENT_RECONCILED',
+        is_duplicate: false,
+        provisional_only: false,
+      },
+      {
+        id: 'obs_bound_hostel_b',
+        hostel_id: HOSTEL_B,
+        owner_id: OWNER_B,
+        source: 'ANDROID_SMS',
+        external_event_id: 'and_bound_b',
+        fingerprint: 'fp_bound_b',
+        amount_paise: '10000',
+        direction: 'CREDIT',
+        utr_normalized: '434800000099',
+        observed_at: '2026-12-18T09:01:00.000Z',
+        matched_payment_id: 'pay_hostel_b',
+        verification_status: 'AWAITING_AUTHORITATIVE_VERIFICATION',
+        is_duplicate: false,
+        provisional_only: true,
+      },
+    ];
+    for (let i = 0; i < 60; i++) {
+      initialObservations.push({
+        id: `obs_filler_${i}`,
+        hostel_id: HOSTEL_A,
+        owner_id: OWNER_A,
+        source: 'ANDROID_SMS',
+        external_event_id: `and_filler_${i}`,
+        fingerprint: `fp_filler_${i}`,
+        amount_paise: String((900 + i) * 100),
+        direction: 'CREDIT',
+        utr_normalized: `43490000${String(i).padStart(4, '0')}`,
+        observed_at: `2026-12-18T12:${String(i % 60).padStart(2, '0')}:00.000Z`,
+        matched_payment_id: null,
+        verification_status: 'NOTIFICATION_DETECTED',
+        is_duplicate: false,
+        provisional_only: true,
+      });
+    }
+
+    const db = buildInMemoryObserverDb({ initialOrders, initialObservations });
+
+    // A) Old duplicate UTR (>50 rows behind) caught by reconcileStudentUtrWithHostelObservations
+    const oldReplayCheck = await reconcileStudentUtrWithHostelObservations(db.client, {
+      payment: {
+        id: 'pay_new_a_1',
+        feeId: 'fee_new_a_1',
+        hostelId: HOSTEL_A,
+        studentId: 'stu_a',
+        paymentReference: 'SK_NEW_A_1',
+        gatewayOrderId: 'ord_new_a_1',
+        amountPaise: 10000n,
+        gatewayStatus: 'PENDING',
+        gatewaySettlementState: 'NOT_RECONCILED',
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+      studentSubmittedUtr: '434800000001',
+      submittedAt: '2026-12-18T13:00:00.000Z',
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(oldReplayCheck.status).toBe('UTR_MISMATCH');
+    expect(oldReplayCheck.message).toContain('already linked to another payment order');
+
+    // B) Cross-hostel replay from HOSTEL_B rejected in HOSTEL_A without leaking HOSTEL_B data
+    const crossHostelSms = parseTransactionNotification({
+      source: 'GMAIL',
+      sender: 'alerts@hdfcbank.net',
+      text: 'Rs 100.00 credited via UPI Ref 434800000099',
+      receivedAt: '2026-12-18T13:05:00.000Z',
+    });
+    expect(crossHostelSms.accepted).toBe(true);
+    if (!crossHostelSms.accepted) return;
+    const crossIngest = await ingestAndMatchTransactionObservation(db.client, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'GMAIL',
+      externalEventId: 'gmail:cross_hostel_99',
+      parsed: crossHostelSms.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(crossIngest.match.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+    expect(crossIngest.match.matchReason).toBe('REPLAY_UTR_ALREADY_USED');
+    expect(crossIngest.match.matchedOrder).toBeNull();
+    expect(JSON.stringify(crossIngest)).not.toContain('pay_hostel_b');
+
+    // C) Old UTR (>50 rows behind) arriving via a DIFFERENT channel (GMAIL) flags replay against old order
+    const oldSmsViaGmail = parseTransactionNotification({
+      source: 'GMAIL',
+      sender: 'alerts@hdfcbank.net',
+      text: 'Rs 100.00 credited via UPI Ref 434800000001',
+      receivedAt: '2026-12-18T13:06:00.000Z',
+    });
+    expect(oldSmsViaGmail.accepted).toBe(true);
+    if (oldSmsViaGmail.accepted) {
+      const oldReplayIngest = await ingestAndMatchTransactionObservation(db.client, {
+        hostelId: HOSTEL_A,
+        ownerId: OWNER_A,
+        source: 'GMAIL',
+        externalEventId: 'gmail:old_replay_1',
+        parsed: oldSmsViaGmail.parsed,
+        expectedReceivingVpa: '9257266461@ybl',
+      });
+      expect(oldReplayIngest.match.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+    }
+
+    // D) Legitimate distinct UTRs ingest cleanly without settling rent
+    const distinctSms = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'HDFCBK',
+      text: 'Rs 200.00 credited to a/c **1234 via UPI Ref 434877776666',
+      receivedAt: '2026-12-18T10:06:00.000Z',
+    });
+    expect(distinctSms.accepted).toBe(true);
+    if (!distinctSms.accepted) return;
+    const distinctRes = await ingestAndMatchTransactionObservation(db.client, {
+      hostelId: HOSTEL_A,
+      ownerId: OWNER_A,
+      source: 'ANDROID_SMS',
+      externalEventId: 'and_distinct_200',
+      parsed: distinctSms.parsed,
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(distinctRes.duplicate).toBe(false);
+    expect(distinctRes.match.verificationStatus).toBe('POSSIBLE_PAYMENT_MATCH');
+    expect(distinctRes.match.provisionalOnly).toBe(true);
+
+    // E) Conflicting UTR for same candidate order rejected cleanly
+    const conflictSms = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'HDFCBK',
+      text: 'Rs 200.00 credited to a/c **1234 via UPI Ref 434899998888',
+      receivedAt: '2026-12-18T10:07:00.000Z',
+    });
+    expect(conflictSms.accepted).toBe(true);
+    if (conflictSms.accepted) {
+      const conflictRes = await ingestAndMatchTransactionObservation(db.client, {
+        hostelId: HOSTEL_A,
+        ownerId: OWNER_A,
+        source: 'ANDROID_SMS',
+        externalEventId: 'and_conflict_200',
+        parsed: conflictSms.parsed,
+        expectedReceivingVpa: '9257266461@ybl',
+      });
+      expect(conflictRes.match.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+      expect(conflictRes.match.matchReason).toBe('CONFLICTING_UTR_OBSERVATIONS_DETECTED');
+    }
+
+    // F) Concurrent duplicate insert race (Postgres 23505) ONLY swallows expected constraints!
+    const {
+      classifyObservationDuplicateError,
+      isPaymentTerminalForUtrReuse,
+      isPaymentTerminalForSubmittedUtrClaim,
+    } = await import('@/lib/payments/observer-matching');
+    expect(
+      classifyObservationDuplicateError({ code: '23505', constraint: 'uq_payment_obs_hostel_fingerprint' })
+    ).toBe('ext_or_fp');
+    expect(
+      classifyObservationDuplicateError({
+        code: '23505',
+        message: 'duplicate key violates unique constraint "uq_payment_obs_active_hostel_source_utr"',
+      })
+    ).toBe('active_utr');
+    expect(
+      classifyObservationDuplicateError({ code: '23505', constraint: 'uq_unrelated_other_constraint' })
+    ).toBeNull();
+
+    // Terminal status check inspects status, payment_status, AND gateway_status (never short-circuits!)
+    expect(isPaymentTerminalForUtrReuse({ status: 'completed', gateway_status: 'REFUNDED' })).toBe(true);
+    expect(isPaymentTerminalForUtrReuse({ status: 'pending', payment_status: 'cancelled' })).toBe(true);
+    expect(isPaymentTerminalForUtrReuse({ status: 'completed', gateway_status: 'EXPIRED' })).toBe(true);
+    expect(isPaymentTerminalForSubmittedUtrClaim({ status: 'expired', gateway_status: 'EXPIRED' })).toBe(false);
+    expect(isPaymentTerminalForSubmittedUtrClaim({ status: 'completed', gateway_status: 'REFUNDED' })).toBe(true);
+
+    // Casing & whitespace/hyphen normalization catches ' 4348 0000-0001 ' against '434800000001'
+    const spacedReplay = await reconcileStudentUtrWithHostelObservations(db.client, {
+      payment: {
+        id: 'pay_new_a_1',
+        feeId: 'fee_new_a_1',
+        hostelId: HOSTEL_A,
+        studentId: 'stu_a',
+        paymentReference: 'SK_NEW_A_1',
+        gatewayOrderId: 'ord_new_a_1',
+        amountPaise: 10000n,
+        gatewayStatus: 'PENDING',
+        gatewaySettlementState: 'NOT_RECONCILED',
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+      studentSubmittedUtr: ' 4348 0000-0001 ',
+      submittedAt: '2026-12-18T13:02:00.000Z',
+      expectedReceivingVpa: '9257266461@ybl',
+    });
+    expect(spacedReplay.status).toBe('UTR_MISMATCH');
+
+    const raceSms = parseTransactionNotification({
+      source: 'ANDROID_SMS',
+      sender: 'HDFCBK',
+      text: 'Rs 350.00 credited to a/c **1234 via UPI Ref 434812345678',
+      receivedAt: '2026-12-18T13:10:00.000Z',
+    });
+    expect(raceSms.accepted).toBe(true);
+    if (raceSms.accepted) {
+      const makeRaceClient = (errObj: Record<string, unknown>) =>
+        ({
+          from: (tableName: string) => {
+            const inner = (db.client as unknown as { from: (t: string) => Record<string, unknown> }).from(tableName);
+            if (tableName === 'payment_transaction_observations') {
+              inner.insert = () => ({
+                select: () => ({
+                  single: async () => ({ data: null, error: errObj }),
+                }),
+              });
+            }
+            return inner;
+          },
+        }) as unknown as SupabaseClient;
+
+      // F1: Expected fingerprint constraint -> duplicate
+      const raceRes = await ingestAndMatchTransactionObservation(
+        makeRaceClient({
+          code: '23505',
+          constraint: 'uq_payment_obs_hostel_fingerprint',
+          message: 'duplicate key value violates unique constraint "uq_payment_obs_hostel_fingerprint"',
+        }),
+        {
+          hostelId: HOSTEL_A,
+          ownerId: OWNER_A,
+          source: 'ANDROID_SMS',
+          externalEventId: 'and_race_23505',
+          parsed: raceSms.parsed,
+          expectedReceivingVpa: '9257266461@ybl',
+        }
+      );
+      expect(raceRes.duplicate).toBe(true);
+      expect(raceRes.observation).toBeNull();
+      expect(raceRes.match.matchReason).toBe('DUPLICATE_CONCURRENT_OBSERVATION');
+
+      // F2: Active UTR constraint with missing/conflicting amount -> fail-closed conflict (never false duplicate!)
+      const raceConflict = await ingestAndMatchTransactionObservation(
+        makeRaceClient({
+          code: '23505',
+          constraint: 'uq_payment_obs_active_hostel_source_utr',
+          message: 'duplicate key value violates unique constraint "uq_payment_obs_active_hostel_source_utr"',
+        }),
+        {
+          hostelId: HOSTEL_A,
+          ownerId: OWNER_A,
+          source: 'ANDROID_SMS',
+          externalEventId: 'and_race_utr_conflict',
+          parsed: raceSms.parsed,
+          expectedReceivingVpa: '9257266461@ybl',
+        }
+      );
+      expect(raceConflict.duplicate).toBe(false);
+      expect(raceConflict.match.verificationStatus).toBe('REJECTED_DUPLICATE_MISMATCH');
+      expect(raceConflict.match.matchReason).toBe('CONCURRENT_CONFLICTING_AMOUNT_FOR_UTR');
+
+      // F3: Unrelated 23505 constraint MUST throw (never swallowed!)
+      await expect(
+        ingestAndMatchTransactionObservation(
+          makeRaceClient({
+            code: '23505',
+            constraint: 'uq_unrelated_other_constraint',
+            message: 'duplicate key value violates unique constraint "uq_unrelated_other_constraint"',
+          }),
+          {
+            hostelId: HOSTEL_A,
+            ownerId: OWNER_A,
+            source: 'ANDROID_SMS',
+            externalEventId: 'and_race_unrelated',
+            parsed: raceSms.parsed,
+            expectedReceivingVpa: '9257266461@ybl',
+          }
+        )
+      ).rejects.toThrow('uq_unrelated_other_constraint');
+    }
+
+    // G) Proposed unapplied SQL artifact exists with hardened partial unique indexes & exact audit predicates
+    const sqlPath = path.join(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '20261220000000_utr_replay_partial_unique_indexes.sql'
+    );
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    expect(sql).toContain('UNAPPLIED LOCAL MIGRATION ARTIFACT');
+    expect(sql).toContain('uq_payments_active_gateway_utr');
+    expect(sql).toContain('uq_payment_obs_active_hostel_source_utr');
+    expect(sql).not.toContain('uq_payment_obs_active_hostel_source_utr_amount');
+    expect(sql).toContain("COALESCE(payment_status, '') NOT IN ('failed', 'expired', 'cancelled', 'rejected', 'refunded')");
+    expect(sql).toContain("AND direction = 'CREDIT'");
+    expect(sql).toContain("regexp_replace(utr_normalized, '[[:space:]-]+', '', 'g')");
+    expect(sql).toContain("verification_status <> 'REJECTED_DUPLICATE_MISMATCH'");
+    expect(sql).toContain('CONCURRENTLY');
+    expect(db.studentFeesTouched.length).toBe(0);
+    expect(db.electricityTouched.length).toBe(0);
+  });
 });

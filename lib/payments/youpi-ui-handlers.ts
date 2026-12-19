@@ -9,6 +9,7 @@ import {
   resolveYoupiBaseUrl,
 } from './youpi-config';
 import {
+  isAuthoritativeYoupiSettlement,
   isHoldOrUncertainYoupiStatus,
   isYoupiRetryPermittedStatus,
   mapYoupiStatusToStaykoshState,
@@ -627,7 +628,7 @@ export async function handleYoupiStudentOrdersGet(
           ? row.gateway_is_uncertain
           : mapped.isUncertain;
       const isSettled =
-        gwStatus === 'RECONCILED' &&
+        isAuthoritativeYoupiSettlement(gwStatus, settlementState) &&
         (row.status === 'completed' || row.status === 'verified');
 
       const crossCheck = crossCheckMap.get(paymentId) ?? null;

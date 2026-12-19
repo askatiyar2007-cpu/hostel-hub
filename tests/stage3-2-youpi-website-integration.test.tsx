@@ -1221,6 +1221,18 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
           );
         }
 
+        if (url.includes('/api/payments/youpi/preflight')) {
+          return new Response(
+            JSON.stringify({
+              ready: true,
+              state: 'ready',
+              message: 'Payment service is ready.',
+              retryAfterMs: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+
         if (url.endsWith('/customer-submitted')) {
           return new Response(
             JSON.stringify({
@@ -1339,11 +1351,12 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       );
 
       // Start fresh payment -> sends ONLY fee_id & clientChannel (never amount)
-      fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+      fireEvent.click(await screen.findByRole('button', { name: /Continue to Payment/i }));
 
       await waitFor(() => {
-        expect(screen.getByText(/Open UPI App/i)).toBeTruthy();
+        expect(screen.getByTestId('youpi-qr-container')).toBeTruthy();
         expect(screen.getByText(/Hosted Checkout/i)).toBeTruthy();
+        expect(screen.getByLabelText('UPI Transaction Reference Number (UTR/RRN)')).toBeTruthy();
         expect(document.querySelector('[role="dialog"] svg')).toBeTruthy();
       });
 
@@ -1353,8 +1366,11 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       expect(createReq?.body?.fee_id).toBe(FEE_1);
       expect(createReq?.body?.purpose).toBe('hostel_fee');
 
-      // Click "I Have Completed Payment" -> transitions to calm PROCESSING hold, blocks Retry/Cancel
-      fireEvent.click(screen.getByRole('button', { name: /I Have Completed Payment/i }));
+      // Enter valid UTR/RRN and submit -> transitions to calm PROCESSING hold, blocks Retry/Cancel
+      fireEvent.change(screen.getByTestId('youpi-student-utr-input'), {
+        target: { value: '612345678901' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Submit Reference for Verification/i }));
       await waitFor(() => {
         expect(screen.getByText(/Payment Confirmation In Progress/i)).toBeTruthy();
         expect(screen.getByText(/Do NOT pay again or retry/i)).toBeTruthy();
@@ -1418,7 +1434,7 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
       fireEvent.click(screen.getByRole('button', { name: /Retry Same Order/i }));
       await waitFor(() => {
         expect(apiCalls.some((c) => c.url === '/api/payments/youpi/orders/ord_ui_fail/retry')).toBe(true);
-        expect(screen.getByText(/Attempt #2/i)).toBeTruthy();
+        expect(screen.getByTestId('youpi-checkout-status-badge')).toHaveTextContent(/Awaiting payment/i);
       });
 
       // Rerender with an EXPIRED order -> Retry MUST be absent; Start Fresh Payment Order is shown
@@ -1660,6 +1676,17 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
 
     it('StudentYoupiCheckoutDialog enters PENDING_VERIFICATION hold safely when create-order returns 504 recoverable=true', async () => {
       const fetchMock = vi.fn(async (url: string) => {
+        if (String(url).includes('/api/payments/youpi/preflight')) {
+          return new Response(
+            JSON.stringify({
+              ready: true,
+              state: 'ready',
+              message: 'Payment service is ready.',
+              retryAfterMs: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
         if (String(url).includes('/api/payments/youpi/create-order')) {
           return new Response(
             JSON.stringify({
@@ -1701,12 +1728,12 @@ describe('Stage 3.2 — Website Integration (Order State, API Handlers, Owner & 
         />
       );
 
-      fireEvent.click(screen.getByRole('button', { name: /Generate UPI QR & Pay Now/i }));
+      fireEvent.click(await screen.findByRole('button', { name: /Continue to Payment/i }));
 
       await waitFor(() => {
         expect(screen.getByText(/Do NOT pay again or retry/i)).toBeTruthy();
         expect(screen.getByText(/SK_RECOVER_TIMEOUT/)).toBeTruthy();
-        expect(screen.queryByRole('button', { name: /Generate UPI QR & Pay Now/i })).toBeNull();
+        expect(screen.queryByRole('button', { name: /Continue to Payment/i })).toBeNull();
       });
 
       vi.unstubAllGlobals();

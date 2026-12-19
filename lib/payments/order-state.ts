@@ -84,7 +84,14 @@ export function isTerminalPaymentRecord(
 }
 
 export function isCollectedPaymentRecord(
-  payment?: { status?: string | null; payment_status?: string | null } | null
+  payment?:
+    | (GatewayOrderLike & {
+        status?: string | null;
+        payment_status?: string | null;
+        gateway_status?: string | null;
+        gateway_settlement_state?: string | null;
+      })
+    | null
 ): boolean {
   if (!payment) return false;
   const status = String(payment.status || '').toLowerCase();
@@ -92,6 +99,13 @@ export function isCollectedPaymentRecord(
   if (status !== 'completed' && status !== 'verified') return false;
   if (payStatus && !['completed', 'verified', 'partial', 'overpaid'].includes(payStatus)) {
     return false;
+  }
+  if (hasActiveGatewayOrderReference(payment)) {
+    const gwStatus = String(payment.gateway_status || '').trim().toUpperCase();
+    const settlement = String(payment.gateway_settlement_state || '').trim().toUpperCase();
+    if (gwStatus !== 'RECONCILED' || settlement !== 'RECONCILED') {
+      return false;
+    }
   }
   return true;
 }

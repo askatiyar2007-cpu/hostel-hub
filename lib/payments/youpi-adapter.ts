@@ -38,6 +38,28 @@ export interface YoupiAdapterConfig {
   timeoutMs?: number;
   allowInsecureHttp?: boolean;
   fetchImpl?: typeof fetch;
+  onDiagnostic?: (event: YoupiUpstreamDiagnostics) => void;
+}
+
+export type YoupiUpstreamDiagnosticCategory =
+  | 'INVALID_JSON'
+  | 'INVALID_DTO'
+  | 'EMPTY_BODY'
+  | 'RESPONSE_TOO_LARGE'
+  | 'BODY_STREAM_FAILURE'
+  | 'UPSTREAM_TIMEOUT'
+  | 'UPSTREAM_HTTP_ERROR'
+  | 'UNKNOWN_RESPONSE_ERROR';
+
+export interface YoupiUpstreamDiagnostics {
+  operation: 'createOrderV2';
+  httpStatus: number | null;
+  contentType: string | null;
+  contentLengthHeader: number | null;
+  bytesRead: number;
+  elapsedMs: number;
+  errorCategory: YoupiUpstreamDiagnosticCategory;
+  sanitizedErrorName: string | null;
 }
 
 export interface YoupiCreateOrderV2Input {
@@ -111,6 +133,9 @@ export interface YoupiV2OperationResult {
   errorCode?: string;
   message?: string;
   order?: YoupiOrderViewDto;
+  diagnostics?: YoupiUpstreamDiagnostics;
+  /** Non-enumerable internal error reference (never serialized to HTTP responses or logs). */
+  readonly internalCause?: unknown;
 }
 
 export interface VerifiedYoupiWebhookEvent {
@@ -191,42 +216,216 @@ export function validateYoupiBaseUrl(
   return null;
 }
 
-async function readResponseJsonBounded(
+function sanitizeContentType(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const mime = trimmed.split(';')[0]?.trim().toLowerCase() || '';
+  if (!mime || mime.length > 80) return 'invalid';
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime) ? mime : 'invalid';
+}
+
+function parseContentLengthHeader(raw: string | null | undefined): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function sanitizeErrorName(err: unknown): string | null {
+  if (typeof err !== 'object' || err === null || !('name' in err)) return null;
+  const raw = (err as { name?: unknown }).name;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(trimmed) ? trimmed : null;
+}
+
+function isTimeoutAbortError(err: unknown): boolean {
+  const name = sanitizeErrorName(err);
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
+function isPlainJsonObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+class YoupiResponseReadError extends Error {
+  readonly category: Exclude<YoupiUpstreamDiagnosticCategory, 'UPSTREAM_HTTP_ERROR'>;
+  readonly bytesRead: number;
+  readonly contentType: string | null;
+  readonly contentLengthHeader: number | null;
+  readonly originalCause: unknown;
+
+  constructor(
+    category: Exclude<YoupiUpstreamDiagnosticCategory, 'UPSTREAM_HTTP_ERROR'>,
+    meta: {
+      bytesRead: number;
+      contentType: string | null;
+      contentLengthHeader: number | null;
+      cause: unknown;
+    }
+  ) {
+    super(`YouPI response read failed: ${category}`);
+    this.name = 'YoupiResponseReadError';
+    this.category = category;
+    this.bytesRead = meta.bytesRead;
+    this.contentType = meta.contentType;
+    this.contentLengthHeader = meta.contentLengthHeader;
+    this.originalCause = meta.cause;
+  }
+}
+
+interface BoundedJsonReadResult {
+  payload: Record<string, unknown>;
+  bytesRead: number;
+  contentType: string | null;
+  contentLengthHeader: number | null;
+}
+
+function attachInternalCause<T extends YoupiV2OperationResult>(result: T, cause: unknown): T {
+  if (cause !== undefined) {
+    Object.defineProperty(result, 'internalCause', {
+      value: cause,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  return result;
+}
+
+export function formatYoupiDiagnosticsSummary(d: YoupiUpstreamDiagnostics): string {
+  return [
+    `cat=${d.errorCategory}`,
+    `status=${d.httpStatus ?? 'none'}`,
+    `ct=${d.contentType ?? 'none'}`,
+    `cl=${d.contentLengthHeader ?? 'none'}`,
+    `bytes=${d.bytesRead}`,
+    `ms=${d.elapsedMs}`,
+  ].join(' ');
+}
+
+function parseBoundedJsonText(
+  text: string,
+  meta: { bytesRead: number; contentType: string | null; contentLengthHeader: number | null }
+): Record<string, unknown> {
+  if (!text.trim()) {
+    throw new YoupiResponseReadError('EMPTY_BODY', {
+      ...meta,
+      cause: new Error('Response body was empty'),
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err: unknown) {
+    throw new YoupiResponseReadError('INVALID_JSON', { ...meta, cause: err });
+  }
+  if (!isPlainJsonObject(parsed)) {
+    throw new YoupiResponseReadError('INVALID_JSON', {
+      ...meta,
+      cause: new TypeError('Response JSON root must be an object'),
+    });
+  }
+  return parsed;
+}
+
+async function readResponseJsonBoundedDetailed(
   response: Response,
   maxBytes = MAX_RESPONSE_BYTES
-): Promise<Record<string, unknown>> {
-  const lenHeader = response.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) {
-    throw new Error(`YouPI response exceeded max size limit (${maxBytes} bytes)`);
+): Promise<BoundedJsonReadResult> {
+  const contentType = sanitizeContentType(response.headers?.get?.('content-type'));
+  const contentLengthHeader = parseContentLengthHeader(response.headers?.get?.('content-length'));
+  if (contentLengthHeader !== null && contentLengthHeader > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new YoupiResponseReadError('RESPONSE_TOO_LARGE', {
+      bytesRead: 0,
+      contentType,
+      contentLengthHeader,
+      cause: new RangeError(`YouPI response exceeded max size limit (${maxBytes} bytes)`),
+    });
   }
 
   if (!response.body) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      throw new Error(`YouPI response exceeded max size limit (${maxBytes} bytes)`);
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err: unknown) {
+      throw new YoupiResponseReadError(
+        isTimeoutAbortError(err) ? 'UPSTREAM_TIMEOUT' : 'BODY_STREAM_FAILURE',
+        { bytesRead: 0, contentType, contentLengthHeader, cause: err }
+      );
     }
-    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    const byteLen = Buffer.byteLength(text, 'utf8');
+    if (byteLen > maxBytes) {
+      throw new YoupiResponseReadError('RESPONSE_TOO_LARGE', {
+        bytesRead: maxBytes,
+        contentType,
+        contentLengthHeader,
+        cause: new RangeError(`YouPI response exceeded max size limit (${maxBytes} bytes)`),
+      });
+    }
+    const payload = parseBoundedJsonText(text, {
+      bytesRead: byteLen,
+      contentType,
+      contentLengthHeader,
+    });
+    return { payload, bytesRead: byteLen, contentType, contentLengthHeader };
   }
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`YouPI response exceeded max size limit (${maxBytes} bytes)`);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        if (total + value.byteLength > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new YoupiResponseReadError('RESPONSE_TOO_LARGE', {
+            bytesRead: total,
+            contentType,
+            contentLengthHeader,
+            cause: new RangeError(`YouPI response exceeded max size limit (${maxBytes} bytes)`),
+          });
+        }
+        total += value.byteLength;
+        chunks.push(value);
       }
-      chunks.push(value);
+    }
+  } catch (err: unknown) {
+    if (err instanceof YoupiResponseReadError) {
+      throw err;
+    }
+    throw new YoupiResponseReadError(
+      isTimeoutAbortError(err) ? 'UPSTREAM_TIMEOUT' : 'BODY_STREAM_FAILURE',
+      { bytesRead: total, contentType, contentLengthHeader, cause: err }
+    );
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock may already be released after cancel/error.
     }
   }
 
   const text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
-  return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  const payload = parseBoundedJsonText(text, {
+    bytesRead: total,
+    contentType,
+    contentLengthHeader,
+  });
+  return { payload, bytesRead: total, contentType, contentLengthHeader };
+}
+
+async function readResponseJsonBounded(
+  response: Response,
+  maxBytes = MAX_RESPONSE_BYTES
+): Promise<Record<string, unknown>> {
+  const { payload } = await readResponseJsonBoundedDetailed(response, maxBytes);
+  return payload;
 }
 
 function parseAttemptDto(raw: unknown): YoupiAttemptDto | null {
@@ -620,6 +819,7 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
   private readonly previousWebhookSecrets: string[];
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly onDiagnostic?: (event: YoupiUpstreamDiagnostics) => void;
 
   constructor(config: YoupiAdapterConfig = {}) {
     this.mode =
@@ -641,6 +841,19 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
       .filter(Boolean);
     this.timeoutMs = Math.max(1000, config.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.onDiagnostic = config.onDiagnostic;
+  }
+
+  private emitDiagnostic(event: YoupiUpstreamDiagnostics): void {
+    try {
+      if (this.onDiagnostic) {
+        this.onDiagnostic(event);
+      } else {
+        console.warn('[YouPI:upstream-diagnostic]', JSON.stringify(event));
+      }
+    } catch {
+      // Telemetry failures must NEVER disrupt payment handling or reservation safety.
+    }
   }
 
   isEnabled(): boolean {
@@ -685,6 +898,7 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
       };
     }
 
+    const startedAtMs = Date.now();
     try {
       const response = await this.fetchImpl(`${this.baseUrl}/api/v2/payments/orders`, {
         method: 'POST',
@@ -708,20 +922,76 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
         }),
       });
 
+      const headerContentType = sanitizeContentType(response.headers?.get?.('content-type'));
+      const headerContentLength = parseContentLengthHeader(response.headers?.get?.('content-length'));
+
       let payload: Record<string, unknown> = {};
+      let bytesRead = 0;
+      let contentType = headerContentType;
+      let contentLengthHeader = headerContentLength;
       try {
-        payload = await readResponseJsonBounded(response);
-      } catch {
-        return {
-          accepted: false,
-          outcome: 'ambiguous',
-          httpStatus: response.ok ? 502 : response.status,
-          errorCode: 'MALFORMED_OR_OVERSIZED_RESPONSE',
-          message: 'Received invalid or oversized response from YouPI create-order; retaining reservation.',
+        const readResult = await readResponseJsonBoundedDetailed(response);
+        payload = readResult.payload;
+        bytesRead = readResult.bytesRead;
+        contentType = readResult.contentType;
+        contentLengthHeader = readResult.contentLengthHeader;
+      } catch (readErr: unknown) {
+        const isReadErr = readErr instanceof YoupiResponseReadError;
+        const category: YoupiUpstreamDiagnosticCategory = isReadErr
+          ? readErr.category
+          : isTimeoutAbortError(readErr)
+            ? 'UPSTREAM_TIMEOUT'
+            : 'UNKNOWN_RESPONSE_ERROR';
+        const originalCause = isReadErr ? readErr.originalCause : readErr;
+        const diagnostics: YoupiUpstreamDiagnostics = {
+          operation: 'createOrderV2',
+          httpStatus: response.status,
+          contentType: isReadErr ? readErr.contentType : headerContentType,
+          contentLengthHeader: isReadErr ? readErr.contentLengthHeader : headerContentLength,
+          bytesRead: isReadErr ? readErr.bytesRead : 0,
+          elapsedMs: Math.max(0, Date.now() - startedAtMs),
+          errorCategory: category,
+          sanitizedErrorName: sanitizeErrorName(originalCause),
         };
+        this.emitDiagnostic(diagnostics);
+        if (category === 'UPSTREAM_TIMEOUT') {
+          return attachInternalCause(
+            {
+              accepted: false,
+              outcome: 'ambiguous',
+              httpStatus: 408,
+              errorCode: 'UPSTREAM_TIMEOUT',
+              message: 'YouPI create-order request timed out; reservation retained for reconciliation.',
+              diagnostics,
+            },
+            originalCause
+          );
+        }
+        return attachInternalCause(
+          {
+            accepted: false,
+            outcome: 'ambiguous',
+            httpStatus: response.ok ? 502 : response.status,
+            errorCode: 'MALFORMED_OR_OVERSIZED_RESPONSE',
+            message: 'Received invalid or oversized response from YouPI create-order; retaining reservation.',
+            diagnostics,
+          },
+          originalCause
+        );
       }
 
       if (!response.ok) {
+        const diagnostics: YoupiUpstreamDiagnostics = {
+          operation: 'createOrderV2',
+          httpStatus: response.status,
+          contentType,
+          contentLengthHeader,
+          bytesRead,
+          elapsedMs: Math.max(0, Date.now() - startedAtMs),
+          errorCategory: 'UPSTREAM_HTTP_ERROR',
+          sanitizedErrorName: null,
+        };
+        this.emitDiagnostic(diagnostics);
         const isDefinitive = (YOUPI_DEFINITIVE_REJECTION_CODES as readonly number[]).includes(
           response.status
         );
@@ -734,10 +1004,37 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
             typeof payload.error === 'string'
               ? payload.error
               : `YouPI create-order returned HTTP ${response.status}`,
+          diagnostics,
         };
       }
 
-      const order = validateAndNormalizeYoupiOrderDto(payload, this.merchantId);
+      let order: YoupiOrderViewDto;
+      try {
+        order = validateAndNormalizeYoupiOrderDto(payload, this.merchantId);
+      } catch (dtoErr: unknown) {
+        const diagnostics: YoupiUpstreamDiagnostics = {
+          operation: 'createOrderV2',
+          httpStatus: response.status,
+          contentType,
+          contentLengthHeader,
+          bytesRead,
+          elapsedMs: Math.max(0, Date.now() - startedAtMs),
+          errorCategory: 'INVALID_DTO',
+          sanitizedErrorName: sanitizeErrorName(dtoErr),
+        };
+        this.emitDiagnostic(diagnostics);
+        return attachInternalCause(
+          {
+            accepted: false,
+            outcome: 'ambiguous',
+            httpStatus: 502,
+            errorCode: 'MALFORMED_OR_OVERSIZED_RESPONSE',
+            message: 'Received invalid order payload from YouPI create-order; retaining reservation.',
+            diagnostics,
+          },
+          dtoErr
+        );
+      }
       if (order.merchantOrderId !== input.merchantOrderId) {
         return {
           accepted: false,
@@ -764,17 +1061,35 @@ export class YoupiPaymentGatewayAdapter implements PaymentGatewayAdapter {
         order,
       };
     } catch (err: unknown) {
-      const isTimeout =
-        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      return {
-        accepted: false,
-        outcome: 'ambiguous',
-        httpStatus: isTimeout ? 408 : 504,
-        errorCode: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_NETWORK_ERROR',
-        message: isTimeout
-          ? 'YouPI create-order request timed out; reservation retained for reconciliation.'
-          : 'Network error reaching YouPI create-order; reservation retained for reconciliation.',
+      const isTimeout = isTimeoutAbortError(err);
+      const diagnostics: YoupiUpstreamDiagnostics = {
+        operation: 'createOrderV2',
+        httpStatus: null,
+        contentType: null,
+        contentLengthHeader: null,
+        bytesRead: 0,
+        elapsedMs: Math.max(0, Date.now() - startedAtMs),
+        errorCategory: isTimeout
+          ? 'UPSTREAM_TIMEOUT'
+          : err instanceof TypeError
+            ? 'BODY_STREAM_FAILURE'
+            : 'UNKNOWN_RESPONSE_ERROR',
+        sanitizedErrorName: sanitizeErrorName(err),
       };
+      this.emitDiagnostic(diagnostics);
+      return attachInternalCause(
+        {
+          accepted: false,
+          outcome: 'ambiguous',
+          httpStatus: isTimeout ? 408 : 504,
+          errorCode: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_NETWORK_ERROR',
+          message: isTimeout
+            ? 'YouPI create-order request timed out; reservation retained for reconciliation.'
+            : 'Network error reaching YouPI create-order; reservation retained for reconciliation.',
+          diagnostics,
+        },
+        err
+      );
     }
   }
 

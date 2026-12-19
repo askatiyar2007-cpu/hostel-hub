@@ -200,11 +200,42 @@ export default function StudentBillsPage() {
       }
 
       const mapByFee: Record<string, StudentYoupiOrderSummary> = {};
+      const listByFee: Record<string, StudentYoupiOrderSummary[]> = {};
+      const orderPriority = (ord: StudentYoupiOrderSummary): number => {
+        const gw = String(ord.gatewayStatus || '').toUpperCase();
+        const ss = String(ord.settlementState || '').toUpperCase();
+        if (ord.isSettled && gw === 'RECONCILED' && ss === 'RECONCILED') return 4;
+        if (
+          ord.reservationHeld ||
+          ord.isUncertain ||
+          ['PROCESSING', 'PENDING_VERIFICATION', 'OBSERVED_SUCCESS', 'MANUAL_REVIEW', 'REFUND_PENDING'].includes(gw)
+        ) {
+          return 3;
+        }
+        if (gw === 'INITIATED' || gw === 'PENDING') return 2;
+        return 1;
+      };
       for (const ord of youpiJson.orders || []) {
-        if (ord.feeId && !mapByFee[ord.feeId]) {
+        if (!ord.feeId) continue;
+        (listByFee[ord.feeId] = listByFee[ord.feeId] || []).push(ord);
+        const existing = mapByFee[ord.feeId];
+        if (!existing) {
           mapByFee[ord.feeId] = ord;
+          continue;
+        }
+        const prevPri = orderPriority(existing);
+        const nextPri = orderPriority(ord);
+        if (nextPri > prevPri) {
+          mapByFee[ord.feeId] = ord;
+        } else if (nextPri === prevPri) {
+          const prevTs = Date.parse(String(existing.createdAt || '')) || 0;
+          const nextTs = Date.parse(String(ord.createdAt || '')) || 0;
+          if (nextTs > prevTs) {
+            mapByFee[ord.feeId] = ord;
+          }
         }
       }
+      setYoupiAttemptsByFeeId(listByFee);
 
       setYoupiState({
         loading: false,
@@ -248,6 +279,9 @@ export default function StudentBillsPage() {
       }));
     }
   }, []);
+  const [youpiAttemptsByFeeId, setYoupiAttemptsByFeeId] = useState<
+    Record<string, StudentYoupiOrderSummary[]>
+  >({});
   const [selectedFeeForYoupi, setSelectedFeeForYoupi] = useState<StudentFeeRecord | null>(null);
   const [isYoupiDialogOpen, setIsYoupiDialogOpen] = useState(false);
   const handledYoupiReturnRef = useRef(false);
@@ -1310,6 +1344,9 @@ export default function StudentBillsPage() {
                                       {daysBadge.text}
                                       {feeGwStatus && ['FAILED', 'EXPIRED', 'CANCELLED'].includes(feeGwStatus)
                                         ? ` · Last UPI attempt: ${feeGwStatus}`
+                                        : ''}
+                                      {(youpiAttemptsByFeeId[fee.id]?.length || 0) > 1
+                                        ? ` (${youpiAttemptsByFeeId[fee.id].length} attempts)`
                                         : ''}
                                     </span>
                                   )}

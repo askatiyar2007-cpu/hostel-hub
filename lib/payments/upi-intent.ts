@@ -3,6 +3,20 @@ import type { StudentUtrCrossCheckSummary } from './observer-matching';
 
 const VALID_VPA_RE = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z0-9.\-_]{2,64}$/;
 
+export const NO_COMPATIBLE_UPI_APP_MESSAGE =
+  'No compatible UPI app is currently available. You can still pay by scanning the QR code using another phone.';
+
+export const UTR_FIELD_LABEL = 'UPI Transaction Reference Number (UTR/RRN)';
+
+// Bounded initial verification window (~14s total across 3 checks inside 10–15s requirement)
+export const INITIAL_UTR_VERIFICATION_DELAYS_MS: readonly number[] = [3000, 5000, 6000];
+
+export type CanonicalPaymentLifecycleState =
+  | 'DUE'
+  | 'AWAITING_PAYMENT'
+  | 'PENDING_VERIFICATION'
+  | 'PAID';
+
 export interface ValidatedUpiIntentDetails {
   valid: true;
   uri: string;
@@ -170,6 +184,7 @@ export function detectCheckoutClientPlatform(userAgentOverride?: string): Checko
 }
 
 export type CheckoutProgressStateCode =
+  | 'NOT_STARTED'
   | 'PAYMENT_INITIATED'
   | 'WAITING_FOR_CONFIRMATION'
   | 'PAYMENT_VERIFICATION_PENDING'
@@ -180,9 +195,32 @@ export type CheckoutProgressStateCode =
 
 export interface CheckoutProgressPresentation {
   code: CheckoutProgressStateCode;
+  lifecycleState: CanonicalPaymentLifecycleState;
   label: string;
   description: string;
   tone: 'pending' | 'verifying' | 'success' | 'danger' | 'neutral';
+}
+
+export function toFriendlyCheckoutError(
+  raw: string | null | undefined,
+  fallback = 'Something went wrong while communicating with the payment service. Please try again.'
+): string {
+  const text = String(raw || '').trim();
+  if (!text) return fallback;
+  if (
+    /NativeRequest|TypeError|SyntaxError|ReferenceError|RangeError|JSON Parse|fetch failed|NetworkError|AbortError|ECONN|socket hang up|HTTP\s*5\d\d|\b(ord|att|pay|merch|ra)_[a-zA-Z0-9]+/i.test(
+      text
+    )
+  ) {
+    if (/abort|timeout|timed out/i.test(text)) {
+      return 'The payment service took too long to respond. Please check your status in a moment before trying again.';
+    }
+    if (/fetch failed|network/i.test(text)) {
+      return 'Unable to reach StayKosh right now. Check your internet connection and try again.';
+    }
+    return fallback;
+  }
+  return text.length > 220 ? fallback : text;
 }
 
 /**
@@ -202,8 +240,9 @@ export function deriveCheckoutProgressPresentation(params: {
   if (params.isSettled && gw === 'RECONCILED' && ss === 'RECONCILED') {
     return {
       code: 'PAYMENT_SUCCESSFUL',
-      label: 'Payment successful',
-      description: 'Authoritative bank reconciliation completed and your rent ledger is updated.',
+      lifecycleState: 'PAID',
+      label: 'Paid',
+      description: 'Payment successful — bank reconciliation completed and your rent ledger is updated.',
       tone: 'success',
     };
   }
@@ -212,15 +251,17 @@ export function deriveCheckoutProgressPresentation(params: {
     if (cross.status === 'SMS_MATCHED') {
       return {
         code: 'PAYMENT_VERIFICATION_PENDING',
-        label: 'Payment verification pending',
+        lifecycleState: 'PENDING_VERIFICATION',
+        label: 'Pending verification',
         description:
-          'Bank SMS matched your submitted UTR provisionally. Rent remains pending until final bank statement confirmation.',
+          'A bank credit alert matched your reference provisionally. Rent remains pending until final bank confirmation.',
         tone: 'verifying',
       };
     }
     return {
       code: 'PAYMENT_VERIFICATION_PENDING',
-      label: 'Payment verification pending',
+      lifecycleState: 'PENDING_VERIFICATION',
+      label: 'Pending verification',
       description: cross.message,
       tone: 'verifying',
     };
@@ -230,16 +271,17 @@ export function deriveCheckoutProgressPresentation(params: {
     case 'INITIATED':
       return {
         code: 'PAYMENT_INITIATED',
-        label: 'Payment initiated',
-        description: 'Order created with verified hostel receiving UPI details.',
+        lifecycleState: 'AWAITING_PAYMENT',
+        label: 'Awaiting payment',
+        description: 'Choose any compatible UPI app or scan the QR code below using the same order.',
         tone: 'pending',
       };
     case 'PENDING':
       return {
         code: 'WAITING_FOR_CONFIRMATION',
-        label: 'Waiting for confirmation',
-        description:
-          'Complete the UPI payment in your preferred app or via QR, then return here to submit your UTR or refresh verification.',
+        lifecycleState: 'AWAITING_PAYMENT',
+        label: 'Awaiting payment',
+        description: 'Pay using any compatible UPI app or scan the QR code below to complete rent payment.',
         tone: 'pending',
       };
     case 'PROCESSING':
@@ -248,40 +290,45 @@ export function deriveCheckoutProgressPresentation(params: {
     case 'MANUAL_REVIEW':
       return {
         code: 'PAYMENT_VERIFICATION_PENDING',
-        label: 'Payment verification pending',
+        lifecycleState: 'PENDING_VERIFICATION',
+        label: 'Pending verification',
         description:
           cross?.status === 'SMS_MATCHED'
-            ? 'Bank SMS matched your UTR provisionally. Final bank statement reconciliation is still pending.'
-            : 'Do not pay again. StayKosh is awaiting authoritative bank statement verification.',
+            ? 'A bank credit alert matched your reference provisionally. Final bank confirmation is still pending.'
+            : 'Do not pay again. StayKosh is verifying your payment reference against bank credit records.',
         tone: 'verifying',
       };
     case 'FAILED':
       return {
         code: 'PAYMENT_FAILED',
-        label: 'Payment failed',
-        description: 'This payment attempt did not succeed. You can safely start a fresh attempt below.',
+        lifecycleState: 'DUE',
+        label: 'Due — attempt failed',
+        description: 'This attempt did not complete. Your rent remains due and you can start a fresh checkout safely.',
         tone: 'danger',
       };
     case 'EXPIRED':
       return {
         code: 'PAYMENT_EXPIRED',
-        label: 'Payment expired',
-        description: 'This UPI payment session timed out before completion and cannot be reused.',
+        lifecycleState: 'DUE',
+        label: 'Due — session expired',
+        description: 'This checkout session expired and cannot be reused. Start a new checkout to pay.',
         tone: 'danger',
       };
     case 'CANCELLED':
       return {
         code: 'PAYMENT_CANCELLED',
-        label: 'Payment cancelled',
-        description: 'This payment session was cancelled cleanly before completion.',
+        lifecycleState: 'DUE',
+        label: 'Due — cancelled',
+        description: 'This payment session was cancelled before completion. Your rent remains due.',
         tone: 'neutral',
       };
     default:
       return {
-        code: 'PAYMENT_INITIATED',
-        label: 'Payment initiated',
-        description: 'Ready to pay hostel rent securely.',
-        tone: 'pending',
+        code: 'NOT_STARTED',
+        lifecycleState: 'DUE',
+        label: 'Not started',
+        description: 'No active payment order has been created yet.',
+        tone: 'neutral',
       };
   }
 }
