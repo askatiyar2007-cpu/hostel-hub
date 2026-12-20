@@ -1912,10 +1912,30 @@ describe('Student UPI Intent Checkout — App Chooser, QR Switch, Integrity & Re
     expect(pendPres.lifecycleState).toBe('AWAITING_PAYMENT');
     expect(pendPres.label).toBe('Awaiting payment');
 
+    const noUtrHoldPres = deriveCheckoutProgressPresentation({
+      gatewayStatus: 'PENDING_VERIFICATION',
+      settlementState: 'NOT_RECONCILED',
+      isSettled: false,
+      utr: null,
+      smsCrossVerification: null,
+    });
+    expect(noUtrHoldPres.lifecycleState).toBe('DUE');
+    expect(noUtrHoldPres.label).toBe('Due — status check needed');
+
     const verifPres = deriveCheckoutProgressPresentation({
       gatewayStatus: 'PENDING_VERIFICATION',
       settlementState: 'NOT_RECONCILED',
       isSettled: false,
+      smsCrossVerification: {
+        status: 'WAITING_FOR_SMS',
+        studentSubmittedUtr: '635180018301',
+        submittedAt: '2026-12-20T00:00:00Z',
+        matchedSource: null,
+        maskedTransactionRef: null,
+        detectionTime: null,
+        provisionalOnly: true,
+        message: 'Waiting for bank SMS',
+      },
     });
     expect(verifPres.lifecycleState).toBe('PENDING_VERIFICATION');
     expect(verifPres.label).toBe('Pending verification');
@@ -2502,7 +2522,9 @@ describe('Student UPI Intent Checkout — App Chooser, QR Switch, Integrity & Re
         'Payment service is temporarily unavailable. Please try again shortly.'
       );
     });
-    expect(screen.queryByRole('button', { name: /Continue to Payment/i })).toBeNull();
+    // Dual payment method preview remains visible immediately even when service is unavailable
+    expect(screen.getByTestId('youpi-dual-payment-methods-preview')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Continue to Payment/i })).toBeDisabled();
     expect(createCalls).toBe(0);
     expect(onPaymentStateChanged).not.toHaveBeenCalled();
 
@@ -2514,13 +2536,14 @@ describe('Student UPI Intent Checkout — App Chooser, QR Switch, Integrity & Re
         'Connecting to payment service…'
       );
     });
-    expect(screen.queryByRole('button', { name: /Continue to Payment/i })).toBeNull();
+    expect(screen.getByTestId('youpi-dual-payment-methods-preview')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Checking payment service/i })).toBeDisabled();
     expect(createCalls).toBe(0);
 
-    // Flip to ready; next bounded poll reveals Continue to Payment WITHOUT auto-creating
+    // Flip to ready; next bounded poll enables Continue to Payment WITHOUT auto-creating
     preflightPhase = 'ready';
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Continue to Payment/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Continue to Payment$/i })).toBeEnabled();
     });
     expect(createCalls).toBe(0);
     expect(onPaymentStateChanged).not.toHaveBeenCalled();
@@ -2621,12 +2644,15 @@ describe('Student UPI Intent Checkout — App Chooser, QR Switch, Integrity & Re
         onPaymentStateChanged={onPaymentStateChanged}
       />
     );
-    const continueBtn = await screen.findByRole('button', { name: /Continue to Payment/i });
+    const continueBtn = await screen.findByRole('button', { name: /^Continue to Payment$/i });
+    expect(continueBtn).toBeEnabled();
     expect(createCalls).toBe(0);
     fireEvent.click(continueBtn);
 
     await waitFor(() => {
-      expect(screen.getByTestId('youpi-canonical-progress-label')).toHaveTextContent(/Pending verification/i);
+      expect(screen.getByTestId('youpi-canonical-progress-label')).toHaveTextContent(
+        /Due — status check needed/i
+      );
     });
     expect(createCalls).toBe(1);
     expect(screen.queryByRole('button', { name: /Continue to Payment/i })).toBeNull();

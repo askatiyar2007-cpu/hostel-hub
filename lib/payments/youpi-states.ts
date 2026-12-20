@@ -71,7 +71,9 @@ export function normalizeYoupiSettlementState(raw: unknown): YoupiSettlementStat
 
 export function normalizeYoupiClientChannel(raw: unknown): YoupiClientChannel {
   const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
-  if (upper === 'MOBILE') return 'MOBILE';
+  if (upper === 'MOBILE' || upper === 'ANDROID' || upper === 'ANDROID_APP' || upper === 'IOS_APP') {
+    return 'MOBILE';
+  }
   if (upper === 'API') return 'API';
   return 'WEB';
 }

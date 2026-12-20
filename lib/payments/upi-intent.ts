@@ -232,10 +232,17 @@ export function deriveCheckoutProgressPresentation(params: {
   settlementState: string | null | undefined;
   isSettled: boolean;
   smsCrossVerification?: StudentUtrCrossCheckSummary | null;
+  utr?: string | null;
+  hasSubmittedUtr?: boolean;
 }): CheckoutProgressPresentation {
   const gw = String(params.gatewayStatus || '').toUpperCase();
   const ss = String(params.settlementState || '').toUpperCase();
   const cross = params.smsCrossVerification ?? null;
+  const hasSubmittedEvidence = Boolean(
+    params.hasSubmittedUtr ||
+      (typeof params.utr === 'string' && params.utr.trim().length > 0) ||
+      (cross && cross.status !== 'NOT_SUBMITTED')
+  );
 
   if (params.isSettled && gw === 'RECONCILED' && ss === 'RECONCILED') {
     return {
@@ -288,6 +295,16 @@ export function deriveCheckoutProgressPresentation(params: {
     case 'PENDING_VERIFICATION':
     case 'OBSERVED_SUCCESS':
     case 'MANUAL_REVIEW':
+      if (!hasSubmittedEvidence && gw !== 'OBSERVED_SUCCESS' && gw !== 'MANUAL_REVIEW') {
+        return {
+          code: 'NOT_STARTED',
+          lifecycleState: 'DUE',
+          label: 'Due — status check needed',
+          description:
+            'No payment reference or claim has been submitted. A previous checkout attempt did not finish confirming — refresh status before starting another payment.',
+          tone: 'pending',
+        };
+      }
       return {
         code: 'PAYMENT_VERIFICATION_PENDING',
         lifecycleState: 'PENDING_VERIFICATION',

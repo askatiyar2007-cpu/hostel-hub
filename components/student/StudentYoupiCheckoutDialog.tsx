@@ -456,10 +456,28 @@ export function StudentYoupiCheckoutDialog({
 
         const prevStatus = latestOrderRef.current?.gatewayStatus || null;
         let nextOrder: ActiveCheckoutOrderState | null = null;
+        let ignoredStale = false;
         setStableOrder((prev) => {
+          const prevGw = String(prev?.gatewayStatus || '').toUpperCase();
+          const incGw = String(json.gatewayStatus || '').toUpperCase();
+          const incPid = typeof json.paymentId === 'string' ? json.paymentId : null;
+          // Never allow a delayed EXPIRED response for an older paymentId to overwrite a newer active/verifying/settled order
+          if (
+            prev &&
+            prev.paymentId &&
+            incPid &&
+            prev.paymentId !== incPid &&
+            incGw === 'EXPIRED' &&
+            prevGw !== 'EXPIRED'
+          ) {
+            ignoredStale = true;
+            nextOrder = prev;
+            return prev;
+          }
           nextOrder = mergeOrderResponse(prev, json, currentFee.id);
           return nextOrder;
         });
+        if (ignoredStale) return;
 
         setNetworkWarning(null);
         const nextStatus = (nextOrder as ActiveCheckoutOrderState | null)?.gatewayStatus || null;
@@ -1168,6 +1186,7 @@ export function StudentYoupiCheckoutDialog({
     settlementState: order?.settlementState,
     isSettled: Boolean(order?.isSettled),
     smsCrossVerification: order?.smsCrossVerification ?? null,
+    utr: order?.utr ?? null,
   });
 
   const handlePayWithAnyUpiApp = async () => {
@@ -1367,64 +1386,117 @@ export function StudentYoupiCheckoutDialog({
             </div>
           )}
 
-          {/* State 1: No active order yet -> Preflight readiness then explicit launch confirmation */}
+          {/* State 1: No active order yet -> Show online payment methods immediately alongside preflight status */}
           {!order && (
             <div className="space-y-4">
               {!gatewayEnabled || !hostelReady ? (
                 <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800">
                   Online UPI gateway payment is currently unavailable for this hostel. Please use offline payment proof submission or contact your hostel owner.
                 </div>
-              ) : preflightState === 'idle' || preflightState === 'starting' ? (
-                <div
-                  data-testid="youpi-preflight-connecting"
-                  className="p-4 rounded-xl border border-teal-200 bg-teal-50/50 text-teal-900 flex items-center gap-2.5"
-                >
-                  <Loader2 size={16} className="animate-spin text-teal-600 shrink-0" />
-                  <span className="font-medium">
-                    {preflightMessage || PREFLIGHT_CONNECTING_MESSAGE}
-                  </span>
-                </div>
-              ) : preflightState === 'unavailable' ? (
-                <div
-                  data-testid="youpi-preflight-unavailable"
-                  className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-3"
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
-                    <span>{preflightMessage || PREFLIGHT_UNAVAILABLE_MESSAGE}</span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => void runCheckoutPreflight()}
-                    data-testid="youpi-preflight-retry-btn"
-                    className="w-full bg-white border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold"
-                  >
-                    <RefreshCw size={13} className="mr-1.5" />
-                    Retry Connection
-                  </Button>
-                </div>
               ) : (
-                <div className="p-4 rounded-xl border border-teal-200 bg-teal-50/50 space-y-2">
-                  <p className="font-semibold text-teal-900">Ready to pay ₹{Number(fee.balance_due).toFixed(2)}</p>
-                  <p className="text-teal-800/90">
-                    Continue to create your verified StayKosh payment order—pay using any UPI app on mobile or scan the QR code on desktop.
-                  </p>
-                  <Button
-                    type="button"
-                    onClick={handleStartPaymentOrder}
-                    disabled={busyAction !== null}
-                    className="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold h-10"
-                  >
-                    {busyAction === 'create' ? (
-                      <>
-                        <Loader2 size={14} className="mr-2 animate-spin" /> Creating Payment Session...
-                      </>
-                    ) : (
-                      'Continue to Payment'
+                <>
+                  <div className="space-y-2.5" data-testid="youpi-dual-payment-methods-preview">
+                    {clientPlatform.isMobileBrowser && (
+                      <div
+                        data-testid="youpi-mobile-intent-card-preview"
+                        className="p-3.5 rounded-xl bg-white dark:bg-[#0e222e] border border-slate-200 dark:border-[#1a3d52] flex items-start gap-3"
+                      >
+                        <div className="h-8 w-8 rounded-lg bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+                          <Smartphone size={16} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                            Option A
+                          </div>
+                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            Pay Using Any UPI App
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Opens your phone&apos;s selector for any compatible UPI app after you continue.
+                          </p>
+                        </div>
+                      </div>
                     )}
-                  </Button>
-                </div>
+                    <div
+                      data-testid="youpi-qr-card-preview"
+                      className="p-3.5 rounded-xl bg-white dark:bg-[#0e222e] border border-slate-200 dark:border-[#1a3d52] flex items-start gap-3"
+                    >
+                      <div className="h-8 w-8 rounded-lg bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+                        <QrCode size={16} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        {clientPlatform.isMobileBrowser && (
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+                            Option B
+                          </div>
+                        )}
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          Pay Using QR Code
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Scan with any compatible UPI app once your payment session is ready.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {preflightState === 'idle' || preflightState === 'starting' ? (
+                    <div
+                      data-testid="youpi-preflight-connecting"
+                      className="p-3 rounded-xl border border-teal-200 bg-teal-50/50 text-teal-900 flex items-center gap-2.5"
+                    >
+                      <Loader2 size={15} className="animate-spin text-teal-600 shrink-0" />
+                      <span className="font-medium">
+                        {preflightMessage || PREFLIGHT_CONNECTING_MESSAGE}
+                      </span>
+                    </div>
+                  ) : preflightState === 'unavailable' ? (
+                    <div
+                      data-testid="youpi-preflight-unavailable"
+                      className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-2.5"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertCircle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                        <span>{preflightMessage || PREFLIGHT_UNAVAILABLE_MESSAGE}</span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => void runCheckoutPreflight()}
+                        data-testid="youpi-preflight-retry-btn"
+                        className="w-full bg-white border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold"
+                      >
+                        <RefreshCw size={13} className="mr-1.5" />
+                        Retry Connection
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  <div className="p-4 rounded-xl border border-teal-200 bg-teal-50/50 space-y-2">
+                    <p className="font-semibold text-teal-900">Ready to pay ₹{Number(fee.balance_due).toFixed(2)}</p>
+                    <p className="text-teal-800/90">
+                      Continue to create your verified StayKosh payment order—no order is created until you click.
+                    </p>
+                    <Button
+                      type="button"
+                      onClick={handleStartPaymentOrder}
+                      disabled={preflightState !== 'ready' || busyAction !== null}
+                      className="w-full bg-teal-600 hover:bg-teal-700 text-white font-bold h-10 disabled:opacity-60"
+                    >
+                      {busyAction === 'create' ? (
+                        <>
+                          <Loader2 size={14} className="mr-2 animate-spin" /> Creating Payment Session...
+                        </>
+                      ) : preflightState === 'ready' ? (
+                        'Continue to Payment'
+                      ) : preflightState === 'unavailable' ? (
+                        'Continue to Payment (Unavailable)'
+                      ) : (
+                        'Checking payment service...'
+                      )}
+                    </Button>
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -2228,7 +2300,7 @@ export function StudentYoupiCheckoutDialog({
                         )}
                       </div>
                     )}
-                    {canStartFresh && preflightState === 'ready' && (
+                    {canStartFresh && (
                       <Button
                         type="button"
                         variant={
@@ -2240,14 +2312,18 @@ export function StudentYoupiCheckoutDialog({
                           createAttemptIdemRef.current = `sk_web_${fee.id.slice(0, 8)}_${Date.now()}`;
                           handleStartPaymentOrder();
                         }}
-                        disabled={busyAction !== null}
+                        disabled={preflightState !== 'ready' || busyAction !== null}
                         className={
                           (order.canRetry && gwStatus !== 'EXPIRED') || gwStatus === 'EXPIRED'
-                            ? 'flex-1'
-                            : 'flex-1 bg-teal-600 hover:bg-teal-700 text-white font-bold'
+                            ? 'flex-1 disabled:opacity-60'
+                            : 'flex-1 bg-teal-600 hover:bg-teal-700 text-white font-bold disabled:opacity-60'
                         }
                       >
-                        Start Fresh Payment Order
+                        {preflightState === 'ready'
+                          ? 'Start Fresh Payment Order'
+                          : preflightState === 'unavailable'
+                          ? 'Start Fresh Payment Order (Unavailable)'
+                          : 'Checking payment service...'}
                       </Button>
                     )}
                   </div>
